@@ -9,7 +9,7 @@ import numpy as np
 
 from pulselab.analysis.averaging import compute_average_waveform
 from pulselab.analysis.fitting import (
-    fit_custom_function,
+    fit_function,
     fit_gaussian_peak,
     fit_multi_gaussian_peaks,
     linear_model,
@@ -91,7 +91,7 @@ def calibrate_single_cell_from_peaks(
     elif estimator == "linear_regression":
         peak_indices = np.arange(len(means), dtype=np.float64)
         sigma_lin = mean_errs if np.all(np.isfinite(mean_errs) & (mean_errs > 0)) else None
-        lin_fit = fit_custom_function(
+        lin_fit = fit_function(
             x=peak_indices,
             y=means,
             model_fn=linear_model,
@@ -230,7 +230,12 @@ def convert_area_to_photoelectrons(
     calibration: SingleCellCalibration,
     subtract_pedestal: bool = False,
 ) -> np.ndarray | float:
-    """Convert total pulse area (or charge) into number of fired cells / photoelectrons."""
+    """[WIP] Convert total pulse area (or charge) into number of fired cells / photoelectrons.
+
+    Note: Work in progress — currently uses a simple linear ratio ``(value - pedestal) / single_cell_value``.
+    Real SiPM response can depend non-trivially on the specific SiPM model (crosstalk, saturation,
+    afterpulsing, recovery time) and will be revisited in a future revision.
+    """
     if calibration.single_cell_value == 0:
         raise ValueError("SingleCellCalibration.single_cell_value cannot be zero.")
     offset = calibration.pedestal_offset if subtract_pedestal else 0.0
@@ -274,7 +279,10 @@ def compute_light_yield(
     subtract_pedestal: bool = False,
     run_name: str = "",
 ) -> LightYieldResult:
-    """Compute fired photoelectrons and crystal light yield (p.e./MeV) with error propagation."""
+    """[WIP] Compute fired photoelectrons and crystal light yield (p.e./MeV) with error propagation.
+
+    Note: Work in progress — formulas and uncertainty propagation are pending manual physics review.
+    """
     cell_val = single_cell_calibration.single_cell_value
     cell_err = single_cell_calibration.single_cell_uncertainty
     if cell_val == 0:

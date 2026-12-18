@@ -113,3 +113,31 @@ def test_dataset_cache_roundtrip(tmp_path: Path) -> None:
     assert np.allclose(reloaded.voltages, ds.voltages)
     assert np.allclose(reloaded.time_axis_s, ds.time_axis_s)
     assert reloaded.metadata.impedance_ohm == ds.metadata.impedance_ohm
+
+    # Also verify unified load_waveforms & inspect_metadata work directly on .npz caches
+    meta = pl.inspect_metadata(cache_path)
+    assert meta.num_acquisitions == 3
+    loaded_via_registry = pl.load_waveforms(cache_path, max_acquisitions=2, run_name="custom_cache")
+    assert loaded_via_registry.run_name == "custom_cache"
+    assert loaded_via_registry.num_acquisitions == 2
+
+
+def test_discover_and_load_folder_skips_wfm_duplicates(tmp_path: Path) -> None:
+    w1 = np.ones((4, 20), dtype=np.float32) * 0.01
+    w2 = np.ones((6, 20), dtype=np.float32) * 0.02
+    _write_rs_pair(tmp_path, "run_50V", w1)
+    _write_rs_pair(tmp_path, "run_52V", w2)
+    (tmp_path / "notes.txt").write_text("not a waveform", encoding="utf-8")
+
+    discovered = pl.discover_run_files(tmp_path)
+    assert [p.name for p in discovered] == ["run_50V.csv", "run_52V.csv"]
+
+    runs = pl.load_folder(tmp_path, max_acquisitions=3)
+    assert runs.names == ["run_50V", "run_52V"]
+    assert "run_50V" in runs
+    assert runs["run_50V"].num_acquisitions == 3
+    assert runs["run_52V"].num_acquisitions == 3
+
+    removed = runs.remove("run_50V")
+    assert removed.run_name == "run_50V"
+    assert "run_50V" not in runs

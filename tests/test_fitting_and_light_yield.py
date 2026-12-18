@@ -17,7 +17,7 @@ def test_fit_custom_arbitrary_function() -> None:
     y_true = damped_cosine(x, amp=3.5, decay_tau=4.0, omega=2.0, offset=0.5)
     y_noisy = y_true + rng.normal(0.0, 0.05, size=len(x))
 
-    result = pl.fit_custom_function(
+    result = pl.fit_function(
         x=x,
         y=y_noisy,
         model_fn=damped_cosine,

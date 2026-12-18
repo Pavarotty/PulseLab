@@ -9,8 +9,8 @@ description = "Interactive Plotly Dash visual workspace and live code generator 
 requires-python = ">=3.10"
 dependencies = [
     "pulselab>=0.1.0",
-    "dash>=2.17",
-    "dash-mantine-components>=0.14",
+    "dash>=4.5",
+    "dash-mantine-components>=3.0",
 ]
 
 [project.scripts]

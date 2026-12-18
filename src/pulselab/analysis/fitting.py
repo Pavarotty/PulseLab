@@ -147,7 +147,7 @@ def _resolve_initial_guess_and_bounds(
     return names, p0, resolved_bounds
 
 
-def fit_custom_function(
+def fit_function(
     x: np.ndarray,
     y: np.ndarray,
     model_fn: Callable[..., np.ndarray],
@@ -319,7 +319,7 @@ def fit_histogram(
         # Exclude empty bins via a temporary finite mask on y
         y = np.where(y > 0, y, np.nan)
 
-    return fit_custom_function(
+    return fit_function(
         x=x,
         y=y,
         model_fn=model_fn,
@@ -346,7 +346,7 @@ def fit_average_waveform(
 ) -> FitResult:
     """Fit any arbitrary callable (e.g. exponential decay) to an AverageWaveform."""
     sigma = average_waveform.sem_voltage_v if use_sem_errors and np.any(average_waveform.sem_voltage_v > 0) else None
-    return fit_custom_function(
+    return fit_function(
         x=average_waveform.time_axis_s,
         y=average_waveform.mean_voltage_v,
         model_fn=model_fn,

@@ -8,10 +8,13 @@ from pulselab.io.exporters import (
     load_dataset_cache,
     save_dataset_cache,
 )
+from pulselab.io.parsers.npz_cache import PulseLabNpzParser
 from pulselab.io.parsers.rohde_schwarz import RohdeSchwarzCsvParser
 from pulselab.io.registry import (
     ParserRegistry,
+    discover_run_files,
     inspect_metadata,
+    load_folder,
     load_multiple_runs,
     load_waveforms,
 )
@@ -19,12 +22,15 @@ from pulselab.io.registry import (
 __all__ = [
     "BaseOscilloscopeParser",
     "ParserRegistry",
+    "PulseLabNpzParser",
     "RohdeSchwarzCsvParser",
+    "discover_run_files",
     "export_average_waveform_csv",
     "export_features_csv",
     "export_figure",
     "inspect_metadata",
     "load_dataset_cache",
+    "load_folder",
     "load_multiple_runs",
     "load_waveforms",
     "save_dataset_cache",

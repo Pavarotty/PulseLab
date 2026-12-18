@@ -18,6 +18,11 @@
 - **Interactive Plotly Visuals (`pulselab.plotting`)**: Separate histograms, multi-run overlaid histograms and average waveforms, cross-metric scatter/density plots (e.g., Area vs Amplitude), persistence maps, and single-cell calibration diagnostics.
 - **Code Generation & Colab Export (`pulselab.codegen`)**: Readable variable names (no hashes/UUIDs), `.py` script generation, Colab-ready `.ipynb` export with automatic Markdown sections per plot, and controlled execution (`CodeRunner`).
 
+## Documentation
+
+- **[User & API Guide (`docs/API_GUIDE.md`)](docs/API_GUIDE.md)**: Human-friendly handbook with end-to-end physics recipes (including folder-level multi-run comparisons on Google Colab) and practical usage instructions for every public function and class in `pulselab`.
+- **Maintenance policy**: Whenever a new public symbol is added to `pulselab.__all__`, it must be documented in `docs/API_GUIDE.md` (enforced automatically by `tests/test_api_guide_coverage.py`).
+
 ## Quick Installation
 
 ### Local / GitHub Codespaces
@@ -25,6 +30,9 @@
 pip install -e ".[dev]"
 pip install -e "./studio"
 pytest
+
+# Launch the interactive local GUI (PulseLab Studio)
+pulselab-studio --port 8050
 ```
 
 ### Google Colab (core library only)
@@ -38,7 +46,7 @@ import pulselab as pl
 ```python
 import pulselab as pl
 
-# 1. Load Rohde & Schwarz run
+# 1. Load an oscilloscope run (format auto-detected via ParserRegistry)
 raw = pl.load_waveforms("CTC_50.1V_802Ohm_Na.csv")
 corrected = pl.subtract_baseline(raw, window_start_s=-1.4e-7, window_end_s=-2.0e-8)
 

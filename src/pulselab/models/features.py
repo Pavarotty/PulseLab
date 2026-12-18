@@ -132,8 +132,15 @@ class FeatureCollection:
     def __iter__(self) -> Iterator[str]:
         return iter(self._features)
 
+    def __contains__(self, key: object) -> bool:
+        return key in self._features
+
     def __getitem__(self, key: str) -> PulseFeatures:
         return self._features[key]
+
+    def remove(self, name: str) -> PulseFeatures:
+        """Remove and return a run's PulseFeatures by name."""
+        return self._features.pop(name)
 
     def items(self):
         return self._features.items()
