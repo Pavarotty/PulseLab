@@ -1,0 +1,201 @@
+"""Core waveform containers for single runs and multi-run comparisons."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from pulselab.models.metadata import AcquisitionMetadata
+
+
+@dataclass
+class WaveformDataset:
+    """Standardized 2D waveform container with shared time axis and non-destructive mask."""
+
+    run_name: str
+    time_axis_s: np.ndarray
+    voltages: np.ndarray
+    metadata: AcquisitionMetadata
+    source_paths: tuple[Path, ...] = ()
+    active_mask: np.ndarray | None = None
+    tags: dict[str, Any] = field(default_factory=dict)
+    processing_history: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.time_axis_s = np.asarray(self.time_axis_s, dtype=np.float64)
+        self.voltages = np.asarray(self.voltages)
+
+        if self.time_axis_s.ndim != 1:
+            raise ValueError(f"time_axis_s must be 1D, got shape {self.time_axis_s.shape}")
+        if self.voltages.ndim == 1:
+            self.voltages = self.voltages[np.newaxis, :]
+        if self.voltages.ndim != 2:
+            raise ValueError(f"voltages must be 2D (n_acq, record_len), got {self.voltages.shape}")
+        if self.voltages.shape[1] != self.time_axis_s.shape[0]:
+            raise ValueError(
+                f"Mismatched record length: voltages has {self.voltages.shape[1]} samples, "
+                f"time_axis_s has {self.time_axis_s.shape[0]} samples."
+            )
+
+        if self.active_mask is None:
+            self.active_mask = np.ones(self.voltages.shape[0], dtype=bool)
+        else:
+            self.active_mask = np.asarray(self.active_mask, dtype=bool)
+            if self.active_mask.shape != (self.voltages.shape[0],):
+                raise ValueError(
+                    f"active_mask shape {self.active_mask.shape} does not match "
+                    f"num_acquisitions ({self.voltages.shape[0]})."
+                )
+
+    @property
+    def num_acquisitions(self) -> int:
+        return int(self.voltages.shape[0])
+
+    @property
+    def num_active_acquisitions(self) -> int:
+        assert self.active_mask is not None
+        return int(np.count_nonzero(self.active_mask))
+
+    @property
+    def record_length(self) -> int:
+        return int(self.voltages.shape[1])
+
+    @property
+    def active_indices(self) -> np.ndarray:
+        assert self.active_mask is not None
+        return np.flatnonzero(self.active_mask)
+
+    @property
+    def active_voltages(self) -> np.ndarray:
+        assert self.active_mask is not None
+        return self.voltages[self.active_mask]
+
+    def with_mask(self, new_mask: np.ndarray, reason: str = "mask_updated") -> WaveformDataset:
+        """Return a new dataset view with an updated boolean mask without copying voltages."""
+        mask_array = np.asarray(new_mask, dtype=bool)
+        if mask_array.shape != (self.num_acquisitions,):
+            raise ValueError(
+                f"Mask shape {mask_array.shape} does not match num_acquisitions ({self.num_acquisitions})."
+            )
+        return replace(
+            self,
+            active_mask=mask_array.copy(),
+            processing_history=(*self.processing_history, reason),
+        )
+
+    def with_voltages(
+        self,
+        new_voltages: np.ndarray,
+        reason: str,
+        time_axis_s: np.ndarray | None = None,
+    ) -> WaveformDataset:
+        """Return a new dataset with transformed voltages (and optionally cropped time axis)."""
+        updated_time = self.time_axis_s if time_axis_s is None else np.asarray(time_axis_s, dtype=np.float64)
+        updated_voltages = np.asarray(new_voltages)
+        updated_metadata = replace(
+            self.metadata,
+            record_length=int(updated_voltages.shape[1]),
+            num_acquisitions=int(updated_voltages.shape[0]),
+            time_start_s=float(updated_time[0]),
+            time_stop_s=float(updated_time[-1] + self.metadata.sample_interval_s),
+        )
+        return replace(
+            self,
+            time_axis_s=updated_time,
+            voltages=updated_voltages,
+            metadata=updated_metadata,
+            active_mask=self.active_mask.copy() if self.active_mask is not None else None,
+            processing_history=(*self.processing_history, reason),
+        )
+
+    def materialize_active(self) -> WaveformDataset:
+        """Create a compact dataset containing only currently active acquisitions."""
+        active_v = self.active_voltages.copy()
+        updated_metadata = replace(self.metadata, num_acquisitions=int(active_v.shape[0]))
+        return replace(
+            self,
+            voltages=active_v,
+            metadata=updated_metadata,
+            active_mask=np.ones(active_v.shape[0], dtype=bool),
+            processing_history=(*self.processing_history, "materialize_active"),
+        )
+
+    def slice_acquisitions(self, indices: np.ndarray | list[int] | slice) -> WaveformDataset:
+        """Return a subset dataset for the requested acquisition indices."""
+        sliced_voltages = self.voltages[indices]
+        if sliced_voltages.ndim == 1:
+            sliced_voltages = sliced_voltages[np.newaxis, :]
+        assert self.active_mask is not None
+        sliced_mask = np.atleast_1d(self.active_mask[indices])
+        updated_metadata = replace(self.metadata, num_acquisitions=int(sliced_voltages.shape[0]))
+        return replace(
+            self,
+            voltages=sliced_voltages,
+            metadata=updated_metadata,
+            active_mask=sliced_mask.astype(bool),
+            processing_history=(*self.processing_history, "slice_acquisitions"),
+        )
+
+
+class RunCollection:
+    """Ordered collection of named WaveformDataset objects for multi-run workflows."""
+
+    def __init__(self, runs: dict[str, WaveformDataset] | list[WaveformDataset] | None = None) -> None:
+        self._runs: dict[str, WaveformDataset] = {}
+        if isinstance(runs, dict):
+            for name, dataset in runs.items():
+                self.add(dataset, name=name)
+        elif isinstance(runs, list):
+            for dataset in runs:
+                self.add(dataset)
+
+    def add(self, dataset: WaveformDataset, name: str | None = None) -> RunCollection:
+        key = name or dataset.run_name
+        if not key:
+            raise ValueError("Run name must be a non-empty string.")
+        stored = dataset if dataset.run_name == key else replace(dataset, run_name=key)
+        self._runs[key] = stored
+        return self
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._runs.keys())
+
+    def __len__(self) -> int:
+        return len(self._runs)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._runs)
+
+    def __getitem__(self, key: str) -> WaveformDataset:
+        return self._runs[key]
+
+    def items(self):
+        return self._runs.items()
+
+    def values(self):
+        return self._runs.values()
+
+    def apply(
+        self,
+        transform_fn: Callable[..., WaveformDataset],
+        *args: Any,
+        **kwargs: Any,
+    ) -> RunCollection:
+        """Apply any WaveformDataset -> WaveformDataset function uniformly across all runs."""
+        transformed = {
+            run_name: transform_fn(dataset, *args, **kwargs)
+            for run_name, dataset in self._runs.items()
+        }
+        return RunCollection(transformed)
+
+    def __repr__(self) -> str:
+        summary = ", ".join(
+            f"{name}({ds.num_active_acquisitions}/{ds.num_acquisitions})"
+            for name, ds in self._runs.items()
+        )
+        return f"RunCollection([{summary}])"

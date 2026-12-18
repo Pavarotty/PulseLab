@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pulselab"
+version = "0.1.0"
+description = "Modular scientific Python library for oscilloscope waveform analysis, multi-run comparison, arbitrary function fitting, and crystal light-yield characterization."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "PulseLab Contributors" }]
+keywords = ["oscilloscope", "waveform", "sipm", "scintillator", "light-yield", "physics", "plotly"]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "plotly>=5.18",
+    "nbformat>=5.9",
+]
+
+[project.optional-dependencies]
+export = [
+    "kaleido>=0.2.1",
+    "pyarrow>=14.0",
+]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["pulselab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

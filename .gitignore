@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Data & Exports (keep raw oscilloscope files out of git by default)
+data/
+*.Wfm.csv
+*.wfm.csv
+*.npz
+*.parquet
+*.h5
+exports/
+
+# Jupyter & IDEs
+.ipynb_checkpoints/
+.vscode/*
+!.vscode/settings.json
+.idea/
+.DS_Store
+.directory

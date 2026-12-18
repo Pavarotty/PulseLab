@@ -1,0 +1,5 @@
+-r requirements-core.txt
+-e .
+-e ./studio
+pytest>=7.4
+ruff>=0.4
