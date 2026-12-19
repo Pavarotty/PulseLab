@@ -265,6 +265,26 @@ runs = pl.load_folder(
   runs = pl.load_folder("/content/drive/MyDrive/SiPM_Scan", pattern="*.csv", max_acquisitions=3000)
   ```
 
+### `list_rclone_remotes`
+Returns the list of `rclone` remotes configured on your local machine (e.g., `["gdrive:"]`), or an empty list if `rclone` is not installed or configured. Useful for browsing Google Drive locally outside Colab.
+
+```python
+remotes = pl.list_rclone_remotes()
+```
+
+### `sync_gdrive_folder`
+Synchronizes a Google Drive folder to a local cache directory (`~/.cache/pulselab/gdrive/...`) so you can inspect and analyze real Drive datasets locally in Python or **PulseLab Studio** without Google Colab. Supports:
+- **`rclone`** remotes (e.g., `"gdrive:PulseLabData/bias_scan"` — incremental sync, zero Google Cloud project required after a one-time `rclone config`).
+- **Shared Google Drive folder/file URLs** via optional `gdown` (`pip install -e ".[gdrive]"`).
+- **Google Drive API OAuth2** via optional `google-api-python-client` + `google-auth-oauthlib` (`credentials.json`).
+
+```python
+local_dir = pl.sync_gdrive_folder("gdrive:PulseLabData/bias_scan")
+runs = pl.load_folder(local_dir, max_acquisitions=5000)
+```
+- **Parameters**: `source` (`str`), `cache_dir` (`str | Path | None`), `backend` (`"auto"`, `"rclone"`, `"gdown"`, `"api"`), `pattern` (glob filter for `rclone`), `credentials_path` (optional OAuth JSON).
+- **Returns**: `Path` to the synchronized local folder.
+
 ### `save_dataset_cache`
 Saves a `WaveformDataset` (voltages, time axis, active mask, metadata, tags, history) into a compressed binary `.npz` archive. Reloading `.npz` is typically 10–50× faster than re-parsing large text-based oscilloscope exports.
 
@@ -836,11 +856,12 @@ ly, hist, fit = pl.compute_light_yield_from_photopeak(
 Every `plot_*` function returns a standard `plotly.graph_objects.Figure`. Call `.show()` in Jupyter/Colab, or pass it to `pl.export_figure(fig, "out.html")`.
 
 ### `plot_waveforms_overlay`
-Plots individual waveforms overlaid with optional shaded baseline/integration windows and horizontal threshold lines.
+Plots individual waveforms overlaid with optional shaded baseline/integration windows and horizontal threshold lines. By default, `show_legend=None` automatically hides the legend when more than 8 traces are shown (hover labels still identify every `Acq #N`) so the title never collides with trace labels.
 ```python
 pl.plot_waveforms_overlay(
     corrected, max_traces=30, baseline_window_s=(-140e-9, -20e-9),
     integration_gate_s=(-10e-9, 200e-9), thresholds_v=[0.005], time_unit="ns",
+    show_legend=None,
 ).show()
 ```
 

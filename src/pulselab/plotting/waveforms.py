@@ -18,15 +18,17 @@ def _apply_common_layout(
     title: str,
     xaxis_title: str,
     yaxis_title: str,
+    show_legend: bool = True,
 ) -> go.Figure:
     fig.update_layout(
-        title=title,
+        title=dict(text=title, x=0.01, xanchor="left", y=0.97, yanchor="top"),
         xaxis_title=xaxis_title,
         yaxis_title=yaxis_title,
         template=DEFAULT_TEMPLATE,
         hovermode="closest",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
-        margin=dict(l=65, r=30, t=70, b=55),
+        showlegend=show_legend,
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5),
+        margin=dict(l=65, r=25, t=60, b=75 if show_legend else 50),
     )
     return fig
 
@@ -40,6 +42,7 @@ def plot_waveforms_overlay(
     integration_gate_s: tuple[float, float] | None = None,
     time_unit: str = "ns",
     title: str | None = None,
+    show_legend: bool | None = None,
 ) -> go.Figure:
     """Plot an interactive overlay of individual waveforms with optional gates and thresholds."""
     scale = 1e9 if time_unit == "ns" else 1e6 if time_unit == "us" else 1.0
@@ -96,12 +99,14 @@ def plot_waveforms_overlay(
                 annotation_position="bottom right",
             )
 
+    effective_legend = (len(chosen) <= 8) if show_legend is None else bool(show_legend)
     resolved_title = title or f"Waveforms — {dataset.run_name} (showing {len(chosen)}/{dataset.num_active_acquisitions})"
     return _apply_common_layout(
         fig,
         title=resolved_title,
         xaxis_title=f"Time [{time_unit}]",
         yaxis_title=f"Voltage [{dataset.metadata.vertical_unit}]",
+        show_legend=effective_legend,
     )
 
 

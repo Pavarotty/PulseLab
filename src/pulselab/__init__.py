@@ -68,11 +68,13 @@ from pulselab.io import (
     export_features_csv,
     export_figure,
     inspect_metadata,
+    list_rclone_remotes,
     load_dataset_cache,
     load_folder,
     load_multiple_runs,
     load_waveforms,
     save_dataset_cache,
+    sync_gdrive_folder,
 )
 from pulselab.models import (
     AcquisitionMetadata,
@@ -185,6 +187,7 @@ __all__ = [
     "inspect_metadata",
     "invert_polarity",
     "linear_model",
+    "list_rclone_remotes",
     "load_dataset_cache",
     "load_folder",
     "load_multiple_runs",
@@ -203,4 +206,5 @@ __all__ = [
     "save_colab_notebook",
     "save_dataset_cache",
     "subtract_baseline",
+    "sync_gdrive_folder",
 ]

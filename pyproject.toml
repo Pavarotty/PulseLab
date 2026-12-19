@@ -24,6 +24,11 @@ export = [
     "kaleido>=0.2.1",
     "pyarrow>=14.0",
 ]
+gdrive = [
+    "gdown>=5.2",
+    "google-api-python-client>=2.140",
+    "google-auth-oauthlib>=1.2",
+]
 dev = [
     "pytest>=7.4",
     "ruff>=0.4",
