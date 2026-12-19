@@ -27,6 +27,41 @@ def _time_window_mask(
     return mask
 
 
+def _time_window_slice(
+    time_axis_s: np.ndarray,
+    window_start_s: float | None,
+    window_end_s: float | None,
+) -> slice | np.ndarray:
+    """Return a zero-copy contiguous ``slice`` for monotonic time axes (or boolean mask fallback)."""
+    n = len(time_axis_s)
+    if n == 0:
+        raise ValueError("Time axis is empty.")
+    if window_start_s is None and window_end_s is None:
+        return slice(0, n)
+    # Fast O(log N) binary search for standard ascending oscilloscope time axes -> zero-copy view!
+    if n == 1 or (time_axis_s[0] <= time_axis_s[-1] and bool(np.all(time_axis_s[1:] >= time_axis_s[:-1]))):
+        i0 = int(np.searchsorted(time_axis_s, window_start_s, side="left")) if window_start_s is not None else 0
+        i1 = int(np.searchsorted(time_axis_s, window_end_s, side="right")) if window_end_s is not None else n
+        if i0 >= i1:
+            raise ValueError(
+                f"Time window [{window_start_s}, {window_end_s}] s contains no samples "
+                f"(axis spans [{time_axis_s[0]:.4g}, {time_axis_s[-1]:.4g}] s)."
+            )
+        return slice(i0, i1)
+    return _time_window_mask(time_axis_s, window_start_s, window_end_s)
+
+
+def _compute_baseline_levels(
+    region: np.ndarray,
+    method: Literal["mean", "median"],
+) -> np.ndarray:
+    if method == "mean":
+        return np.mean(region, axis=1, dtype=np.float64)
+    if method == "median":
+        return np.median(region, axis=1).astype(np.float64, copy=False)
+    raise ValueError(f"Unknown baseline method '{method}'. Expected 'mean' or 'median'.")
+
+
 def estimate_baseline(
     dataset: WaveformDataset,
     window_start_s: float | None = None,
@@ -38,16 +73,9 @@ def estimate_baseline(
     Returns:
         Tuple of (baseline_values_v, baseline_std_v), each with shape (num_acquisitions,).
     """
-    window_mask = _time_window_mask(dataset.time_axis_s, window_start_s, window_end_s)
-    region = dataset.voltages[:, window_mask]
-
-    if method == "mean":
-        baseline = np.mean(region, axis=1, dtype=np.float64)
-    elif method == "median":
-        baseline = np.median(region, axis=1).astype(np.float64)
-    else:
-        raise ValueError(f"Unknown baseline method '{method}'. Expected 'mean' or 'median'.")
-
+    window_sel = _time_window_slice(dataset.time_axis_s, window_start_s, window_end_s)
+    region = dataset.voltages[:, window_sel]
+    baseline = _compute_baseline_levels(region, method)
     noise_std = np.std(region, axis=1, ddof=1 if region.shape[1] > 1 else 0, dtype=np.float64)
     return baseline, noise_std
 
@@ -59,12 +87,9 @@ def subtract_baseline(
     method: Literal["mean", "median"] = "mean",
 ) -> WaveformDataset:
     """Subtract per-acquisition baseline estimated inside [window_start_s, window_end_s]."""
-    baseline, _ = estimate_baseline(
-        dataset,
-        window_start_s=window_start_s,
-        window_end_s=window_end_s,
-        method=method,
-    )
+    window_sel = _time_window_slice(dataset.time_axis_s, window_start_s, window_end_s)
+    region = dataset.voltages[:, window_sel]
+    baseline = _compute_baseline_levels(region, method)
     corrected = dataset.voltages - baseline[:, np.newaxis].astype(dataset.voltages.dtype)
     reason = f"subtract_baseline({method}, [{window_start_s}, {window_end_s}])"
     return dataset.with_voltages(corrected, reason=reason)

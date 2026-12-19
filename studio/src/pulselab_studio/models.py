@@ -352,6 +352,26 @@ class PipelineBlock:
     last_summary: str = ""
     last_operation_desc: str = ""
 
+    # Incremental execution & picker caches (zero recompute on cache hits)
+    cache_compute_key: tuple[Any, ...] | None = field(default=None, repr=False)
+    cache_output_var: Any = field(default=None, repr=False)
+    cache_scope: tuple[str, list[str]] | None = field(default=None, repr=False)
+    cache_result: Any = field(default=None, repr=False)
+    cache_summary: str = field(default="", repr=False)
+    cache_op_desc: str = field(default="", repr=False)
+    cache_picker_key: tuple[Any, ...] | None = field(default=None, repr=False)
+    cache_picker_fig: Any = field(default=None, repr=False)
+    cache_picker_bindings: list[dict[str, Any]] = field(default_factory=list, repr=False)
+
+    def invalidate_cache(self) -> None:
+        self.cache_compute_key = None
+        self.cache_output_var = None
+        self.cache_scope = None
+        self.cache_result = None
+        self.cache_picker_key = None
+        self.cache_picker_fig = None
+        self.cache_picker_bindings = []
+
     @property
     def supports_batch(self) -> bool:
         return bool(BLOCK_CATALOG[self.block_type]["supports_batch"])
@@ -387,9 +407,11 @@ class TabVariable:
     producer_tab_id: str
     producer_block_id: str | None = None
     pinned: bool = False
+    version_id: int = 0
     summary: str = ""
     table_head: list[str] = field(default_factory=list)
     table_rows: list[list[Any]] = field(default_factory=list)
+    table_built: bool = False
 
 
 @dataclass
@@ -450,6 +472,8 @@ class AnalysisTab:
     last_processed_runs: pl.RunCollection = field(default_factory=pl.RunCollection)
     last_features: pl.FeatureCollection = field(default_factory=pl.FeatureCollection)
     block_results: dict[str, BlockExecutionResult] = field(default_factory=dict)
+    _cached_raw_key: tuple[Any, ...] | None = field(default=None, repr=False)
+    _cached_raw_var: TabVariable | None = field(default=None, repr=False)
 
     def get_block(self, block_id: str | None) -> PipelineBlock | None:
         if not block_id:
@@ -486,12 +510,76 @@ class StudioSession:
     tab_order: list[str] = field(default_factory=list)
     active_tab_id: str = ""
     shared_artifacts: dict[str, TabVariable] = field(default_factory=dict)
+    raw_version: int = 0
+    _var_version_seq: int = 0
     _tab_counter: int = 0
     _block_counter: int = 0
+    _stats_cache: dict[tuple[int, int], tuple[float, float, float, float, float, float]] = field(
+        default_factory=dict, repr=False
+    )
+    _preview_avg_cache: dict[tuple[int, int], pl.AverageWaveform] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if not self.tab_order:
             self.create_tab(title="Analysis 1", starter_blocks=True)
+
+    def next_var_version(self) -> int:
+        self._var_version_seq += 1
+        return self._var_version_seq
+
+    def get_dataset_stats(self, ds: pl.WaveformDataset) -> tuple[float, float, float, float, float, float]:
+        """Return cached (t_min_ns, t_max_ns, v_min, v_max, mean_v, peak_v) for a WaveformDataset."""
+        key = (id(ds.voltages), ds.num_active_acquisitions)
+        cached = self._stats_cache.get(key)
+        if cached is not None:
+            return cached
+        t_min_ns = float(ds.time_axis_s[0] * 1e9) if len(ds.time_axis_s) else -100.0
+        t_max_ns = float(ds.time_axis_s[-1] * 1e9) if len(ds.time_axis_s) else 250.0
+        act = ds.active_voltages
+        if act.size > 0:
+            # Sample at most 2000 waveforms uniformly for instant UI slider bounds & overview stats
+            stride = max(1, act.shape[0] // 2000)
+            sample = act[::stride]
+            v_min = float(np.nanmin(sample))
+            v_max = float(np.nanmax(sample))
+            mean_v = float(np.mean(sample, dtype=np.float64))
+            peak_v = v_max
+        else:
+            v_min, v_max, mean_v, peak_v = -1.0, 1.0, float("nan"), float("nan")
+        res = (t_min_ns, t_max_ns, v_min, v_max, mean_v, peak_v)
+        if len(self._stats_cache) > 512:
+            self._stats_cache.clear()
+        self._stats_cache[key] = res
+        return res
+
+    @staticmethod
+    def _detect_drive_mount_subpath(root: Path) -> str | None:
+        """If ``root`` lives under an rclone/FUSE Google Drive mount, return its relative subpath."""
+        try:
+            resolved = root.resolve()
+        except OSError:
+            resolved = root
+        # 1. Check /proc/mounts for fuse.rclone mount points on Linux
+        proc_mounts = Path("/proc/mounts")
+        if proc_mounts.exists():
+            try:
+                for line in proc_mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.split()
+                    if len(parts) >= 3 and "rclone" in parts[2]:
+                        mp = Path(parts[1].replace("\\040", " "))
+                        if resolved == mp:
+                            return ""
+                        if mp in resolved.parents:
+                            return str(resolved.relative_to(mp)).replace("\\", "/")
+            except OSError:
+                pass
+        # 2. Fallback heuristic for mounted Google Drive folder names (e.g. ~/gdriveuni/..., ~/GoogleDrive/...)
+        for idx, part in enumerate(resolved.parts):
+            low = part.lower()
+            if (low.startswith("gdrive") and "cache" not in low) or low in ("googledrive", "google drive", "mydrive"):
+                tail = resolved.parts[idx + 1 :]
+                return "/".join(tail)
+        return None
 
     # ------------------------------------------------------------------
     # Shared DataPool management
@@ -506,6 +594,7 @@ class StudioSession:
         path = Path(file_path).expanduser()
         dataset = pl.load_waveforms(path, run_name=run_name, max_acquisitions=max_acquisitions)
         self.raw_runs.add(dataset, name=dataset.run_name)
+        self.raw_version += 1
         self.run_records[dataset.run_name] = RunLoadRecord(
             run_name=dataset.run_name,
             filename=path.name,
@@ -528,6 +617,11 @@ class StudioSession:
             root, pattern=pattern, recursive=recursive, max_acquisitions=max_acquisitions
         )
         self.loaded_folder = str(root)
+        drive_sub = self._detect_drive_mount_subpath(root)
+        if drive_sub is not None:
+            self.suggested_colab_data_dir = (
+                f"/content/drive/MyDrive/{drive_sub}" if drive_sub else "/content/drive/MyDrive"
+            )
         added: list[str] = []
         for name, ds in loaded.items():
             self.raw_runs.add(ds, name=name)
@@ -542,6 +636,7 @@ class StudioSession:
                 is_demo=False,
             )
             added.append(name)
+        self.raw_version += 1
         return added
 
     def sync_and_load_gdrive(
@@ -561,11 +656,11 @@ class StudioSession:
             pattern=pattern,
             credentials_path=credentials_path or None,
         )
-        # Suggest matching Colab Drive path when rclone remote:subpath is used
+        added = self.load_folder(local_dir, pattern=pattern, recursive=True, max_acquisitions=max_acquisitions)
+        # Suggest matching Colab Drive path when rclone remote:subpath is used (wins over cache dir path)
         if ":" in source and not source.startswith(("http://", "https://")):
             subpath = source.split(":", 1)[1].strip("/")
             self.suggested_colab_data_dir = f"/content/drive/MyDrive/{subpath}" if subpath else "/content/drive/MyDrive"
-        added = self.load_folder(local_dir, pattern=pattern, recursive=True, max_acquisitions=max_acquisitions)
         return local_dir, added
 
     def load_demo_multi_run_set(self) -> list[str]:
@@ -582,11 +677,13 @@ class StudioSession:
                 is_demo=True,
             )
             added.append(name)
+        self.raw_version += 1
         return added
 
     def remove_run(self, run_name: str) -> None:
         if run_name in self.raw_runs:
             self.raw_runs.remove(run_name)
+            self.raw_version += 1
         self.run_records.pop(run_name, None)
         for tab in self.tabs.values():
             if run_name in tab.selected_runs:
@@ -594,22 +691,37 @@ class StudioSession:
 
     def clear_all_runs(self) -> None:
         self.raw_runs = pl.RunCollection()
+        self.raw_version += 1
         self.run_records.clear()
         self.loaded_folder = None
         self.shared_artifacts.clear()
+        self._stats_cache.clear()
+        self._preview_avg_cache.clear()
         for tab in self.tabs.values():
             tab.selected_runs = []
             tab.variables.clear()
             tab.resolved_inputs.clear()
+            tab.resolved_scopes.clear()
+            tab._cached_raw_key = None
+            tab._cached_raw_var = None
             tab.last_processed_runs = pl.RunCollection()
             tab.last_features = pl.FeatureCollection()
             tab.block_results.clear()
             tab.pending_edits.clear()
+            for blk in tab.blocks:
+                blk.invalidate_cache()
 
     def save_run_cache(self, run_name: str, output_dir: str | Path) -> Path:
+        """Save ``run_name`` to ``.npz``, automatically falling back to ``~/.cache/pulselab/npz`` on read-only mounts."""
         ds = self.raw_runs[run_name]
-        out_path = Path(output_dir).expanduser() / f"{run_name}.npz"
-        return pl.save_dataset_cache(ds, out_path)
+        primary_dir = Path(output_dir).expanduser()
+        out_path = primary_dir / f"{run_name}.npz"
+        try:
+            return pl.save_dataset_cache(ds, out_path)
+        except OSError:
+            slug = slugify_identifier(primary_dir.parent.name or primary_dir.name, default="local")
+            fallback_dir = Path.home() / ".cache" / "pulselab" / "npz" / slug
+            return pl.save_dataset_cache(ds, fallback_dir / f"{run_name}.npz")
 
     # ------------------------------------------------------------------
     # Multi-Tab Lifecycle
@@ -666,6 +778,9 @@ class StudioSession:
                     input_var="",
                     output_var=out_name,
                     pin_output=False,
+                    scope_mode=blk.scope_mode,
+                    target_runs=list(blk.target_runs),
+                    picker_run=blk.picker_run,
                     show_inline_picker=blk.show_inline_picker,
                     active_range_target=blk.active_range_target,
                 )
@@ -839,6 +954,51 @@ class StudioSession:
         if blk is not None and blk.has_range_picker:
             blk.show_inline_picker = not blk.show_inline_picker
 
+    def rename_block_output_var(self, tab_id: str, block_id: str, new_name: str) -> bool:
+        """Rename a block's output variable, migrating downstream refs & cached artifacts in place."""
+        tab = self.tabs[tab_id]
+        blk = tab.get_block(block_id)
+        if blk is None or blk.output_kind is None:
+            return False
+        raw = str(new_name or "").strip()
+        if not raw:
+            return False
+        clean_new = slugify_identifier(raw, default=blk.output_var or "var")
+        old_name = blk.output_var
+        if clean_new == old_name:
+            return False
+
+        blk.output_var = clean_new
+
+        # Migrate cached variable in tab.variables and blk.cache_output_var (preserving version_id!)
+        cached_var = tab.variables.pop(old_name, None) or blk.cache_output_var
+        if cached_var is not None:
+            cached_var.name = clean_new
+            tab.variables[clean_new] = cached_var
+            blk.cache_output_var = cached_var
+
+        if old_name in self.shared_artifacts and self.shared_artifacts[old_name].producer_block_id == block_id:
+            art = self.shared_artifacts.pop(old_name)
+            art.name = clean_new
+            if blk.pin_output:
+                self.shared_artifacts[clean_new] = art
+
+        if tab.selected_var_name == old_name:
+            tab.selected_var_name = clean_new
+
+        # Propagate explicit downstream references so renaming never breaks downstream cells!
+        for other_tab in self.tabs.values():
+            for other_blk in other_tab.blocks:
+                if other_blk.block_id == block_id:
+                    continue
+                if other_blk.input_var == old_name:
+                    other_blk.input_var = clean_new
+                if other_tab.resolved_inputs.get(other_blk.block_id) == old_name:
+                    other_tab.resolved_inputs[other_blk.block_id] = clean_new
+                if other_blk.block_type == "light_yield" and other_blk.params.get("calib_name") == old_name:
+                    other_blk.params["calib_name"] = clean_new
+        return True
+
     def update_block_params(self, tab_id: str, block_id: str, updates: dict[str, Any]) -> None:
         blk = self.tabs[tab_id].get_block(block_id)
         if blk is None:
@@ -846,9 +1006,7 @@ class StudioSession:
         if "__input_var__" in updates:
             blk.input_var = str(updates.pop("__input_var__") or "").strip()
         if "__output_var__" in updates:
-            raw_out = str(updates.pop("__output_var__") or "").strip()
-            if raw_out and blk.output_kind is not None:
-                blk.output_var = slugify_identifier(raw_out, default=blk.output_var or "var")
+            self.rename_block_output_var(tab_id, block_id, str(updates.pop("__output_var__") or ""))
         if "__pin_output__" in updates:
             blk.pin_output = bool(updates.pop("__pin_output__"))
         if "__scope_mode__" in updates:
@@ -930,41 +1088,70 @@ class StudioSession:
 
         if edit.kind in ("selection_1d", "selection_2d"):
             action = target_action or payload.get("default_action", "cut")
+            src_idx = tab.block_index(card_block_id)
+            src_resolved_in = tab.resolved_inputs.get(card_block_id, "")
+            src_scoped_runs = (tab.resolved_scopes.get(card_block_id) or ("", []))[1]
+
             if action == "fit_range":
-                fit_blk = tab.find_first_block("curve_fit", enabled_only=False)
+                # Reuse ONLY an immediately following curve_fit; otherwise insert right after this histogram!
+                fit_blk: PipelineBlock | None = None
+                if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "curve_fit":
+                    fit_blk = tab.blocks[src_idx + 1]
                 if fit_blk is None:
-                    fit_blk = self.add_block(tab_id, "curve_fit")
+                    fit_blk = self.add_block(tab_id, "curve_fit", input_var=src_resolved_in)
+                    if src_idx >= 0 and tab.blocks[-1].block_id == fit_blk.block_id:
+                        tab.blocks.pop()
+                        tab.blocks.insert(src_idx + 1, fit_blk)
                 fit_blk.enabled = True
+                if src_resolved_in:
+                    fit_blk.input_var = src_resolved_in
                 fit_blk.params["fit_min"] = float(payload["x_min"])
                 fit_blk.params["fit_max"] = float(payload["x_max"])
                 if payload.get("x_column"):
                     fit_blk.params["metric"] = payload["x_column"]
                 if payload.get("run_name") and payload["run_name"] != "__ALL__":
                     fit_blk.params["run_name"] = payload["run_name"]
+                elif src_scoped_runs and fit_blk.params.get("run_name") not in src_scoped_runs:
+                    fit_blk.params["run_name"] = src_scoped_runs[0]
                 tab.selected_block_id = fit_blk.block_id
                 return f"Set Curve Fit range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
 
             if action == "ly_range":
-                ly_blk = tab.find_first_block("light_yield", enabled_only=False)
+                # Reuse ONLY an immediately following light_yield; otherwise insert right after this histogram!
+                ly_blk: PipelineBlock | None = None
+                if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "light_yield":
+                    ly_blk = tab.blocks[src_idx + 1]
                 if ly_blk is None:
-                    ly_blk = self.add_block(tab_id, "light_yield")
+                    ly_blk = self.add_block(tab_id, "light_yield", input_var=src_resolved_in)
+                    if src_idx >= 0 and tab.blocks[-1].block_id == ly_blk.block_id:
+                        tab.blocks.pop()
+                        tab.blocks.insert(src_idx + 1, ly_blk)
                 ly_blk.enabled = True
+                if src_resolved_in:
+                    ly_blk.input_var = src_resolved_in
                 ly_blk.params["fit_min"] = float(payload["x_min"])
                 ly_blk.params["fit_max"] = float(payload["x_max"])
+                if payload.get("run_name") and payload["run_name"] != "__ALL__":
+                    ly_blk.params["run_name"] = payload["run_name"]
+                elif src_scoped_runs and ly_blk.params.get("run_name") not in src_scoped_runs:
+                    ly_blk.params["run_name"] = src_scoped_runs[0]
                 tab.selected_block_id = ly_blk.block_id
                 return f"Set Light Yield range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
 
-            # Apply as Visual Selection Cut (insert right after extract_features if missing)
-            cut_blk = tab.find_first_block("visual_cut", enabled_only=False)
+            # Apply as Visual Selection Cut (place right before the source plot card or reuse an adjacent cut)
+            cut_blk: PipelineBlock | None = None
+            if src_idx > 0 and tab.blocks[src_idx - 1].block_type == "visual_cut":
+                cut_blk = tab.blocks[src_idx - 1]
+            elif 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "visual_cut":
+                cut_blk = tab.blocks[src_idx + 1]
+            else:
+                cut_blk = tab.find_first_block("visual_cut", enabled_only=False)
             if cut_blk is None:
-                cut_blk = self.add_block(tab_id, "visual_cut")
-                ef_idx = next(
-                    (i for i, b in enumerate(tab.blocks) if b.block_type == "extract_features"),
-                    None,
-                )
-                if ef_idx is not None and tab.blocks[-1].block_id == cut_blk.block_id:
+                cut_blk = self.add_block(tab_id, "visual_cut", input_var=src_resolved_in)
+                insert_at = src_idx if src_idx >= 0 else len(tab.blocks) - 1
+                if tab.blocks[-1].block_id == cut_blk.block_id:
                     tab.blocks.pop()
-                    tab.blocks.insert(ef_idx + 1, cut_blk)
+                    tab.blocks.insert(insert_at, cut_blk)
             cut_blk.enabled = True
             cut_blk.params["mode"] = "2d" if edit.kind == "selection_2d" else "1d"
             cut_blk.params["x_column"] = payload.get("x_column", "area_vs")

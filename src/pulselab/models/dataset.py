@@ -72,6 +72,8 @@ class WaveformDataset:
     @property
     def active_voltages(self) -> np.ndarray:
         assert self.active_mask is not None
+        if bool(np.all(self.active_mask)):
+            return self.voltages
         return self.voltages[self.active_mask]
 
     def with_mask(self, new_mask: np.ndarray, reason: str = "mask_updated") -> WaveformDataset:

@@ -104,7 +104,7 @@ def _read_waveform_column(
             dtype=target_dtype,
             nrows=max_samples,
             engine="c",
-            memory_map=True,
+            memory_map=False,
         )
         return frame.iloc[:, 0].to_numpy(dtype=target_dtype, copy=False)
     except ValueError:

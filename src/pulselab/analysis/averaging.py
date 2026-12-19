@@ -21,14 +21,22 @@ def compute_average_waveform(
             f"Mask shape {effective_mask.shape} does not match num_acquisitions ({dataset.num_acquisitions})."
         )
 
-    selected = dataset.voltages[effective_mask].astype(np.float64, copy=False)
+    if bool(np.all(effective_mask)):
+        selected = dataset.voltages
+    else:
+        selected = dataset.voltages[effective_mask]
     num_waveforms = int(selected.shape[0])
     if num_waveforms == 0:
         raise ValueError(f"No active waveforms available to average for run '{dataset.run_name}'.")
 
-    mean_v = np.mean(selected, axis=0)
+    mean_v = np.mean(selected, axis=0, dtype=np.float64)
     if num_waveforms > 1:
-        std_v = np.std(selected, axis=0, ddof=1)
+        sq_sum = np.zeros(selected.shape[1], dtype=np.float64)
+        chunk = 2048
+        for i in range(0, num_waveforms, chunk):
+            diff = selected[i : i + chunk] - mean_v
+            sq_sum += np.einsum("ij,ij->j", diff, diff)
+        std_v = np.sqrt(sq_sum / (num_waveforms - 1))
         sem_v = std_v / np.sqrt(num_waveforms)
     else:
         std_v = np.zeros_like(mean_v)

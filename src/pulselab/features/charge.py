@@ -7,7 +7,7 @@ from typing import Literal
 import numpy as np
 
 from pulselab.models.dataset import WaveformDataset
-from pulselab.processing.baseline import _time_window_mask
+from pulselab.processing.baseline import _time_window_slice
 
 
 def compute_integral_area(
@@ -29,22 +29,38 @@ def compute_integral_area(
             - 'negative': integrates -V(t) (negative pulses yield positive area).
             - 'signed': same as 'positive', preserving sign explicitly.
     """
-    gate_mask = _time_window_mask(dataset.time_axis_s, gate_start_s, gate_end_s)
-    time_slice = dataset.time_axis_s[gate_mask]
-    voltage_slice = dataset.voltages[:, gate_mask].astype(np.float64, copy=False)
-
     if polarity == "negative":
-        voltage_slice = -voltage_slice
-    elif polarity not in ("positive", "signed"):
+        sign = -1.0
+    elif polarity in ("positive", "signed"):
+        sign = 1.0
+    else:
         raise ValueError(f"Unknown polarity '{polarity}'. Expected 'positive', 'negative', or 'signed'.")
 
-    if method == "trapezoid":
-        # np.trapezoid introduced in NumPy 2.0; fallback to np.trapz for NumPy 1.x
-        trapezoid_fn = getattr(np, "trapezoid", None) or np.trapz
-        return trapezoid_fn(voltage_slice, x=time_slice, axis=1).astype(np.float64)
+    gate_sel = _time_window_slice(dataset.time_axis_s, gate_start_s, gate_end_s)
+    time_slice = dataset.time_axis_s[gate_sel]
+    voltage_view = dataset.voltages[:, gate_sel]
+
     if method == "sum":
-        dt = dataset.metadata.sample_interval_s
-        return (np.sum(voltage_slice, axis=1) * dt).astype(np.float64)
+        dt = float(dataset.metadata.sample_interval_s)
+        return (sign * dt * np.sum(voltage_view, axis=1, dtype=np.float64)).astype(np.float64, copy=False)
+
+    if method == "trapezoid":
+        n_pts = len(time_slice)
+        if n_pts <= 1:
+            return np.zeros(voltage_view.shape[0], dtype=np.float64)
+        # Fast exact uniform-grid trapezoid avoiding 2D float64 copy when spacing is constant
+        dt = float(time_slice[1] - time_slice[0])
+        if dt > 0.0 and bool(np.allclose(np.diff(time_slice), dt, rtol=1e-6, atol=0.0)):
+            total = np.sum(voltage_view, axis=1, dtype=np.float64)
+            edges = 0.5 * (
+                voltage_view[:, 0].astype(np.float64, copy=False)
+                + voltage_view[:, -1].astype(np.float64, copy=False)
+            )
+            return ((total - edges) * (sign * dt)).astype(np.float64, copy=False)
+        trapezoid_fn = getattr(np, "trapezoid", None) or np.trapz
+        v64 = voltage_view.astype(np.float64, copy=False)
+        return (sign * trapezoid_fn(v64, x=time_slice, axis=1)).astype(np.float64, copy=False)
+
     raise ValueError(f"Unknown integration method '{method}'. Expected 'trapezoid' or 'sum'.")
 
 

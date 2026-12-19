@@ -7,7 +7,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from pulselab.features.amplitude import compute_peak_amplitude, compute_peak_time
+from pulselab.features.amplitude import _compute_peak_amplitude_and_time
 from pulselab.features.charge import compute_charge, compute_integral_area
 from pulselab.features.timing import compute_fwhm, compute_rise_time, compute_time_over_threshold
 from pulselab.models.dataset import RunCollection, WaveformDataset
@@ -44,12 +44,11 @@ def extract_standard_features(
         data["baseline_std_v"] = baseline_std_v
 
     peak_start, peak_end = peak_window_s if peak_window_s is not None else (None, None)
-    data["peak_amplitude_v"] = compute_peak_amplitude(
+    peak_amp, peak_time = _compute_peak_amplitude_and_time(
         dataset, search_start_s=peak_start, search_end_s=peak_end, polarity=polarity
     )
-    data["peak_time_s"] = compute_peak_time(
-        dataset, search_start_s=peak_start, search_end_s=peak_end, polarity=polarity
-    )
+    data["peak_amplitude_v"] = peak_amp
+    data["peak_time_s"] = peak_time
 
     gate_start, gate_end = integration_gate_s if integration_gate_s is not None else (None, None)
     area_vs = compute_integral_area(

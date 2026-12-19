@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import dash
@@ -13,6 +14,7 @@ from dash import ALL, MATCH, Input, Output, Patch, State, ctx, dcc, no_update
 import pulselab as pl
 from pulselab_studio.codegen_export import build_multi_tab_export
 from pulselab_studio.layout import (
+    list_immediate_subfolders,
     render_card_footer,
     render_center_canvas,
     render_pipeline_list,
@@ -26,6 +28,7 @@ from pulselab_studio.pipeline import (
     get_range_spec_for_block,
     parse_line_drag,
     parse_plot_box_selection,
+    selection_changes_hybrid_lines,
 )
 
 
@@ -33,8 +36,8 @@ def _alert(msg: str, color: str = "blue", title: str | None = None) -> dmc.Alert
     return dmc.Alert(msg, title=title, color=color, variant="light", p="xs")
 
 
-def _bump(rev_data: dict[str, Any] | None) -> dict[str, Any]:
-    return {"rev": int((rev_data or {}).get("rev", 0)) + 1}
+def _bump(rev_data: dict[str, Any] | None, targets: str | list[str] = "all") -> dict[str, Any]:
+    return {"rev": int((rev_data or {}).get("rev", 0)) + 1, "targets": targets}
 
 
 def _has_real_click() -> bool:
@@ -78,8 +81,35 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return not bool(is_open)
 
     # ------------------------------------------------------------------
-    # 2. Shared Data Pool: Google Drive Local Sync, Scan, Inspect, Load, Cache
+    # 2. Shared Data Pool: Fast Folder Nav (FUSE-friendly), Google Drive Sync, Scan, Load, Cache
     # ------------------------------------------------------------------
+
+    @app.callback(
+        Output("input-folder-path", "value", allow_duplicate=True),
+        Output("select-subfolder", "data"),
+        Output("select-subfolder", "value"),
+        Output("select-subfolder", "placeholder"),
+        Input("btn-folder-up", "n_clicks"),
+        Input("select-subfolder", "value"),
+        Input("input-folder-path", "value"),
+        prevent_initial_call=True,
+    )
+    def navigate_folder_cb(_n_up, chosen_sub: str | None, cur_folder: str | None):
+        trig = ctx.triggered_id
+        cur = Path(cur_folder or ".").expanduser()
+        target = cur
+        if trig == "btn-folder-up":
+            target = cur.parent if cur.parent != cur else cur
+        elif trig == "select-subfolder":
+            if not chosen_sub:
+                return no_update, no_update, no_update, no_update
+            target = Path(chosen_sub).expanduser()
+        elif trig == "input-folder-path":
+            target = cur
+        subs = list_immediate_subfolders(target)
+        ph = "Jump to subfolder..." if subs else "No subfolders"
+        path_out = str(target) if trig in ("btn-folder-up", "select-subfolder") else no_update
+        return path_out, subs, None, ph
 
     @app.callback(
         Output("select-rclone-remote", "data"),
@@ -191,6 +221,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
         Output("data-status-alert", "children"),
+        Output("input-colab-data-dir", "value", allow_duplicate=True),
         Input("btn-load-folder", "n_clicks"),
         Input("btn-load-single", "n_clicks"),
         Input("btn-load-demo", "n_clicks"),
@@ -232,34 +263,38 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     folder_path or ".", pattern=pattern or "*", recursive=bool(recursive), max_acquisitions=max_acq_int
                 )
                 execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Loaded {len(names)} run(s) into shared Data Pool.", "teal")
+                return (
+                    _bump(rev),
+                    _alert(f"Loaded {len(names)} run(s) into shared Data Pool.", "teal"),
+                    session.suggested_colab_data_dir,
+                )
             if trig == "btn-load-single":
                 if not selected_file:
-                    return no_update, _alert("Select a discovered file first.", "yellow")
+                    return no_update, _alert("Select a discovered file first.", "yellow"), no_update
                 ds = session.load_file(selected_file, max_acquisitions=max_acq_int)
                 execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Loaded '{ds.run_name}' ({ds.num_acquisitions} acq).", "teal")
+                return _bump(rev), _alert(f"Loaded '{ds.run_name}' ({ds.num_acquisitions} acq).", "teal"), no_update
             if trig == "btn-load-demo":
                 names = session.load_demo_multi_run_set()
                 execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Loaded 4 demo runs: {', '.join(names)}", "teal")
+                return _bump(rev), _alert(f"Loaded 4 demo runs: {', '.join(names)}", "teal"), no_update
             if trig == "btn-remove-run":
                 if not manage_run or manage_run not in session.raw_runs:
-                    return no_update, _alert("Select a run to remove.", "yellow")
+                    return no_update, _alert("Select a run to remove.", "yellow"), no_update
                 session.remove_run(manage_run)
                 execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Removed '{manage_run}'.", "blue")
+                return _bump(rev), _alert(f"Removed '{manage_run}'.", "blue"), no_update
             if trig == "btn-clear-runs":
                 session.clear_all_runs()
-                return _bump(rev), _alert("Cleared shared Data Pool.", "blue")
+                return _bump(rev), _alert("Cleared shared Data Pool.", "blue"), no_update
             if trig == "btn-save-cache":
                 if not manage_run or manage_run not in session.raw_runs:
-                    return no_update, _alert("Select a run to cache.", "yellow")
+                    return no_update, _alert("Select a run to cache.", "yellow"), no_update
                 out = session.save_run_cache(manage_run, (folder_path or ".") + "/cache")
-                return no_update, _alert(f"Saved cache: {out}", "teal")
+                return no_update, _alert(f"Saved cache: {out}", "teal"), no_update
         except Exception as exc:
-            return no_update, _alert(str(exc), "red", title="Data Pool Error")
-        return no_update, no_update
+            return no_update, _alert(str(exc), "red", title="Data Pool Error"), no_update
+        return no_update, no_update, no_update
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
@@ -401,46 +436,55 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         trig = ctx.triggered_id
 
         if trig == "btn-run-pipeline":
+            for b in tab.blocks:
+                b.invalidate_cache()
             execute_tab_pipeline(session, tab.tab_id)
-            return _bump(rev), no_update
+            return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
 
         if isinstance(trig, dict):
             ttype = trig.get("type")
             if ttype == "btn-add-block":
                 session.add_block(tab.tab_id, trig["block_type"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), "right-settings"
+                return _bump(rev, targets=["tabs", "pipeline", "canvas", "inspector", "vars"]), "right-settings"
             if ttype in ("btn-pipe-select", "btn-card-select"):
                 bid = trig["block_id"]
+                prev_sel = tab.selected_block_id
+                if bid == prev_sel:
+                    return no_update, "right-settings"
                 tab.selected_block_id = bid
-                # Re-run so adjacent Waveform View immediately reflects the selected range block (Hybrid rule)
-                execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), "right-settings"
+                if selection_changes_hybrid_lines(tab, prev_sel, bid):
+                    execute_tab_pipeline(session, tab.tab_id)
+                    return _bump(rev, targets=["pipeline", "canvas", "inspector"]), "right-settings"
+                # Fast path: ZERO math & ZERO Plotly redraw — only swap inspector + card border!
+                return _bump(rev, targets=["pipeline", "inspector", "borders"]), "right-settings"
             if ttype == "btn-pipe-toggle":
                 session.toggle_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype == "btn-pipe-up":
                 session.move_block(tab.tab_id, trig["block_id"], -1)
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype == "btn-pipe-down":
                 session.move_block(tab.tab_id, trig["block_id"], +1)
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype in ("btn-pipe-del", "btn-card-del"):
                 session.remove_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["tabs", "pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype == "btn-card-pin":
                 session.toggle_pin_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype == "btn-card-picker":
+                prev_sel = tab.selected_block_id
                 session.toggle_inline_picker(tab.tab_id, trig["block_id"])
                 tab.selected_block_id = trig["block_id"]
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                tlist = ["canvas", "inspector"] if prev_sel == trig["block_id"] else ["pipeline", "canvas", "inspector"]
+                return _bump(rev, targets=tlist), no_update
             if ttype == "btn-clear-cut":
                 session.update_block_params(
                     tab.tab_id,
@@ -448,7 +492,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     {"x_min": None, "x_max": None, "y_min": None, "y_max": None},
                 )
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev), no_update
+                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
         return no_update, no_update
 
     # Inline Quick Dropdowns inside Left Pipeline, Peak/Gate switcher & Picker Run Selector on Operation Card
@@ -479,14 +523,14 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if val and val != blk.active_range_target:
                 blk.active_range_target = str(val)
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev)
+                return _bump(rev, targets=["canvas", "inspector"])
             return no_update
 
         if trig.get("type") == "select-picker-run":
             if val and val != blk.picker_run:
                 blk.picker_run = str(val)
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev)
+                return _bump(rev, targets=["canvas"])
             return no_update
 
         if trig.get("type") == "pipe-quick-select":
@@ -495,7 +539,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if blk.params.get(key) != parsed:
                 blk.params[key] = parsed
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev)
+                return _bump(rev, targets=["canvas", "inspector"])
         return no_update
 
     # ------------------------------------------------------------------
@@ -533,6 +577,9 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if cleaned == blk.input_var:
                 return no_update, no_update
             blk.input_var = cleaned
+        elif key == "__output_var__":
+            if not session.rename_block_output_var(tab.tab_id, blk.block_id, str(val or "")):
+                return no_update, no_update
         elif key == "__pin_output__":
             bval = bool(val)
             if bval == blk.pin_output:
@@ -564,8 +611,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
 
         execute_tab_pipeline(session, tab.tab_id)
         if blk.last_error:
-            return _bump(rev), _alert(blk.last_error, "red", title="Block Error")
-        return _bump(rev), no_update
+            return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(blk.last_error, "red", title="Block Error")
+        return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
 
     @app.callback(
         Output({"type": "slider-readout", "key": ALL}, "children"),
@@ -700,8 +747,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         tab.pending_edits.pop(blk.block_id, None)
         execute_tab_pipeline(session, tab.tab_id)
         if blk.last_error:
-            return _bump(rev), _alert(blk.last_error, "red", title="Block Error")
-        return _bump(rev), _alert(f"Applied heavy settings to '{blk.label}'.", "teal")
+            return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(blk.last_error, "red", title="Block Error")
+        return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(f"Applied heavy settings to '{blk.label}'.", "teal")
 
     # ------------------------------------------------------------------
     # 6. Direct Graphical Drag & Box Select (MATCH Footer — ZERO Snap-Back & ZERO Jitter!)
@@ -789,16 +836,19 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return _bump(rev)
 
     # ------------------------------------------------------------------
-    # 7. Variables Tab Inspector Selection
+    # 7. Variables Tab Inspector Selection (Lazy Table Rendering)
     # ------------------------------------------------------------------
 
     @app.callback(
         Output("variables-inspector-container", "children", allow_duplicate=True),
         Input("select-inspect-var", "value"),
+        Input("right-sidebar-tabs", "value"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
-    def select_variable_cb(var_name: str | None, session_id: str):
+    def select_variable_cb(var_name: str | None, right_tab: str | None, session_id: str):
+        if right_tab != "right-variables" and ctx.triggered_id == "right-sidebar-tabs":
+            return no_update
         session = store.get_or_create(session_id)
         tab = session.active_tab
         if var_name:
@@ -806,8 +856,25 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return render_variables_inspector(session, tab)
 
     # ------------------------------------------------------------------
-    # 8. Master Workbench Synchronization
+    # 8. Fast Card Border Highlight (0 Plotly Redraws on Selection!) & Targeted Workbench Sync
     # ------------------------------------------------------------------
+
+    @app.callback(
+        Output({"type": "cell-card", "block_id": ALL}, "style"),
+        Input("rev-store", "data"),
+        State("session-id-store", "data"),
+        prevent_initial_call=True,
+    )
+    def sync_card_borders_cb(rev_data: dict[str, Any] | None, session_id: str):
+        targets = (rev_data or {}).get("targets", "all")
+        if targets == "all" or (isinstance(targets, list) and "borders" not in targets):
+            return [no_update] * len(ctx.outputs_list)
+        session = store.get_or_create(session_id)
+        sel_id = session.active_tab.selected_block_id
+        return [
+            {"borderColor": "#228be6", "borderWidth": "2px"} if o["id"]["block_id"] == sel_id else {}
+            for o in ctx.outputs_list
+        ]
 
     @app.callback(
         Output("badge-global-runs", "children"),
@@ -827,45 +894,75 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input("rev-store", "data"),
         State("session-id-store", "data"),
         State("select-export-tabs", "value"),
+        State("right-sidebar-tabs", "value"),
     )
-    def sync_workbench_cb(_rev, session_id: str, cur_export_tabs: list[str] | None):
+    def sync_workbench_cb(
+        rev_data: dict[str, Any] | None,
+        session_id: str,
+        cur_export_tabs: list[str] | None,
+        right_tab: str | None,
+    ):
         session = store.get_or_create(session_id)
         tab = session.active_tab
-        run_names = session.raw_runs.names
-        n_runs = len(run_names)
+        targets = (rev_data or {}).get("targets", "all")
+        is_all = targets == "all"
+        tset = set(targets) if isinstance(targets, list) else set()
 
-        badge_txt = f"{n_runs} run{'s' if n_runs != 1 else ''}"
-        badge_col = "blue" if n_runs > 0 else "gray"
+        upd_data = is_all or ("data" in tset)
+        upd_tabs = is_all or ("tabs" in tset)
+        upd_pipe = is_all or ("pipeline" in tset)
+        upd_canvas = is_all or ("canvas" in tset)
+        upd_insp = is_all or ("inspector" in tset)
+        upd_vars = is_all or ("vars" in tset)
 
-        all_vars = dict(tab.variables)
-        for name, art in session.shared_artifacts.items():
-            if name not in all_vars:
-                all_vars[name] = art
-        var_opts = [{"value": v.name, "label": f"{v.name} ({v.kind})"} for v in all_vars.values()]
-        var_val = tab.selected_var_name if tab.selected_var_name in all_vars else (next(iter(all_vars), None))
-        if var_val:
-            tab.selected_var_name = var_val
+        run_names = session.raw_runs.names if upd_data else None
+        if upd_data and run_names is not None:
+            n_runs = len(run_names)
+            badge_txt: Any = f"{n_runs} run{'s' if n_runs != 1 else ''}"
+            badge_col: Any = "blue" if n_runs > 0 else "gray"
+            tab_runs_data: Any = run_names
+            tab_runs_val: Any = tab.selected_runs
+            manage_data: Any = run_names
+        else:
+            badge_txt = badge_col = tab_runs_data = tab_runs_val = manage_data = no_update
 
-        export_opts = [
-            {"value": tid, "label": f"{idx + 1}. {session.tabs[tid].title}"}
-            for idx, tid in enumerate(session.tab_order)
-        ]
-        valid_cur = [tid for tid in (cur_export_tabs or []) if tid in session.tabs]
-        export_val = valid_cur if valid_cur else list(session.tab_order)
+        if upd_vars:
+            all_vars = dict(tab.variables)
+            for name, art in session.shared_artifacts.items():
+                if name not in all_vars:
+                    all_vars[name] = art
+            var_opts: Any = [{"value": v.name, "label": f"{v.name} ({v.kind})"} for v in all_vars.values()]
+            var_val: Any = tab.selected_var_name if tab.selected_var_name in all_vars else (next(iter(all_vars), None))
+            if var_val:
+                tab.selected_var_name = var_val
+            vars_panel: Any = render_variables_inspector(session, tab) if right_tab == "right-variables" else no_update
+        else:
+            var_opts = var_val = vars_panel = no_update
+
+        if upd_tabs:
+            top_strip: Any = render_top_tab_strip(session)
+            export_opts: Any = [
+                {"value": tid, "label": f"{idx + 1}. {session.tabs[tid].title}"}
+                for idx, tid in enumerate(session.tab_order)
+            ]
+            valid_cur = [tid for tid in (cur_export_tabs or []) if tid in session.tabs]
+            export_val: Any = valid_cur if valid_cur else list(session.tab_order)
+        else:
+            top_strip = export_opts = export_val = no_update
 
         return (
             badge_txt,
             badge_col,
-            render_top_tab_strip(session),
-            run_names,
-            tab.selected_runs,
-            run_names,
-            render_pipeline_list(session, tab),
-            render_center_canvas(tab),
-            render_settings_inspector(session, tab),
+            top_strip,
+            tab_runs_data,
+            tab_runs_val,
+            manage_data,
+            render_pipeline_list(session, tab) if upd_pipe else no_update,
+            render_center_canvas(tab) if upd_canvas else no_update,
+            render_settings_inspector(session, tab) if upd_insp else no_update,
             var_opts,
             var_val,
-            render_variables_inspector(session, tab),
+            vars_panel,
             export_opts,
             export_val,
         )
@@ -902,7 +999,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     )
     def sync_export_and_code_cb(
         _rev,
-        _opened,
+        opened: bool,
         selected_tabs: list[str] | None,
         title: str,
         exec_mode: str,
@@ -912,6 +1009,9 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         mount_drive: bool,
         session_id: str,
     ):
+        # Skip all codegen work while the Export modal is closed (0 ms overhead on normal clicks!)
+        if not opened:
+            return no_update, no_update, no_update
         session = store.get_or_create(session_id)
         chosen = list(selected_tabs or session.tab_order)
         val = session.validate_export_selection(chosen)

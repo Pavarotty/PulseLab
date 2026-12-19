@@ -90,31 +90,88 @@ def _compile_custom_model(code: str, guess_text: str) -> tuple[Any, dict[str, fl
     return callables[-1], guess
 
 
+def _canonical_key(obj: Any) -> Any:
+    """Convert nested params dicts/lists into a deterministic hashable cache key."""
+    if isinstance(obj, dict):
+        return tuple((k, _canonical_key(v)) for k, v in sorted(obj.items()))
+    if isinstance(obj, (list, tuple)):
+        return tuple(_canonical_key(v) for v in obj)
+    if isinstance(obj, float):
+        return round(obj, 12)
+    return obj
+
+
+def _get_fast_preview_average(session: StudioSession, ds: pl.WaveformDataset) -> pl.AverageWaveform:
+    """Compute/cache a fast visual-picker average waveform (exact <= 2000 acq, uniform stride above)."""
+    key = (id(ds.voltages), ds.num_active_acquisitions)
+    cached = session._preview_avg_cache.get(key)
+    if cached is not None:
+        return cached
+    act = ds.active_voltages
+    n = int(act.shape[0])
+    if n == 0:
+        raise ValueError(f"No active waveforms available for '{ds.run_name}'.")
+    stride = max(1, n // 2000)
+    sample = act[::stride]
+    mean_v = np.mean(sample, axis=0, dtype=np.float64)
+    zeros = np.zeros_like(mean_v)
+    avg = pl.AverageWaveform(
+        run_name=ds.run_name,
+        time_axis_s=ds.time_axis_s,
+        mean_voltage_v=mean_v,
+        std_voltage_v=zeros,
+        sem_voltage_v=zeros,
+        num_waveforms_averaged=n,
+        alignment_method="preview",
+        vertical_unit=ds.metadata.vertical_unit,
+    )
+    if len(session._preview_avg_cache) > 256:
+        session._preview_avg_cache.clear()
+    session._preview_avg_cache[key] = avg
+    return avg
+
+
+def selection_changes_hybrid_lines(tab: AnalysisTab, old_block_id: str | None, new_block_id: str | None) -> bool:
+    """Return True only if changing selection adds/removes draggable lines on an adjacent Waveform View."""
+    if old_block_id == new_block_id:
+        return False
+    affected: set[str] = set()
+    for bid in (old_block_id, new_block_id):
+        blk = tab.get_block(bid)
+        if blk is not None and blk.has_range_picker:
+            affected.add(blk.block_id)
+    if not affected:
+        return False
+    for idx, blk in enumerate(tab.blocks):
+        if blk.enabled and blk.block_type == "waveform_view":
+            for prev_idx in range(idx - 1, -1, -1):
+                prev = tab.blocks[prev_idx]
+                if not prev.enabled:
+                    continue
+                if prev.has_range_picker:
+                    if prev.block_id in affected:
+                        return True
+                    break
+                if prev.produces_plot or prev.output_kind == "runs":
+                    break
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Tabular Variable Summaries (for the Right 'Variables' Inspector)
 # ---------------------------------------------------------------------------
 
 
-def build_tab_variable(
-    name: str,
-    kind: str,
-    value: Any,
-    producer_tab_id: str,
-    producer_block_id: str | None = None,
-    pinned: bool = False,
-) -> TabVariable:
-    """Wrap any PulseLab object into a TabVariable with a pre-formatted inspection table."""
-    head: list[str] = []
-    rows: list[list[Any]] = []
-    summary = ""
-
-    if kind == "runs":
-        runs: pl.RunCollection = value
-        head = ["Run", "Active / Total", "Samples", "Rate [GS/s]", "Mean [V]", "Peak [V]"]
+def ensure_variable_table(session: StudioSession, var: TabVariable) -> TabVariable:
+    """Populate tabular rows lazily for heavy variables so normal editing pays 0 ms."""
+    if var.table_built:
+        return var
+    if var.kind == "runs":
+        runs: pl.RunCollection = var.value
+        var.table_head = ["Run", "Active / Total", "Samples", "Rate [GS/s]", "Mean [V]", "Peak [V]"]
+        rows: list[list[Any]] = []
         for rn, ds in runs.items():
-            act = ds.active_voltages
-            mean_v = float(np.mean(act)) if act.size else float("nan")
-            peak_v = float(np.max(act)) if act.size else float("nan")
+            _, _, _, _, mean_v, peak_v = session.get_dataset_stats(ds)
             rows.append(
                 [
                     rn,
@@ -125,17 +182,17 @@ def build_tab_variable(
                     f"{peak_v:.4g}",
                 ]
             )
-        summary = f"RunCollection ({len(runs)} run(s))"
-
-    elif kind == "features":
-        fc: pl.FeatureCollection = value
+        var.table_rows = rows
+    elif var.kind == "features":
+        fc: pl.FeatureCollection = var.value
         cols: list[str] = []
         for feat in fc.values():
             for c in feat.feature_columns:
                 if c not in cols:
                     cols.append(c)
         display_cols = cols[:5]
-        head = ["Run", "Active"] + [f"{c} (mean ± std)" for c in display_cols]
+        var.table_head = ["Run", "Active"] + [f"{c} (mean ± std)" for c in display_cols]
+        rows = []
         if len(fc) > 0:
             sdf = fc.summary_table(columns=display_cols, active_only=True)
             for _, row in sdf.iterrows():
@@ -144,7 +201,36 @@ def build_tab_variable(
                     m, s = row.get(f"{c}_mean"), row.get(f"{c}_std")
                     r_vals.append(f"{m:.4g} ± {s:.3g}" if (m is not None and s is not None) else "—")
                 rows.append(r_vals)
-        summary = f"FeatureCollection ({len(fc)} run(s), {len(cols)} cols)"
+        var.table_rows = rows
+    var.table_built = True
+    return var
+
+
+def build_tab_variable(
+    name: str,
+    kind: str,
+    value: Any,
+    producer_tab_id: str,
+    producer_block_id: str | None = None,
+    pinned: bool = False,
+    version_id: int = 0,
+) -> TabVariable:
+    """Wrap any PulseLab object into a TabVariable (heavy run/feature tables build lazily on demand)."""
+    head: list[str] = []
+    rows: list[list[Any]] = []
+    summary = ""
+    built = True
+
+    if kind == "runs":
+        runs: pl.RunCollection = value
+        summary = f"RunCollection ({len(runs)} run(s))"
+        built = False
+
+    elif kind == "features":
+        fc: pl.FeatureCollection = value
+        n_cols = len(next(iter(fc.values())).feature_columns) if len(fc) > 0 else 0
+        summary = f"FeatureCollection ({len(fc)} run(s), {n_cols} cols)"
+        built = False
 
     elif kind == "average_waveforms":
         avgs: dict[str, pl.AverageWaveform] = value
@@ -212,9 +298,11 @@ def build_tab_variable(
         producer_tab_id=producer_tab_id,
         producer_block_id=producer_block_id,
         pinned=pinned,
+        version_id=version_id,
         summary=summary,
         table_head=head,
         table_rows=rows,
+        table_built=built,
     )
 
 
@@ -407,14 +495,83 @@ def _resolve_input_variable(
     )
 
 
-def _lookup_calibration(session: StudioSession, tab: AnalysisTab, calib_name: str) -> pl.SingleCellCalibration:
+def _lookup_calibration_var(session: StudioSession, tab: AnalysisTab, calib_name: str) -> TabVariable:
     if calib_name in tab.variables and tab.variables[calib_name].kind == "calibration":
-        return tab.variables[calib_name].value
+        return tab.variables[calib_name]
     if calib_name in session.shared_artifacts and session.shared_artifacts[calib_name].kind == "calibration":
-        return session.shared_artifacts[calib_name].value
+        return session.shared_artifacts[calib_name]
     raise ValueError(
         f"Calibration '{calib_name or '(none)'}' not found. Run a 'Single-Cell Calibration' block first."
     )
+
+
+def _pending_sig(edit: PendingVisualEdit | None) -> Any:
+    if edit is None:
+        return None
+    return (edit.kind, _canonical_key(edit.payload))
+
+
+def _build_picker_cached(
+    session: StudioSession,
+    tab: AnalysisTab,
+    blk: PipelineBlock,
+    in_var: TabVariable,
+    scoped_runs: pl.RunCollection,
+    scoped_names: list[str],
+) -> tuple[go.Figure | None, list[dict[str, Any]]]:
+    """Build or reuse the inline range-picker figure (independent of heavy data transform cache!)."""
+    if not (blk.has_range_picker and blk.show_inline_picker and in_var.kind == "runs"):
+        blk.cache_picker_key = ("hidden",)
+        blk.cache_picker_fig = None
+        blk.cache_picker_bindings = []
+        return None, []
+
+    spec = get_range_spec_for_block(blk)
+    spec_vals = (
+        (spec["start_key"], blk.params.get(spec["start_key"]), spec["end_key"], blk.params.get(spec["end_key"]))
+        if spec
+        else None
+    )
+    pkey = (
+        in_var.version_id,
+        in_var.name,
+        tuple(scoped_names),
+        blk.picker_run or "__COMPARE_AVG__",
+        blk.active_range_target,
+        _canonical_key(spec_vals),
+        _pending_sig(tab.pending_edits.get(blk.block_id)),
+    )
+    if blk.cache_picker_key == pkey and blk.cache_picker_fig is not None:
+        return blk.cache_picker_fig, blk.cache_picker_bindings
+
+    choice = blk.picker_run or "__COMPARE_AVG__"
+    if choice == "__COMPARE_AVG__" and len(scoped_runs) > 1:
+        avgs_preview = {rn: _get_fast_preview_average(session, ds) for rn, ds in scoped_runs.items()}
+        picker_fig = pl.plot_multi_run_average_waveforms(
+            avgs_preview,
+            time_unit="ns",
+            title=f"Input '{in_var.name}' — Compare All ({len(scoped_runs)} runs avg) • drag lines then Apply",
+        )
+    else:
+        chosen_rn = choice if choice in scoped_runs else scoped_runs.names[0]
+        picker_fig = pl.plot_waveforms_overlay(
+            scoped_runs[chosen_rn],
+            max_traces=20,
+            time_unit="ns",
+            show_legend=False,
+            title=f"Input '{in_var.name}' ({chosen_rn}) — drag lines then Apply",
+        )
+    picker_bindings = attach_1d_draggable_lines(
+        picker_fig,
+        blk,
+        time_unit="ns",
+        pending=tab.pending_edits.get(blk.block_id),
+    )
+    picker_fig.update_layout(height=275, margin={"l": 55, "r": 20, "t": 44, "b": 60})
+    blk.cache_picker_key = pkey
+    blk.cache_picker_fig = picker_fig
+    blk.cache_picker_bindings = picker_bindings
+    return picker_fig, picker_bindings
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +624,7 @@ def _scope_input_value(in_var: TabVariable, blk: PipelineBlock) -> tuple[Any, st
 
 
 def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
-    """Execute every enabled cell in ``tab_id`` sequentially with explicit Input->Output variables."""
+    """Execute enabled cells in ``tab_id`` sequentially with per-block incremental caching."""
     tab = session.tabs[tab_id]
     tab.block_results.clear()
     tab.variables.clear()
@@ -483,6 +640,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
     if len(input_runs) == 0:
         tab.last_processed_runs = pl.RunCollection()
         tab.last_features = pl.FeatureCollection()
+        tab._cached_raw_key = None
+        tab._cached_raw_var = None
         for blk in tab.blocks:
             blk.last_error = None
             blk.last_summary = "Waiting for data"
@@ -493,13 +652,27 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 )
         return
 
-    # Register initial raw_runs variable
-    raw_var = build_tab_variable("raw_runs", "runs", input_runs, producer_tab_id=tab_id, producer_block_id=None)
+    # Register initial raw_runs variable (cached across clicks while DataPool & tab runs unchanged)
+    raw_key = (session.raw_version, tuple(tab.selected_runs))
+    if tab._cached_raw_key == raw_key and tab._cached_raw_var is not None:
+        raw_var = tab._cached_raw_var
+    else:
+        raw_var = build_tab_variable(
+            "raw_runs",
+            "runs",
+            input_runs,
+            producer_tab_id=tab_id,
+            producer_block_id=None,
+            version_id=session.next_var_version(),
+        )
+        tab._cached_raw_key = raw_key
+        tab._cached_raw_var = raw_var
     tab.variables["raw_runs"] = raw_var
     if not tab.selected_var_name or tab.selected_var_name not in tab.variables:
         tab.selected_var_name = "raw_runs"
 
     latest_runs: pl.RunCollection = input_runs
+    latest_runs_ver: int = raw_var.version_id
     latest_features: pl.FeatureCollection = pl.FeatureCollection()
 
     for blk_idx, blk in enumerate(tab.blocks):
@@ -517,35 +690,78 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
             btype = blk.block_type
             p = blk.params
 
-            # Build inline visual range picker on EXACT scoped input waveforms if toggled open
-            picker_fig: go.Figure | None = None
-            picker_bindings: list[dict[str, Any]] = []
-            if blk.has_range_picker and blk.show_inline_picker and in_var.kind == "runs":
-                in_runs_for_picker: pl.RunCollection = scoped_val
-                choice = blk.picker_run or "__COMPARE_AVG__"
-                if choice == "__COMPARE_AVG__" and len(in_runs_for_picker) > 1:
-                    avgs_preview = pl.compute_multi_run_average_waveforms(in_runs_for_picker)
-                    picker_fig = pl.plot_multi_run_average_waveforms(
-                        avgs_preview,
-                        time_unit="ns",
-                        title=f"Input '{in_var.name}' — Compare All ({len(in_runs_for_picker)} runs avg) • drag lines then Apply",
-                    )
-                else:
-                    chosen_rn = choice if choice in in_runs_for_picker else in_runs_for_picker.names[0]
-                    picker_fig = pl.plot_waveforms_overlay(
-                        in_runs_for_picker[chosen_rn],
-                        max_traces=20,
-                        time_unit="ns",
-                        show_legend=False,
-                        title=f"Input '{in_var.name}' ({chosen_rn}) — drag lines then Apply",
-                    )
-                picker_bindings = attach_1d_draggable_lines(
-                    picker_fig,
-                    blk,
-                    time_unit="ns",
-                    pending=tab.pending_edits.get(blk.block_id),
+            # Build/reuse inline range picker independently of heavy transform compute
+            picker_fig, picker_bindings = _build_picker_cached(session, tab, blk, in_var, scoped_val, scoped_names)
+
+            # Build exact deterministic cache key for this block's computation
+            extra_dep: Any = None
+            if btype == "extract_features":
+                bl_blk_ref = tab.find_first_block("baseline_subtraction")
+                extra_dep = (
+                    (bl_blk_ref.params.get("window_start_ns"), bl_blk_ref.params.get("window_end_ns"))
+                    if bl_blk_ref
+                    else None
                 )
-                picker_fig.update_layout(height=275, margin={"l": 55, "r": 20, "t": 44, "b": 60})
+            elif btype == "waveform_view":
+                adj_blk = _find_adjacent_selected_range_block(tab, blk_idx)
+                if adj_blk is not None:
+                    aspec = get_range_spec_for_block(adj_blk)
+                    extra_dep = (
+                        adj_blk.block_id,
+                        adj_blk.active_range_target,
+                        aspec["start_key"] if aspec else None,
+                        adj_blk.params.get(aspec["start_key"]) if aspec else None,
+                        adj_blk.params.get(aspec["end_key"]) if aspec else None,
+                        _pending_sig(tab.pending_edits.get(blk.block_id) or tab.pending_edits.get(adj_blk.block_id)),
+                    )
+            elif btype == "single_cell_calibration":
+                if (p.get("mode") or "peaks_linear") == "average_waveform_integral":
+                    ef_ref = tab.find_first_block("extract_features")
+                    extra_dep = (
+                        latest_runs_ver,
+                        (ef_ref.params.get("gate_start_ns"), ef_ref.params.get("gate_end_ns")) if ef_ref else None,
+                    )
+            elif btype == "light_yield":
+                cname_ref = str(p.get("calib_name") or "").strip()
+                cvar_ref = _lookup_calibration_var(session, tab, cname_ref)
+                extra_dep = cvar_ref.version_id
+
+            compute_key = (
+                btype,
+                in_var.version_id,
+                blk.scope_mode,
+                tuple(blk.target_runs),
+                _canonical_key(p),
+                extra_dep,
+            )
+
+            # ---------------- CACHE HIT (0 ms recompute!) ----------------
+            if blk.cache_compute_key == compute_key and blk.cache_scope is not None:
+                tab.resolved_scopes[blk.block_id] = blk.cache_scope
+                blk.last_summary = blk.cache_summary
+                blk.last_operation_desc = blk.cache_op_desc
+                if blk.cache_output_var is not None and blk.output_var:
+                    cvar: TabVariable = blk.cache_output_var
+                    cvar.name = blk.output_var
+                    cvar.pinned = blk.pin_output
+                    tab.variables[blk.output_var] = cvar
+                    if blk.pin_output:
+                        session.shared_artifacts[blk.output_var] = cvar
+                    if cvar.kind == "runs":
+                        latest_runs = cvar.value
+                        latest_runs_ver = cvar.version_id
+                    elif cvar.kind == "features":
+                        latest_features = cvar.value
+                if blk.has_range_picker:
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        picker_figure=picker_fig, picker_shape_bindings=picker_bindings
+                    )
+                elif blk.cache_result is not None:
+                    tab.block_results[blk.block_id] = blk.cache_result
+                continue
+
+            # ---------------- CACHE MISS: execute block ----------------
+            produced_var: TabVariable | None = None
 
             # ---------------- Processing Blocks ----------------
             if btype == "invert_polarity":
@@ -553,18 +769,21 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 latest_runs = out_runs
                 blk.last_summary = f"Inverted {len(out_runs)} run(s)"
                 blk.last_operation_desc = f"[{scope_label}] Flipped voltage sign (V → -V)."
-                _store_var(session, tab, blk, "runs", out_runs)
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
 
             elif btype == "baseline_subtraction":
                 s_ns, e_ns = float(p.get("window_start_ns", -140.0)), float(p.get("window_end_ns", -20.0))
                 method = p.get("method") or "median"
-                offsets: list[float] = []
-                for ds in scoped_val.values():
-                    bl_vals, _ = pl.estimate_baseline(ds, window_start_s=_ns_to_s(s_ns), window_end_s=_ns_to_s(e_ns), method=method)
-                    offsets.append(float(np.mean(bl_vals)))
+                # Single-pass subtraction (0 duplicate median/std passes!)
                 out_runs = scoped_val.apply(
                     pl.subtract_baseline, window_start_s=_ns_to_s(s_ns), window_end_s=_ns_to_s(e_ns), method=method
                 )
+                offsets = [
+                    float(np.mean(scoped_val[rn].voltages[:, 0] - out_runs[rn].voltages[:, 0], dtype=np.float64))
+                    for rn in out_runs.names
+                    if out_runs[rn].record_length > 0
+                ]
                 latest_runs = out_runs
                 mean_off_mv = float(np.mean(offsets)) * 1e3 if offsets else 0.0
                 blk.last_summary = f"{method} [{s_ns:.1f}, {e_ns:.1f}] ns"
@@ -572,7 +791,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     f"[{scope_label}] Subtracted per-event {method} baseline in [{s_ns:.1f}, {e_ns:.1f}] ns "
                     f"(avg offset removed: {mean_off_mv:+.3g} mV)."
                 )
-                _store_var(session, tab, blk, "runs", out_runs)
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     picker_figure=picker_fig, picker_shape_bindings=picker_bindings
                 )
@@ -595,7 +815,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 latest_runs = out_runs
                 blk.last_summary = desc
                 blk.last_operation_desc = f"[{scope_label}] {desc}"
-                _store_var(session, tab, blk, "runs", out_runs)
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
 
             elif btype == "time_alignment":
                 method = p.get("method") or "leading_edge"
@@ -607,7 +828,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 latest_runs = out_runs
                 blk.last_summary = f"Aligned ({method})"
                 blk.last_operation_desc = f"[{scope_label}] Shifted waveforms to common {method} reference (frac={frac:.2f}, polarity={pol})."
-                _store_var(session, tab, blk, "runs", out_runs)
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
 
             elif btype == "crop_time_window":
                 s_ns, e_ns = float(p.get("start_ns", -100.0)), float(p.get("end_ns", 220.0))
@@ -616,7 +838,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 rec_len = next(iter(out_runs.values())).record_length
                 blk.last_summary = f"[{s_ns:.1f}, {e_ns:.1f}] ns ({rec_len} pts)"
                 blk.last_operation_desc = f"[{scope_label}] Cropped time axis to [{s_ns:.1f}, {e_ns:.1f}] ns ({rec_len} samples/waveform)."
-                _store_var(session, tab, blk, "runs", out_runs)
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     picker_figure=picker_fig, picker_shape_bindings=picker_bindings
                 )
@@ -642,7 +865,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     f"[{scope_label}] Masked waveforms outside [{min_v if min_v is not None else '-∞'}, "
                     f"{max_v if max_v is not None else '+∞'}] V → kept {kept}/{total} ({pct:.1f}%)."
                 )
-                _store_var(session, tab, blk, "runs", updated)
+                produced_var = _store_var(session, tab, blk, "runs", updated)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     picker_figure=picker_fig, picker_shape_bindings=picker_bindings
                 )
@@ -659,7 +883,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 parts = [f"{rn}: N={a.num_waveforms_averaged} (peak {np.max(a.mean_voltage_v):.3g} V)" for rn, a in avgs.items()]
                 blk.last_summary = f"{len(avgs)} averaged run(s)"
                 blk.last_operation_desc = f"[{tab.resolved_scopes[blk.block_id][0]}] Computed mean ± std/SEM → " + " | ".join(parts[:3])
-                _store_var(session, tab, blk, "average_waveforms", avgs)
+                produced_var = _store_var(session, tab, blk, "average_waveforms", avgs)
 
             elif btype == "extract_features":
                 ps, pe = float(p.get("peak_start_ns", -10.0)), float(p.get("peak_end_ns", 80.0))
@@ -687,7 +911,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     f"[{scope_label}] Extracted {', '.join(first_cols[:5])}{'…' if len(first_cols) > 5 else ''} "
                     f"using peak [{ps:.1f}, {pe:.1f}] ns and gate [{gs:.1f}, {ge:.1f}] ns."
                 )
-                _store_var(session, tab, blk, "features", out_feats)
+                produced_var = _store_var(session, tab, blk, "features", out_feats)
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     picker_figure=picker_fig, picker_shape_bindings=picker_bindings
                 )
@@ -702,6 +926,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 target = p.get("target_run") or "__ALL__"
 
                 out_feats = pl.FeatureCollection()
+                cloned_runs: pl.RunCollection | None = None
                 kept, total = 0, 0
                 for rn, feat in in_feats.items():
                     apply_here = (target == "__ALL__" or target == rn) and (
@@ -716,13 +941,17 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             mask = pl.filter_by_feature_range(feat, column_name=x_col, min_value=x_min, max_value=x_max)
                         new_feat = feat.with_mask(mask)
                         if rn in latest_runs:
-                            latest_runs.add(latest_runs[rn].with_mask(mask, reason=f"cut_{blk.block_id}"), name=rn)
+                            if cloned_runs is None:
+                                cloned_runs = pl.RunCollection(dict(latest_runs.items()))
+                            cloned_runs.add(cloned_runs[rn].with_mask(mask, reason=f"cut_{blk.block_id}"), name=rn)
                     else:
                         new_feat = feat
                     out_feats.add(new_feat, name=rn)
                     kept += new_feat.num_active
                     total += new_feat.num_rows
 
+                if cloned_runs is not None:
+                    latest_runs = cloned_runs
                 latest_features = out_feats
                 pct = (100.0 * kept / total) if total else 0.0
                 if x_min is None and x_max is None:
@@ -735,7 +964,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         + (f" × {y_col}" if mode == "2d" else "")
                         + f" → kept {kept}/{total} active events ({pct:.1f}%)."
                     )
-                _store_var(session, tab, blk, "features", out_feats)
+                produced_var = _store_var(session, tab, blk, "features", out_feats)
 
             # ---------------- Plot Blocks ----------------
             elif btype == "waveform_view":
@@ -927,7 +1156,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
 
                 fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
                 blk.last_summary = f"{model_choice} (R²={fit_res.r_squared:.4f})"
-                _store_var(session, tab, blk, "fit", fit_res)
+                produced_var = _store_var(session, tab, blk, "fit", fit_res)
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     figure=fig, summary_text=fit_res.summary_text(), metadata={"fit_result": fit_res}
                 )
@@ -972,21 +1201,20 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
 
                 fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
                 blk.last_summary = f"{blk.output_var}: {calib.single_cell_value:.4g} {calib.unit}"
-                _store_var(session, tab, blk, "calibration", calib)
+                produced_var = _store_var(session, tab, blk, "calibration", calib)
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     figure=fig, summary_text=calib.summary_text(), metadata={"calibration": calib}
                 )
 
             elif btype == "light_yield":
                 cname = str(p.get("calib_name") or "").strip()
-                calib = _lookup_calibration(session, tab, cname)
+                calib = _lookup_calibration_var(session, tab, cname).value
                 in_feats = in_var.value
                 rn = _pick_run(in_feats, p.get("run_name"))
                 tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
                 feat_target = in_feats[rn]
                 if p.get("add_pe_column", True):
                     feat_target = pl.add_photoelectron_column(feat_target, calib)
-                    in_feats.add(feat_target, name=rn)
 
                 fmin, fmax = _opt_float(p.get("fit_min")), _opt_float(p.get("fit_max"))
                 fit_range = (fmin, fmax) if (fmin is not None and fmax is not None) else None
@@ -1004,14 +1232,23 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 fig = pl.plot_histogram(hist, fit_result=fit_res)
                 fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
                 blk.last_summary = f"[WIP] {ly.photoelectrons:.1f} p.e."
-                _store_var(session, tab, blk, "light_yield", ly)
+                produced_var = _store_var(session, tab, blk, "light_yield", ly)
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     figure=fig,
                     summary_text="[WIP — pending manual physics review]\n" + ly.summary_text(),
                     metadata={"light_yield": ly},
                 )
 
+            # Commit block cache entry on clean execution
+            blk.cache_compute_key = compute_key
+            blk.cache_output_var = produced_var
+            blk.cache_scope = tab.resolved_scopes.get(blk.block_id)
+            blk.cache_result = None if blk.has_range_picker else tab.block_results.get(blk.block_id)
+            blk.cache_summary = blk.last_summary
+            blk.cache_op_desc = blk.last_operation_desc
+
         except Exception as exc:
+            blk.invalidate_cache()
             blk.last_error = str(exc)
             blk.last_summary = f"Error: {exc}"
             blk.last_operation_desc = f"Error: {exc}"
@@ -1030,9 +1267,9 @@ def _store_var(
     blk: PipelineBlock,
     kind: str,
     value: Any,
-) -> None:
+) -> TabVariable | None:
     if not blk.output_var:
-        return
+        return None
     var = build_tab_variable(
         name=blk.output_var,
         kind=kind,
@@ -1040,10 +1277,12 @@ def _store_var(
         producer_tab_id=tab.tab_id,
         producer_block_id=blk.block_id,
         pinned=blk.pin_output,
+        version_id=session.next_var_version(),
     )
     tab.variables[blk.output_var] = var
     if blk.pin_output:
         session.shared_artifacts[blk.output_var] = var
+    return var
 
 
 # ---------------------------------------------------------------------------

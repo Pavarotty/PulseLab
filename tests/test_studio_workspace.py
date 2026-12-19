@@ -25,6 +25,7 @@ from pulselab_studio import (
     parse_plot_box_selection,
 )
 from pulselab_studio.layout import (
+    list_immediate_subfolders,
     render_center_canvas,
     render_pipeline_list,
     render_settings_inspector,
@@ -488,8 +489,163 @@ def test_sliders_never_overlap_labels_and_all_15_inspectors_valid() -> None:
 
     # Prominent central Code & Export button and modal exist in root layout
     app = create_app()
+    root_tree = _to_json_tree(app.layout)
     root_ids: list[str] = []
-    _collect_all_ids(_to_json_tree(app.layout), root_ids)
+    _collect_all_ids(root_tree, root_ids)
     assert "btn-open-export-modal" in root_ids
     assert "modal-code-export" in root_ids
     assert "btn-sync-gdrive" in root_ids
+    assert "btn-folder-up" in root_ids
+    assert "select-subfolder" in root_ids
+
+    # Decluttered UI checks (Screenshots 1-4):
+    # 1. No intrusive yellow/orange "Single-Run operation:" alert in Settings
+    wfm_blk = next(b for b in blocks if b.block_type == "waveform_view")
+    tab.selected_block_id = wfm_blk.block_id
+    wfm_insp_str = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Single-Run operation:" not in wfm_insp_str
+
+    # 2. No superfluous scope explanation paragraph in Batch Settings
+    bl_blk = next(b for b in blocks if b.block_type == "baseline_subtraction")
+    tab.selected_block_id = bl_blk.block_id
+    bl_insp_str = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Batch runs on every run in the input" not in bl_insp_str
+
+    # 3. Add Block buttons use right-aligned "B" / "S" badges instead of "[Batch]" / "[Single]" in label
+    root_str = json.dumps(root_tree)
+    assert "[Batch]" not in root_str and "[Single]" not in root_str
+
+    # 4. Inline picker dropdown shows clean run names without "Run overlay:" prefix
+    bl_blk.show_inline_picker = True
+    execute_tab_pipeline(session, tab.tab_id)
+    canvas_str = json.dumps(_to_json_tree(render_center_canvas(tab)))
+    assert "Run overlay:" not in canvas_str
+
+
+def test_variable_rename_persists_propagates_and_never_reverts() -> None:
+    session = StudioSession(session_id="rename-test")
+    session.load_demo_multi_run_set()
+    tab = session.active_tab
+    ef_blk = tab.find_first_block("extract_features")
+    hist_blk = tab.find_first_block("histogram_view")
+    assert ef_blk is not None and hist_blk is not None
+
+    execute_tab_pipeline(session, tab.tab_id)
+    orig_name = ef_blk.output_var
+    hist_blk.input_var = orig_name
+    orig_ver = tab.variables[orig_name].version_id
+
+    # Rename via instant rename helper -> persists, propagates to downstream input_var, keeps version_id (0 recompute!)
+    assert session.rename_block_output_var(tab.tab_id, ef_blk.block_id, "area_sc")
+    execute_tab_pipeline(session, tab.tab_id)
+
+    assert ef_blk.output_var == "area_sc"
+    assert hist_blk.input_var == "area_sc"
+    assert "area_sc" in tab.variables and orig_name not in tab.variables
+    assert tab.variables["area_sc"].version_id == orig_ver
+
+    # Re-rendering Settings inspector still shows "area_sc" (never reverts!)
+    tab.selected_block_id = ef_blk.block_id
+    insp_str = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert '"area_sc"' in insp_str
+
+
+def test_histogram_fit_range_inserts_immediately_after_clicked_histogram_with_its_input() -> None:
+    session = StudioSession(session_id="fit-placement-test")
+    session.load_demo_multi_run_set()
+    tab = session.create_tab(title="Two Histograms", starter_blocks=False)
+
+    bl = session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    ef1 = session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="area_sc")
+    ef1.scope_mode = "subset"
+    ef1.target_runs = ["SiPM_SPE_50.0V"]
+    hist1 = session.add_block(
+        tab.tab_id,
+        "histogram_view",
+        input_var="area_sc",
+        params={"dist_mode": "multi_hist", "metric": "peak_amplitude_v"},
+    )
+    ef2 = session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="features_lyso")
+    ef2.scope_mode = "subset"
+    ef2.target_runs = ["LYSO_50.0V"]
+    hist2 = session.add_block(
+        tab.tab_id,
+        "histogram_view",
+        input_var="features_lyso",
+        params={"dist_mode": "multi_hist", "metric": "area_vs"},
+    )
+    existing_bottom_fit = session.add_block(tab.tab_id, "curve_fit", input_var="features_lyso")
+    execute_tab_pipeline(session, tab.tab_id)
+    assert bl.output_var == "runs_bl" and hist2.input_var == "features_lyso"
+
+    # Select range on FIRST histogram (hist1, peak_amplitude_v on SiPM_SPE_50.0V) and click Fit Range
+    amps = tab.variables["area_sc"].value["SiPM_SPE_50.0V"].column("peak_amplitude_v")
+    edit = parse_plot_box_selection(
+        tab,
+        hist1.block_id,
+        {"range": {"x": [float(np.quantile(amps, 0.1)), float(np.quantile(amps, 0.9))]}},
+    )
+    assert edit is not None
+    session.stage_visual_edit(tab.tab_id, hist1.block_id, edit)
+    session.apply_visual_edit(tab.tab_id, hist1.block_id, target_action="fit_range")
+    execute_tab_pipeline(session, tab.tab_id)
+
+    # New curve_fit MUST be placed IMMEDIATELY after hist1 (NOT overwrite existing_bottom_fit at the bottom!)
+    h1_idx = tab.block_index(hist1.block_id)
+    inserted_fit = tab.blocks[h1_idx + 1]
+    assert inserted_fit.block_type == "curve_fit"
+    assert inserted_fit.block_id != existing_bottom_fit.block_id
+    assert inserted_fit.input_var == "area_sc"
+    assert inserted_fit.params["metric"] == "peak_amplitude_v"
+    assert inserted_fit.params["run_name"] == "SiPM_SPE_50.0V"
+    assert inserted_fit.last_error is None
+
+
+def test_incremental_pipeline_cache_and_readonly_fuse_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = StudioSession(session_id="cache-fuse-test")
+    session.load_demo_multi_run_set()
+    tab = session.active_tab
+    bl_blk = tab.find_first_block("baseline_subtraction")
+    ef_blk = tab.find_first_block("extract_features")
+    hist_blk = tab.find_first_block("histogram_view")
+    assert bl_blk is not None and ef_blk is not None and hist_blk is not None
+
+    execute_tab_pipeline(session, tab.tab_id)
+    bl_ver_1 = tab.variables[bl_blk.output_var].version_id
+    ef_ver_1 = tab.variables[ef_blk.output_var].version_id
+
+    # Change ONLY downstream histogram metric -> upstream baseline & features MUST hit cache (same version_id!)
+    hist_blk.params["metric"] = "peak_amplitude_v"
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.variables[bl_blk.output_var].version_id == bl_ver_1
+    assert tab.variables[ef_blk.output_var].version_id == ef_ver_1
+
+    # Toggle inline picker on baseline -> baseline math output MUST hit cache!
+    bl_blk.show_inline_picker = True
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.variables[bl_blk.output_var].version_id == bl_ver_1
+    assert tab.block_results[bl_blk.block_id].picker_figure is not None
+
+    # Subfolder navigator (non-recursive) + Colab path mapping for mounted ~/gdriveuni/...
+    mount_root = tmp_path / "gdriveuni" / "Exp2026"
+    (mount_root / "RunA").mkdir(parents=True)
+    (mount_root / "RunB").mkdir(parents=True)
+    (mount_root / ".hidden").mkdir(parents=True)
+    subs = list_immediate_subfolders(mount_root)
+    assert [s["label"] for s in subs] == ["RunA", "RunB"]
+    assert StudioSession._detect_drive_mount_subpath(mount_root) == "Exp2026"
+
+    # Read-only mount fallback for save_run_cache -> falls back cleanly to ~/.cache/pulselab/npz/...
+    real_save = pl.save_dataset_cache
+    ro_dir = tmp_path / "readonly_mount" / "cache"
+
+    def _ro_once(ds: pl.WaveformDataset, out_path: Path) -> Path:
+        if str(out_path).startswith(str(ro_dir)):
+            raise OSError(30, "Read-only file system")
+        return real_save(ds, tmp_path / "fallback_npz" / out_path.name)
+
+    monkeypatch.setattr("pulselab.save_dataset_cache", _ro_once)
+    saved = session.save_run_cache("LYSO_50.0V", ro_dir)
+    assert saved.exists() and saved.name == "LYSO_50.0V.npz"

@@ -19,7 +19,22 @@ from pulselab_studio.models import (
     PipelineBlock,
     StudioSession,
 )
-from pulselab_studio.pipeline import empty_figure
+from pulselab_studio.pipeline import empty_figure, ensure_variable_table
+
+
+def list_immediate_subfolders(folder_path: str | Path) -> list[dict[str, str]]:
+    """List immediate non-hidden child folders (non-recursive, safe on FUSE mounts)."""
+    root = Path(folder_path).expanduser()
+    if not root.exists() or not root.is_dir():
+        return []
+    try:
+        dirs = sorted(
+            (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return []
+    return [{"value": str(p), "label": p.name} for p in dirs[:200]]
 
 
 # ---------------------------------------------------------------------------
@@ -41,12 +56,7 @@ def _scope_badge(tab: AnalysisTab, blk: PipelineBlock) -> dmc.Badge:
 
 def _build_add_block_catalog() -> dmc.Stack:
     sections: list[Any] = [
-        dmc.Text(
-            "Click any block to append a Colab-style cell. Badges indicate default scope "
-            "(Batch = all runs, Single = 1 run; batch blocks can be narrowed to any subset in Settings).",
-            size="xs",
-            c="dimmed",
-        )
+        dmc.Text("B = Batch (or subset) · S = Single run", size="xs", c="dimmed")
     ]
     for category in CATALOG_CATEGORIES:
         sections.append(dmc.Divider(label=category, labelPosition="left", my=4))
@@ -62,16 +72,23 @@ def _build_add_block_catalog() -> dmc.Stack:
                 if category == "Plots"
                 else "grape"
             )
-            scope_tag = "[Batch]" if spec["supports_batch"] else "[Single]"
+            is_batch = bool(spec["supports_batch"])
             sections.append(
                 dmc.Button(
-                    f"+ {spec['label']}  {scope_tag}",
+                    f"+ {spec['label']}",
                     id={"type": "btn-add-block", "block_type": btype},
                     variant="light",
                     color=color,
                     size="xs",
-                    justify="flex-start",
+                    justify="space-between",
                     fullWidth=True,
+                    rightSection=dmc.Badge(
+                        "B" if is_batch else "S",
+                        size="xs",
+                        variant="outline",
+                        color="blue" if is_batch else "orange",
+                        style={"minWidth": "20px"},
+                    ),
                 )
             )
     return dmc.Stack(sections, gap=4)
@@ -382,9 +399,9 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
             if (res and res.picker_figure is not None)
             else empty_figure("Load data to pick range visually.", height=250)
         )
-        # Run / Multi-run comparison selector directly inside the inline range picker!
-        picker_opts = [{"value": "__COMPARE_AVG__", "label": f"Compare All ({len(scoped_run_names)} runs avg overlay)"}] + [
-            {"value": rn, "label": f"Run overlay: {rn}"} for rn in scoped_run_names
+        # Run / Multi-run comparison selector directly inside the inline range picker (clean run names)
+        picker_opts = [{"value": "__COMPARE_AVG__", "label": f"Compare All ({len(scoped_run_names)} runs avg)"}] + [
+            {"value": rn, "label": rn} for rn in scoped_run_names
         ]
         picker_toolbar: list[Any] = [
             dmc.Select(
@@ -429,6 +446,7 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
         )
 
     return dmc.Paper(
+        id={"type": "cell-card", "block_id": blk.block_id},
         withBorder=True,
         p="xs",
         radius="md",
@@ -511,7 +529,14 @@ def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
         )
     )
 
-    return dmc.Paper(withBorder=True, p="sm", radius="md", style=border_style, children=children)
+    return dmc.Paper(
+        id={"type": "cell-card", "block_id": blk.block_id},
+        withBorder=True,
+        p="sm",
+        radius="md",
+        style=border_style,
+        children=children,
+    )
 
 
 def render_center_canvas(tab: AnalysisTab) -> Any:
@@ -583,17 +608,17 @@ def _time_bounds_ns(session: StudioSession, tab: AnalysisTab, blk: PipelineBlock
     datasets = _scoped_runs_for_inspector(session, tab, blk)
     if not datasets:
         return (-200.0, 400.0)
-    t_min = min(float(ds.time_axis_s[0] * 1e9) for ds in datasets)
-    t_max = max(float(ds.time_axis_s[-1] * 1e9) for ds in datasets)
-    return (round(t_min, 1), round(t_max, 1))
+    stats = [session.get_dataset_stats(ds) for ds in datasets]
+    return (round(min(s[0] for s in stats), 1), round(max(s[1] for s in stats), 1))
 
 
 def _voltage_bounds(session: StudioSession, tab: AnalysisTab, blk: PipelineBlock | None = None) -> tuple[float, float]:
     datasets = _scoped_runs_for_inspector(session, tab, blk)
     if not datasets:
         return (-1.0, 1.0)
-    vmin = min(float(np.nanmin(ds.voltages)) for ds in datasets)
-    vmax = max(float(np.nanmax(ds.voltages)) for ds in datasets)
+    stats = [session.get_dataset_stats(ds) for ds in datasets]
+    vmin = min(s[2] for s in stats)
+    vmax = max(s[3] for s in stats)
     pad = max(abs(vmax - vmin) * 0.1, 0.01)
     return (round(vmin - pad, 4), round(vmax + pad, 4))
 
@@ -646,22 +671,17 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         ),
     ]
 
-    # Explicit Batch vs Subset / Single-Run Scope panel!
+    # Compact Batch vs Subset Scope toggle (no clutter or intrusive banners)
     if blk.supports_batch:
         controls.extend(
             [
-                dmc.Text("Execution Scope (Batch vs Subset/Single Run)", size="xs", fw=600, mt=2),
-                dmc.Text(
-                    "Batch runs on every run in the input; Subset lets you run only on 1 or more selected runs.",
-                    size="xs",
-                    c="dimmed",
-                ),
+                dmc.Text("Scope", size="xs", fw=600, mt=2),
                 dmc.SegmentedControl(
                     id={"type": "param-instant", "key": "__scope_mode__"},
                     value=blk.scope_mode if blk.scope_mode in ("batch", "subset") else "batch",
                     size="xs",
                     data=[
-                        {"value": "batch", "label": f"Batch (all {len(avail_run_names)} runs)"},
+                        {"value": "batch", "label": f"Batch ({len(avail_run_names)})"},
                         {"value": "subset", "label": "Single / Subset"},
                     ],
                 ),
@@ -671,35 +691,27 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
             controls.append(
                 dmc.MultiSelect(
                     id={"type": "param-instant", "key": "__target_runs__"},
-                    label="Target run(s) for this block",
+                    label="Target run(s)",
                     placeholder="Pick 1 or more runs",
                     value=[r for r in blk.target_runs if r in avail_run_names],
                     data=avail_run_names,
                     size="xs",
                 )
             )
-    else:
-        controls.append(
-            dmc.Alert(
-                "Single-Run operation: acts on one selected run at a time (except Multi-Run Average on an AverageWaveform input).",
-                color="orange",
-                variant="light",
-                p="xs",
-            )
-        )
 
     if blk.output_kind is not None:
         controls.extend(
             [
                 dmc.TextInput(
-                    id={"type": "param-deferred", "key": "__output_var__"},
-                    label="Output variable name (click Apply to rename)",
+                    id={"type": "param-instant", "key": "__output_var__"},
+                    label="Output variable name",
                     value=blk.output_var,
+                    debounce=True,
                     size="xs",
                 ),
                 dmc.Switch(
                     id={"type": "param-switch-instant", "key": "__pin_output__"},
-                    label="Save / Pin variable for reuse in other tabs",
+                    label="Pin variable for other tabs",
                     checked=bool(blk.pin_output),
                     size="xs",
                 ),
@@ -1074,7 +1086,7 @@ def render_variables_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.
         return dmc.Stack([dmc.Text("No variables yet. Load data to inspect variables in tabular format.", size="xs", c="dimmed")])
 
     chosen = tab.selected_var_name if tab.selected_var_name in all_vars else next(iter(all_vars.keys()))
-    var = all_vars[chosen]
+    var = ensure_variable_table(session, all_vars[chosen])
     owner_title = session.tabs[var.producer_tab_id].title if var.producer_tab_id in session.tabs else "Session"
 
     children: list[Any] = [
@@ -1133,6 +1145,7 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
     initial_dir = default_data_dir or str(Path.cwd())
     initial_session = str(uuid.uuid4())
     initial_remotes = pl.list_rclone_remotes()
+    initial_subfolders = list_immediate_subfolders(initial_dir)
 
     header = dmc.AppShellHeader(
         dmc.Group(
@@ -1215,57 +1228,25 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                             [
                                 dmc.Text("Shared Data Pool (all tabs)", size="xs", fw=600),
                                 dmc.Button("Load Demo Multi-Run Set (4 runs)", id="btn-load-demo", color="teal", size="xs", fullWidth=True),
-                                # Local Google Drive Connector!
-                                dmc.Divider(label="Google Drive (Local Sync & Cache)", labelPosition="left"),
-                                dmc.Select(
-                                    id="select-gdrive-backend",
-                                    label="Drive backend",
-                                    value="auto",
-                                    size="xs",
-                                    data=[
-                                        {"value": "auto", "label": "Auto (rclone / Shared URL / API)"},
-                                        {"value": "rclone", "label": "rclone remote (e.g. gdrive:Folder)"},
-                                        {"value": "gdown", "label": "Shared Drive folder URL (gdown)"},
-                                        {"value": "api", "label": "Google Drive API OAuth (credentials.json)"},
-                                    ],
-                                ),
+                                # Local Folder / Mounted Google Drive (FUSE read-only friendly!)
+                                dmc.Divider(label="Local / Mounted Drive Folder", labelPosition="left"),
+                                dmc.TextInput(id="input-folder-path", label="Folder path", value=initial_dir, debounce=True, size="xs"),
                                 dmc.Group(
                                     [
+                                        dmc.Button("↑ Up", id="btn-folder-up", size="xs", variant="subtle"),
                                         dmc.Select(
-                                            id="select-rclone-remote",
-                                            placeholder="Detected rclone remotes" if initial_remotes else "No rclone remote yet (run 'rclone config')",
-                                            data=initial_remotes,
-                                            value=initial_remotes[0] if initial_remotes else None,
+                                            id="select-subfolder",
+                                            placeholder="Jump to subfolder..." if initial_subfolders else "No subfolders",
+                                            data=initial_subfolders,
+                                            value=None,
+                                            searchable=True,
+                                            clearable=True,
                                             size="xs",
                                             style={"flex": 1},
                                         ),
-                                        dmc.Button("↻", id="btn-refresh-rclone", size="xs", variant="subtle"),
                                     ],
                                     gap=4,
                                 ),
-                                dmc.TextInput(
-                                    id="input-gdrive-source",
-                                    label="Drive path / Folder URL / ID",
-                                    placeholder="gdrive:PulseLabData/run1  or  https://drive.google.com/drive/folders/...",
-                                    size="xs",
-                                ),
-                                dmc.TextInput(
-                                    id="input-gdrive-creds",
-                                    label="OAuth credentials.json (API mode only)",
-                                    placeholder="Optional",
-                                    size="xs",
-                                ),
-                                dmc.Button(
-                                    "Sync & Load from Google Drive",
-                                    id="btn-sync-gdrive",
-                                    color="indigo",
-                                    variant="light",
-                                    size="xs",
-                                    fullWidth=True,
-                                ),
-                                # Local Folder / Files
-                                dmc.Divider(label="Local Folder / Files", labelPosition="left"),
-                                dmc.TextInput(id="input-folder-path", label="Folder path", value=initial_dir, size="xs"),
                                 dmc.Group(
                                     [
                                         dmc.TextInput(id="input-folder-pattern", label="Pattern", value="*", size="xs", style={"flex": 1}),
@@ -1302,6 +1283,72 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                                         dmc.Button("Clear", id="btn-clear-runs", size="xs", color="red", variant="outline", style={"flex": 1}),
                                     ],
                                     gap=4,
+                                ),
+                                # Optional Remote Sync (collapsed by default; ideal when Drive isn't FUSE-mounted)
+                                dmc.Accordion(
+                                    variant="contained",
+                                    radius="sm",
+                                    children=[
+                                        dmc.AccordionItem(
+                                            value="remote-gdrive",
+                                            children=[
+                                                dmc.AccordionControl("Remote Drive Sync (copy / URL)"),
+                                                dmc.AccordionPanel(
+                                                    dmc.Stack(
+                                                        [
+                                                            dmc.Select(
+                                                                id="select-gdrive-backend",
+                                                                label="Backend",
+                                                                value="auto",
+                                                                size="xs",
+                                                                data=[
+                                                                    {"value": "auto", "label": "Auto (rclone / Shared URL / API)"},
+                                                                    {"value": "rclone", "label": "rclone copy (remote:Folder)"},
+                                                                    {"value": "gdown", "label": "Shared Drive folder URL (gdown)"},
+                                                                    {"value": "api", "label": "Google Drive API OAuth"},
+                                                                ],
+                                                            ),
+                                                            dmc.Group(
+                                                                [
+                                                                    dmc.Select(
+                                                                        id="select-rclone-remote",
+                                                                        placeholder="Detected rclone remotes" if initial_remotes else "No rclone remote",
+                                                                        data=initial_remotes,
+                                                                        value=initial_remotes[0] if initial_remotes else None,
+                                                                        size="xs",
+                                                                        style={"flex": 1},
+                                                                    ),
+                                                                    dmc.Button("↻", id="btn-refresh-rclone", size="xs", variant="subtle"),
+                                                                ],
+                                                                gap=4,
+                                                            ),
+                                                            dmc.TextInput(
+                                                                id="input-gdrive-source",
+                                                                label="Drive path / Folder URL / ID",
+                                                                placeholder="gdrive:PulseLabData/run1 or URL",
+                                                                size="xs",
+                                                            ),
+                                                            dmc.TextInput(
+                                                                id="input-gdrive-creds",
+                                                                label="OAuth credentials.json (API only)",
+                                                                placeholder="Optional",
+                                                                size="xs",
+                                                            ),
+                                                            dmc.Button(
+                                                                "Sync & Load from Google Drive",
+                                                                id="btn-sync-gdrive",
+                                                                color="indigo",
+                                                                variant="light",
+                                                                size="xs",
+                                                                fullWidth=True,
+                                                            ),
+                                                        ],
+                                                        gap="xs",
+                                                    )
+                                                ),
+                                            ],
+                                        )
+                                    ],
                                 ),
                             ],
                             gap="xs",
