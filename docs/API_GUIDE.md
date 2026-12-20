@@ -237,16 +237,16 @@ runs = pl.load_multiple_runs(
 - **Returns**: `RunCollection`.
 
 ### `discover_run_files`
-Scans a folder and returns all recognized oscilloscope run paths in sorted order (skipping companion data files when a format uses paired header/data files).
+Scans a folder and returns all recognized oscilloscope run paths in sorted order (skipping companion data files when a format uses paired header/data files). Supports flat folders, per-run subfolders (`waveforms/<run>/<run>.csv`), and arbitrary recursive trees via `folder_layout`.
 
 ```python
-files = pl.discover_run_files(directory, pattern="*", recursive=False)
+files = pl.discover_run_files(directory, pattern="*", recursive=False, folder_layout="auto")
 ```
-- **Parameters**: `directory` (`str | Path`), `pattern` (glob filter, e.g. `"*50V*.csv"`), `recursive` (`True` to include subfolders).
+- **Parameters**: `directory` (`str | Path`), `pattern` (glob filter, e.g. `"*50V*.csv"`), `recursive` (`True` to scan all nested subfolders), `folder_layout` (`"auto"`, `"flat"`, `"run_subfolders"`, or `"recursive"`).
 - **Returns**: `list[Path]`.
 
 ### `load_folder`
-Loads **every recognized run inside a folder** directly into a `RunCollection` — ideal for studying a whole measurement campaign on Google Drive or locally.
+Loads **every recognized run inside a folder** directly into a `RunCollection` — ideal for studying a whole measurement campaign on Google Drive or locally. Supports flat folders, per-run subfolders (`waveforms/<run>/<run>.csv`), and automatic `.npz` cache lookup from a separate `processed_dir` before parsing heavy raw oscilloscope files.
 
 ```python
 runs = pl.load_folder(
@@ -256,13 +256,20 @@ runs = pl.load_folder(
     format_name="auto",
     max_acquisitions=None,
     dtype=np.float32,
+    folder_layout="auto",
+    processed_dir=None,
 )
 ```
-- **Parameters**: `directory`, optional glob `pattern` (e.g. `"*.csv"` or `"*.npz"`), `recursive`, `format_name`, `max_acquisitions`, `dtype`.
-- **Returns**: `RunCollection` (keys are filename stems, or relative paths when `recursive=True`).
+- **Parameters**: `directory`, optional glob `pattern` (e.g. `"*.csv"` or `"*.npz"`), `recursive`, `format_name`, `max_acquisitions`, `dtype`, `folder_layout` (`"auto"`, `"flat"`, `"run_subfolders"`, `"recursive"`), `processed_dir` (optional folder containing pre-saved `<run_name>.npz` caches checked automatically before reading raw files).
+- **Returns**: `RunCollection` (keys are clean run names without duplicating `<run>/<run>` when a subfolder matches its inner filename).
 - **Example**:
   ```python
-  runs = pl.load_folder("/content/drive/MyDrive/SiPM_Scan", pattern="*.csv", max_acquisitions=3000)
+  runs = pl.load_folder(
+      "/home/pava/gdriveuni/Thesis/CTC/Data/waveforms",
+      folder_layout="auto",
+      processed_dir="/home/pava/gdriveuni/Thesis/CTC/Data/processed",
+      max_acquisitions=5000,
+  )
   ```
 
 ### `list_rclone_remotes`
@@ -647,14 +654,14 @@ avgs = pl.compute_multi_run_average_waveforms(corrected_runs, masks=None)
 ### Non-Destructive Event Selection & Cuts
 
 #### `filter_by_feature_range`
-Returns a boolean mask keeping acquisitions whose value in `column_name` falls in `[min_value, max_value]` (either bound can be `None`).
+Returns a boolean mask keeping acquisitions whose value in `column_name` falls in `[min_value, max_value]` (either bound can be `None`; set `invert=True` to exclude events inside the range instead).
 
 ```python
-mask = pl.filter_by_feature_range(feats, "area_vs", min_value=1e-9, max_value=4e-9)
+mask = pl.filter_by_feature_range(feats, "area_vs", min_value=1e-9, max_value=4e-9, invert=False)
 ```
 
 #### `filter_by_2d_box`
-Returns a boolean mask keeping acquisitions inside a rectangular 2D region (e.g., an Area vs Amplitude band).
+Returns a boolean mask keeping acquisitions inside (or outside when `invert=True`) a rectangular 2D region (e.g., an Area vs Amplitude band).
 
 ```python
 mask = pl.filter_by_2d_box(
@@ -663,14 +670,34 @@ mask = pl.filter_by_2d_box(
     y_column="area_vs",
     x_range=(0.01, 0.05),
     y_range=(0.5e-9, 3.0e-9),
+    invert=False,
 )
 ```
 
 #### `filter_saturated_waveforms`
-Returns a boolean mask rejecting acquisitions that clip below `min_voltage_v` or above `max_voltage_v`.
+Returns a boolean mask rejecting acquisitions that clip below `min_voltage_v` or above `max_voltage_v` (set `invert=True` to select only the clipping events).
 
 ```python
 clean_mask = pl.filter_saturated_waveforms(raw, min_voltage_v=-0.5, max_voltage_v=0.5)
+```
+
+#### `filter_waveforms_by_window`
+Filters waveforms using single or double voltage thresholds either across the full trace or inside a time window `time_window_s=(t_start_s, t_end_s)`. Choose:
+- `rule="peak"`: checks whether each waveform's **peak amplitude** (`max` in the window) falls inside `[min_voltage_v, max_voltage_v]` — ideal for selecting pulse-height bands without being fooled by 0 V baseline points.
+- `rule="any"` (**Trigger**): keeps the entire waveform if **at least one sample** in the window enters `[min_voltage_v, max_voltage_v]`.
+- `rule="all"` (**Stay Inside**): requires **every sample** in the window to remain inside `[min_voltage_v, max_voltage_v]` (anti-saturation / baseline stability).
+
+Set `invert=True` to exclude matching events instead.
+
+```python
+mask = pl.filter_waveforms_by_window(
+    corrected,
+    min_voltage_v=0.05,
+    max_voltage_v=0.35,
+    time_window_s=(-10e-9, 150e-9),
+    rule="peak",
+    invert=False,
+)
 ```
 
 #### `combine_masks`
@@ -917,6 +944,12 @@ pl.plot_multi_run_scatter(feature_collection, x_column="peak_amplitude_v", y_col
 Two-panel diagnostic figure showing the fitted finger spectrum on the left and the fitted peak positions vs peak index $k$ (with linear calibration line) on the right.
 ```python
 pl.plot_single_cell_calibration(spe_hist, calib).show()
+```
+
+### `plot_xy_fit`
+Plots 1D `(x, y)` scatter or multi-run parameter trends with optional vertical error bars (`y_err`) and an overlaid `FitResult` curve (for example, fitted photopeak area vs temperature or voltage).
+```python
+pl.plot_xy_fit(temps_c, areas, y_err=area_errs, fit_result=trend_fit, x_label="Temperature [°C]", y_label="1-Cell Area [V·s]").show()
 ```
 
 ---

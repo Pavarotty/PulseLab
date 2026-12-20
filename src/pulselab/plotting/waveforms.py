@@ -23,7 +23,9 @@ def _apply_common_layout(
     fig.update_layout(
         title=dict(text=title, x=0.01, xanchor="left", y=0.97, yanchor="top"),
         xaxis_title=xaxis_title,
+        xaxis=dict(exponentformat="power"),
         yaxis_title=yaxis_title,
+        yaxis=dict(exponentformat="power"),
         template=DEFAULT_TEMPLATE,
         hovermode="closest",
         showlegend=show_legend,

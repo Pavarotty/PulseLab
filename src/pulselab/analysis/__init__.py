@@ -37,6 +37,7 @@ from pulselab.analysis.selection import (
     filter_by_2d_box,
     filter_by_feature_range,
     filter_saturated_waveforms,
+    filter_waveforms_by_window,
 )
 
 __all__ = [
@@ -59,6 +60,7 @@ __all__ = [
     "filter_by_2d_box",
     "filter_by_feature_range",
     "filter_saturated_waveforms",
+    "filter_waveforms_by_window",
     "fit_average_waveform",
     "fit_function",
     "fit_gaussian_peak",

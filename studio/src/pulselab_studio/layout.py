@@ -1,4 +1,11 @@
-"""3-zone Colab-like workbench layout for Studio v2.2 (local GDrive, Batch/Subset scope, instant vs deferred Settings)."""
+"""3-zone Colab-like workbench layout for PulseLab Studio v3.0.
+
+Key v3.0 UX upgrades:
+- Clean reorganized Data tab with dedicated Loaded Data menu & editable Run Metadata table
+- Baseline Subtraction first, Invert Polarity second; unified Visual Cut; Fit Function; Output; Section / Note
+- Foolproof compact permanent Settings status indicator (All settings applied / Unapplied settings / Error)
+- Dynamic, clutter-free Settings per input type and model
+"""
 
 from __future__ import annotations
 
@@ -7,19 +14,29 @@ from pathlib import Path
 from typing import Any
 
 import dash_mantine_components as dmc
-import numpy as np
+import pandas as pd
 from dash import dcc, html
 
 import pulselab as pl
 from pulselab_studio.models import (
     BLOCK_CATALOG,
     CATALOG_CATEGORIES,
+    COMPUTE_PRESETS,
     AnalysisTab,
     PendingVisualEdit,
     PipelineBlock,
     StudioSession,
 )
-from pulselab_studio.pipeline import empty_figure, ensure_variable_table
+from pulselab_studio.pipeline import (
+    FIT_MODEL_OPTIONS,
+    available_output_param_options,
+    collect_output_source_vars,
+    compute_settings_status,
+    empty_figure,
+    ensure_variable_table,
+    resolve_visual_cut_axes,
+    resolve_visual_cut_mode,
+)
 
 
 def list_immediate_subfolders(folder_path: str | Path) -> list[dict[str, str]]:
@@ -38,7 +55,7 @@ def list_immediate_subfolders(folder_path: str | Path) -> list[dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Helpers & Badges
+# Badges, Permanent Settings Status Indicator, and Add Block Catalog
 # ---------------------------------------------------------------------------
 
 
@@ -46,48 +63,90 @@ def _scope_badge(tab: AnalysisTab, blk: PipelineBlock) -> dmc.Badge:
     scope_info = tab.resolved_scopes.get(blk.block_id)
     if scope_info:
         label = scope_info[0]
+    elif blk.block_type == "section_note":
+        label = "NOTE"
+    elif blk.block_type == "output_view":
+        label = "OUTPUT"
+    elif blk.block_type == "compute_fn":
+        label = "COMPUTE"
     else:
         label = "BATCH" if (blk.supports_batch and blk.scope_mode == "batch") else (
             "SUBSET" if blk.scope_mode == "subset" else "SINGLE RUN"
         )
-    color = "blue" if label.startswith("BATCH") else ("teal" if label.startswith("SUBSET") else "orange")
+    color = (
+        "gray"
+        if label == "NOTE"
+        else "cyan"
+        if label == "COMPUTE"
+        else "violet"
+        if label.startswith("OUTPUT") or label.startswith("TABLE") or label.startswith("SERIES")
+        else "blue"
+        if label.startswith("BATCH")
+        else "teal"
+        if label.startswith("SUBSET")
+        else "orange"
+    )
     return dmc.Badge(label, size="xs", color=color, variant="dot")
+
+
+def render_settings_status_bar(state: str, color: str, message: str) -> dmc.Paper:
+    """Compact permanent foolproof indicator bar below 'Apply Settings'."""
+    bg_map = {"teal": "teal.0", "orange": "orange.0", "red": "red.0", "gray": "gray.0"}
+    txt_map = {"teal": "teal.9", "orange": "orange.9", "red": "red.9", "gray": "dimmed"}
+    dot_map = {"teal": "●", "orange": "●", "red": "▲", "gray": "○"}
+    return dmc.Paper(
+        withBorder=True,
+        radius="sm",
+        px="xs",
+        py=4,
+        bg=bg_map.get(color, "gray.0"),
+        style={"borderColor": f"var(--mantine-color-{color}-4)" if color != "gray" else "#dee2e6"},
+        children=dmc.Group(
+            [
+                dmc.Text(dot_map.get(color, "●"), size="xs", fw=700, c=txt_map.get(color, "dimmed")),
+                dmc.Text(message, size="xs", fw=600, c=txt_map.get(color, "dimmed"), lineClamp=2, style={"flex": 1}),
+            ],
+            gap=6,
+            wrap="nowrap",
+            align="center",
+        ),
+    )
 
 
 def _build_add_block_catalog() -> dmc.Stack:
     sections: list[Any] = [
-        dmc.Text("B = Batch (or subset) · S = Single run", size="xs", c="dimmed")
+        dmc.Text("B = Batch · S = Single · fx = Compute · O = Output · MD = Note", size="xs", c="dimmed")
     ]
+    cat_colors = {
+        "Processing": "blue",
+        "Features & Transforms": "teal",
+        "Plots & Output": "indigo",
+        "Fitting & Calibration": "grape",
+        "Organization": "gray",
+    }
+    badge_colors = {"B": "blue", "S": "orange", "fx": "cyan", "O": "violet", "MD": "gray"}
+
     for category in CATALOG_CATEGORIES:
         sections.append(dmc.Divider(label=category, labelPosition="left", my=4))
         for btype, spec in BLOCK_CATALOG.items():
             if spec["category"] != category:
                 continue
-            color = (
-                "blue"
-                if category == "Processing"
-                else "teal"
-                if category == "Features & Transforms"
-                else "indigo"
-                if category == "Plots"
-                else "grape"
-            )
-            is_batch = bool(spec["supports_batch"])
+            code = str(spec.get("badge_code", "B" if spec["supports_batch"] else "S"))
             sections.append(
                 dmc.Button(
                     f"+ {spec['label']}",
                     id={"type": "btn-add-block", "block_type": btype},
                     variant="light",
-                    color=color,
+                    color=cat_colors.get(category, "blue"),
                     size="xs",
                     justify="space-between",
                     fullWidth=True,
                     rightSection=dmc.Badge(
-                        "B" if is_batch else "S",
+                        code,
                         size="xs",
                         variant="outline",
-                        color="blue" if is_batch else "orange",
-                        style={"minWidth": "20px"},
+                        color=badge_colors.get(code, "gray"),
+                        style={"minWidth": "22px"},
                     ),
                 )
             )
@@ -111,6 +170,233 @@ def render_top_tab_strip(session: StudioSession) -> dmc.Group:
     return dmc.Group(items, gap=4, wrap="nowrap")
 
 
+# ---------------------------------------------------------------------------
+# Dedicated Loaded Data Menu & Editable Run Metadata (Left 'Data' Tab)
+# ---------------------------------------------------------------------------
+
+
+def render_loaded_data_panel(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
+    """Dedicated clear overview of currently loaded runs, per-run actions, and physical Run Metadata."""
+    run_names = session.raw_runs.names
+    n_runs = len(run_names)
+
+    if n_runs == 0:
+        return dmc.Paper(
+            withBorder=True,
+            p="xs",
+            radius="sm",
+            bg="gray.0",
+            children=dmc.Stack(
+                [
+                    dmc.Group(
+                        [
+                            dmc.Text("Loaded Data", size="xs", fw=700),
+                            dmc.Badge("0 runs", size="xs", color="gray", variant="light"),
+                        ],
+                        justify="space-between",
+                    ),
+                    dmc.Text(
+                        "No runs loaded yet. Pick a folder above and click Load Folder (or Scan → Load File).",
+                        size="xs",
+                        c="dimmed",
+                    ),
+                ],
+                gap=4,
+            ),
+        )
+
+    run_rows: list[Any] = []
+    for rn in run_names:
+        ds = session.raw_runs[rn]
+        rate_gs = ds.metadata.sampling_rate_hz / 1e9
+        run_rows.append(
+            dmc.Paper(
+                withBorder=True,
+                px="xs",
+                py=4,
+                radius="xs",
+                children=dmc.Group(
+                    [
+                        dmc.Stack(
+                            [
+                                dmc.Text(rn, size="xs", fw=600, lineClamp=1),
+                                dmc.Text(
+                                    f"{ds.num_active_acquisitions:,} acq · {ds.record_length} pts · {rate_gs:.2g} GS/s",
+                                    size="10px",
+                                    c="dimmed",
+                                ),
+                            ],
+                            gap=0,
+                            style={"flex": 1, "minWidth": 0},
+                        ),
+                        dmc.Group(
+                            [
+                                dmc.Button(
+                                    ".npz",
+                                    id={"type": "btn-run-cache", "run_name": rn},
+                                    size="compact-xs",
+                                    variant="light",
+                                    color="blue",
+                                ),
+                                dmc.Button(
+                                    "×",
+                                    id={"type": "btn-run-remove", "run_name": rn},
+                                    size="compact-xs",
+                                    variant="subtle",
+                                    color="red",
+                                ),
+                            ],
+                            gap=2,
+                            wrap="nowrap",
+                        ),
+                    ],
+                    justify="space-between",
+                    align="center",
+                    gap=4,
+                    wrap="nowrap",
+                ),
+            )
+        )
+
+    # Editable Run Metadata sub-section (physical scan parameters like temperature_c, voltage_v, resistance_ohm)
+    meta_cols = list(session.run_metadata_columns)
+    meta_rows: list[Any] = []
+    if meta_cols:
+        col_badges = dmc.Group(
+            [
+                dmc.Button(
+                    f"{c} ×",
+                    id={"type": "btn-del-meta-col", "col": c},
+                    size="compact-xs",
+                    variant="light",
+                    color="gray",
+                )
+                for c in meta_cols
+            ],
+            gap=4,
+            wrap="wrap",
+        )
+        meta_rows.append(col_badges)
+        for rn in run_names:
+            entry = session.run_metadata.get(rn, {})
+            inputs = [
+                dmc.TextInput(
+                    id={"type": "input-meta-val", "run_name": rn, "col": c},
+                    label=c,
+                    value="" if entry.get(c) is None else str(entry.get(c)),
+                    debounce=True,
+                    size="xs",
+                    style={"flex": 1, "minWidth": "78px"},
+                )
+                for c in meta_cols
+            ]
+            meta_rows.append(
+                dmc.Paper(
+                    withBorder=True,
+                    p=6,
+                    radius="xs",
+                    bg="gray.0",
+                    children=dmc.Stack(
+                        [
+                            dmc.Text(rn, size="11px", fw=600, lineClamp=1),
+                            dmc.Group(inputs, gap=4, wrap="wrap"),
+                        ],
+                        gap=3,
+                    ),
+                )
+            )
+    else:
+        meta_rows.append(
+            dmc.Text(
+                "No physical parameters yet. Click 'Auto-parse' or add a column (e.g. temperature_c).",
+                size="xs",
+                c="dimmed",
+            )
+        )
+
+    return dmc.Stack(
+        [
+            dmc.Paper(
+                withBorder=True,
+                p="xs",
+                radius="sm",
+                children=dmc.Stack(
+                    [
+                        dmc.Group(
+                            [
+                                dmc.Group(
+                                    [
+                                        dmc.Text("Loaded Data", size="xs", fw=700),
+                                        dmc.Badge(f"{n_runs} run{'s' if n_runs != 1 else ''}", size="xs", color="blue", variant="light"),
+                                    ],
+                                    gap=6,
+                                ),
+                                dmc.Group(
+                                    [
+                                        dmc.Button("Save All .npz", id={"type": "btn-save-all-cache", "idx": 0}, size="compact-xs", color="blue", variant="light"),
+                                        dmc.Button("Clear All", id={"type": "btn-clear-runs", "idx": 0}, size="compact-xs", color="red", variant="subtle"),
+                                    ],
+                                    gap=4,
+                                ),
+                            ],
+                            justify="space-between",
+                        ),
+                        dmc.ScrollArea(mah=210, type="auto", children=dmc.Stack(run_rows, gap=4)),
+                    ],
+                    gap=6,
+                ),
+            ),
+            dmc.Accordion(
+                variant="contained",
+                radius="sm",
+                value="run-metadata" if meta_cols else None,
+                children=[
+                    dmc.AccordionItem(
+                        value="run-metadata",
+                        children=[
+                            dmc.AccordionControl(f"Run Metadata ({len(meta_cols)} param{'s' if len(meta_cols) != 1 else ''})"),
+                            dmc.AccordionPanel(
+                                dmc.Stack(
+                                    [
+                                        dmc.Group(
+                                            [
+                                                dmc.TextInput(
+                                                    id={"type": "input-new-meta-col", "idx": 0},
+                                                    placeholder="e.g. temperature_c",
+                                                    size="xs",
+                                                    style={"flex": 1},
+                                                ),
+                                                dmc.Button("+ Add", id={"type": "btn-add-meta-col", "idx": 0}, size="xs", variant="light"),
+                                            ],
+                                            gap=4,
+                                        ),
+                                        dmc.Button(
+                                            "Auto-parse from filenames",
+                                            id={"type": "btn-auto-parse-meta", "idx": 0},
+                                            size="xs",
+                                            variant="subtle",
+                                            color="teal",
+                                            fullWidth=True,
+                                        ),
+                                        dmc.ScrollArea(mah=220, type="auto", children=dmc.Stack(meta_rows, gap=4)),
+                                    ],
+                                    gap=6,
+                                )
+                            ),
+                        ],
+                    )
+                ],
+            ),
+        ],
+        gap="xs",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Card Footers & Left Pipeline List
+# ---------------------------------------------------------------------------
+
+
 def render_card_footer(
     block_id: str,
     pending: PendingVisualEdit | None,
@@ -121,7 +407,7 @@ def render_card_footer(
         buttons: list[Any] = [
             dmc.Button("Apply", id={"type": "btn-card-apply", "block_id": block_id}, size="compact-xs", color="orange")
         ]
-        if pending.kind in ("selection_1d", "selection_2d"):
+        if pending.kind in ("selection_1d", "selection_2d") and pending.payload.get("input_kind", "features") == "features":
             buttons.extend(
                 [
                     dmc.Button("Fit Range", id={"type": "btn-card-apply-fit", "block_id": block_id}, size="compact-xs", color="blue", variant="light"),
@@ -174,7 +460,12 @@ def render_pipeline_list(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
         status_color = "red" if blk.last_error else ("teal" if blk.enabled else "gray")
 
         in_name = tab.resolved_inputs.get(blk.block_id, blk.input_var or "auto")
-        flow_label = f"{in_name} → {blk.output_var}" if blk.output_var else f"in: {in_name}"
+        if blk.block_type == "section_note":
+            flow_label = "Markdown / Note"
+        elif blk.output_var:
+            flow_label = f"{in_name} → {blk.output_var}"
+        else:
+            flow_label = f"in: {in_name}"
 
         item_children: list[Any] = [
             dmc.Group(
@@ -219,7 +510,6 @@ def render_pipeline_list(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
             dmc.Text(blk.last_summary or "", size="xs", c=status_color, lineClamp=1),
         ]
 
-        # Inline quick selectors right inside key Pipeline blocks
         if blk.block_type == "waveform_view":
             item_children.append(
                 dmc.Group(
@@ -317,8 +607,55 @@ def render_pipeline_list(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
 
 
 # ---------------------------------------------------------------------------
-# Center Sequential Cell Canvas
+# Center Sequential Cell Canvas (Notes, Operation Cards, Plot Cards, Output Cards)
 # ---------------------------------------------------------------------------
+
+
+def _render_note_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Paper:
+    is_sel = blk.block_id == tab.selected_block_id
+    border_style = (
+        {"borderColor": "#228be6", "borderWidth": "2px", "borderLeft": "4px solid #228be6"}
+        if is_sel
+        else {"borderLeft": "4px solid #868e96"}
+    )
+    title_txt = str(blk.params.get("title") or "").strip()
+    body_txt = str(blk.params.get("text") or "").strip()
+    children: list[Any] = [
+        dmc.Group(
+            [
+                dmc.Group(
+                    [
+                        dmc.Badge(f"Cell {idx + 1}", size="xs", color="gray", variant="light"),
+                        dmc.Badge("NOTE", size="xs", color="gray", variant="outline"),
+                        dmc.Title(title_txt or "Section Note", order=5),
+                    ],
+                    gap=6,
+                ),
+                dmc.Group(
+                    [
+                        dmc.Button("Edit Note", id={"type": "btn-card-select", "block_id": blk.block_id}, size="compact-xs", variant="filled" if is_sel else "light"),
+                        dmc.Button("×", id={"type": "btn-card-del", "block_id": blk.block_id}, size="compact-xs", variant="subtle", color="red"),
+                    ],
+                    gap=4,
+                ),
+            ],
+            justify="space-between",
+            wrap="wrap",
+        )
+    ]
+    if body_txt:
+        children.append(
+            dcc.Markdown(body_txt, style={"fontSize": "13px", "marginTop": "4px", "marginBottom": "0px", "color": "#495057"})
+        )
+    return dmc.Paper(
+        id={"type": "cell-card", "block_id": blk.block_id},
+        withBorder=True,
+        p="xs",
+        radius="md",
+        bg="gray.0",
+        style=border_style,
+        children=children,
+    )
 
 
 def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Paper:
@@ -327,12 +664,18 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
     in_name = tab.resolved_inputs.get(blk.block_id, blk.input_var or "auto")
     res = tab.block_results.get(blk.block_id)
     scoped_run_names = (tab.resolved_scopes.get(blk.block_id) or ("", []))[1]
+    in_kind = (res.metadata.get("input_kind") if res else None) or "runs"
 
     actions: list[Any] = []
     if blk.has_range_picker:
+        pick_lbl = (
+            ("Hide Cut Picker" if blk.show_inline_picker else "Pick Cut Visually")
+            if blk.block_type == "visual_cut"
+            else ("Hide Range Picker" if blk.show_inline_picker else "Pick Range Visually")
+        )
         actions.append(
             dmc.Button(
-                "Hide Range Picker" if blk.show_inline_picker else "Pick Range Visually",
+                pick_lbl,
                 id={"type": "btn-card-picker", "block_id": blk.block_id},
                 size="compact-xs",
                 variant="filled" if blk.show_inline_picker else "light",
@@ -361,6 +704,17 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
         ]
     )
 
+    out_badges: list[Any] = [
+        dmc.Badge(
+            f"Out: {blk.output_var}" if blk.output_var else "Out: —",
+            size="xs",
+            color="violet" if blk.pin_output else "teal",
+            variant="light",
+        )
+    ]
+    if blk.block_type == "visual_cut" and blk.output_var and f"{blk.output_var}_runs" in tab.variables:
+        out_badges.append(dmc.Badge(f"+ {blk.output_var}_runs", size="xs", color="cyan", variant="outline"))
+
     body: list[Any] = [
         dmc.Group(
             [
@@ -371,12 +725,7 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
                         _scope_badge(tab, blk),
                         dmc.Badge(f"In: {in_name}", size="xs", color="gray", variant="light"),
                         dmc.Text("→", size="xs", c="dimmed"),
-                        dmc.Badge(
-                            f"Out: {blk.output_var}" if blk.output_var else "Out: —",
-                            size="xs",
-                            color="violet" if blk.pin_output else "teal",
-                            variant="light",
-                        ),
+                        *out_badges,
                     ],
                     gap=6,
                 ),
@@ -397,10 +746,9 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
         picker_fig = (
             res.picker_figure
             if (res and res.picker_figure is not None)
-            else empty_figure("Load data to pick range visually.", height=250)
+            else empty_figure("Load data in the Data tab to pick range visually.", height=250)
         )
-        # Run / Multi-run comparison selector directly inside the inline range picker (clean run names)
-        picker_opts = [{"value": "__COMPARE_AVG__", "label": f"Compare All ({len(scoped_run_names)} runs avg)"}] + [
+        picker_opts = [{"value": "__COMPARE_AVG__", "label": f"Compare All ({len(scoped_run_names)} runs)"}] + [
             {"value": rn, "label": rn} for rn in scoped_run_names
         ]
         picker_toolbar: list[Any] = [
@@ -409,7 +757,7 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
                 value=blk.picker_run if (blk.picker_run == "__COMPARE_AVG__" or blk.picker_run in scoped_run_names) else "__COMPARE_AVG__",
                 data=picker_opts,
                 size="xs",
-                style={"minWidth": "230px"},
+                style={"minWidth": "220px"},
             )
         ]
         if blk.block_type == "extract_features":
@@ -429,8 +777,12 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
             dcc.Graph(
                 id={"type": "picker-graph", "block_id": blk.block_id},
                 figure=picker_fig,
-                config={"edits": {"shapePosition": True}, "displaylogo": False},
-                style={"height": "275px", "marginTop": "4px"},
+                config={
+                    "edits": {"shapePosition": True},
+                    "modeBarButtonsToAdd": ["select2d"] if blk.block_type == "visual_cut" else [],
+                    "displaylogo": False,
+                },
+                style={"height": "280px", "marginTop": "4px"},
             )
         )
         body.append(
@@ -440,7 +792,24 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
                 children=render_card_footer(
                     blk.block_id,
                     tab.pending_edits.get(blk.block_id),
-                    "Drag the 2 dashed lines on the input waveforms (switch run or compare all above), then click Apply.",
+                    "Drag any enabled line (or Box Select on Visual Cut), then click Apply.",
+                ),
+            )
+        )
+
+    if blk.block_type == "compute_fn" and res and res.table_head and res.table_rows and not blk.last_error:
+        body.append(
+            dmc.ScrollArea(
+                mah=200,
+                type="auto",
+                mt=6,
+                children=dmc.Table(
+                    striped=True,
+                    highlightOnHover=True,
+                    withTableBorder=True,
+                    withColumnBorders=True,
+                    fz="xs",
+                    data={"head": res.table_head, "body": res.table_rows},
                 ),
             )
         )
@@ -461,10 +830,9 @@ def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
     border_style = {"borderColor": "#228be6", "borderWidth": "2px"} if is_sel else {}
     in_name = tab.resolved_inputs.get(blk.block_id, blk.input_var or "auto")
     res = tab.block_results.get(blk.block_id)
-    fig = res.figure if (res and res.figure is not None) else empty_figure("Run pipeline to render plot.")
 
     badges: list[Any] = [
-        dmc.Badge(f"Cell {idx + 1}", size="xs", color="blue", variant="filled"),
+        dmc.Badge(f"Cell {idx + 1}", size="xs", color="violet" if blk.block_type == "output_view" else "blue", variant="filled"),
         dmc.Title(blk.label, order=6),
         _scope_badge(tab, blk),
         dmc.Badge(f"In: {in_name}", size="xs", color="gray", variant="light"),
@@ -499,27 +867,51 @@ def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
 
     children: list[Any] = [
         dmc.Group([dmc.Group(badges, gap=6), dmc.Group(actions, gap=4)], justify="space-between", mb=4, wrap="wrap"),
-        dcc.Graph(
-            id={"type": "canvas-graph", "block_id": blk.block_id},
-            figure=fig,
-            config={
-                "edits": {"shapePosition": blk.block_type == "waveform_view"},
-                "modeBarButtonsToAdd": ["select2d"],
-                "displaylogo": False,
-            },
-            style={"height": "380px"},
-        ),
     ]
+
+    is_table_only = blk.block_type == "output_view" and (blk.params.get("output_mode") or "table") == "table" and not (res and res.error)
+    if not is_table_only:
+        fig = res.figure if (res and res.figure is not None) else empty_figure("Load data in the Data tab to render plot.")
+        can_drag_shapes = blk.block_type in ("waveform_view", "curve_fit")
+        children.append(
+            dcc.Graph(
+                id={"type": "canvas-graph", "block_id": blk.block_id},
+                figure=fig,
+                config={
+                    "edits": {"shapePosition": can_drag_shapes},
+                    "modeBarButtonsToAdd": ["select2d"],
+                    "displaylogo": False,
+                },
+                style={"height": "380px"},
+            )
+        )
 
     if res and res.error:
         children.append(dmc.Alert(res.error, color="red", variant="light", p="xs", mt=4))
-    elif res and res.summary_text and blk.block_type in ("curve_fit", "single_cell_calibration", "light_yield"):
-        children.append(dmc.Code(res.summary_text, block=True, mt=4))
+    else:
+        if res and res.table_head and res.table_rows:
+            children.append(
+                dmc.ScrollArea(
+                    mah=220 if not is_table_only else 340,
+                    type="auto",
+                    mt=4,
+                    children=dmc.Table(
+                        striped=True,
+                        highlightOnHover=True,
+                        withTableBorder=True,
+                        withColumnBorders=True,
+                        fz="xs",
+                        data={"head": res.table_head, "body": res.table_rows},
+                    ),
+                )
+            )
+        elif res and res.summary_text and blk.block_type in ("single_cell_calibration", "light_yield"):
+            children.append(dmc.Code(res.summary_text, block=True, mt=4))
 
     idle_hint = (
-        res.summary_text
-        if (res and res.summary_text and blk.block_type not in ("curve_fit", "single_cell_calibration", "light_yield"))
-        else blk.last_summary or "Ready"
+        "Drag vertical Fit lines to adjust range, then click Apply."
+        if blk.block_type == "curve_fit"
+        else (res.summary_text if (res and res.summary_text and blk.block_type not in ("single_cell_calibration", "light_yield")) else blk.last_summary or "Ready")
     )
     children.append(
         html.Div(
@@ -548,8 +940,12 @@ def render_center_canvas(tab: AnalysisTab) -> Any:
             radius="md",
             children=dmc.Stack(
                 [
-                    dmc.Title(f"{tab.title} — Empty Cell Flow", order=4, c="dimmed"),
-                    dmc.Text("Add processing, feature, average, plot, or fit blocks from the Left 'Add Block' panel.", size="sm", c="dimmed"),
+                    dmc.Title(f"{tab.title} — Empty Workspace", order=4, c="dimmed"),
+                    dmc.Text(
+                        "1. Load a run folder or file in the Left 'Data' tab.  2. Add processing, cut, plot, fit, or output blocks from 'Add Block'.",
+                        size="sm",
+                        c="dimmed",
+                    ),
                 ],
                 align="center",
             ),
@@ -568,7 +964,10 @@ def render_center_canvas(tab: AnalysisTab) -> Any:
         plot_buffer.clear()
 
     for idx, blk in enabled_blocks:
-        if blk.produces_plot:
+        if blk.block_type == "section_note":
+            _flush_plots()
+            flow_elements.append(_render_note_card(idx, blk, tab))
+        elif blk.produces_plot:
             plot_buffer.append(_render_plot_card(idx, blk, tab))
         else:
             _flush_plots()
@@ -579,7 +978,7 @@ def render_center_canvas(tab: AnalysisTab) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Right Sidebar: Settings (Instant vs Heavy Controls) & Variables Table
+# Right Sidebar: Dynamic Settings Inspector & Tabular Variables Explorer
 # ---------------------------------------------------------------------------
 
 
@@ -624,24 +1023,48 @@ def _voltage_bounds(session: StudioSession, tab: AnalysisTab, blk: PipelineBlock
 
 
 def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
-    """Render Settings controls cleanly split into Instant (auto-apply) vs Heavy/Deferred (Apply button).
-
-    Sliders use ``labelAlwaysOn=False`` so floating thumb numbers never cover the label text!
-    """
+    """Render clean, dynamic Settings controls tailored to the selected cell's type & active input."""
     blk = tab.get_block(tab.selected_block_id)
     if blk is None:
         return dmc.Stack([dmc.Text("Select a cell in the Pipeline or click 'Settings' on any card.", size="xs", c="dimmed")])
 
     p = blk.params
     btype = blk.block_type
+
+    # Section / Note has ultra-clean text-only settings
+    if btype == "section_note":
+        return dmc.Stack(
+            [
+                dmc.Group([dmc.Title("Section / Note", order=5), _scope_badge(tab, blk)], justify="space-between"),
+                dmc.Text(BLOCK_CATALOG[btype]["description"], size="xs", c="dimmed"),
+                dmc.TextInput(
+                    id={"type": "param-deferred", "key": "title"},
+                    label="Section title",
+                    value=str(p.get("title") or ""),
+                    size="xs",
+                ),
+                dmc.Textarea(
+                    id={"type": "param-deferred", "key": "text"},
+                    label="Note / Markdown text",
+                    value=str(p.get("text") or ""),
+                    minRows=4,
+                    autosize=True,
+                    size="xs",
+                ),
+            ],
+            gap="xs",
+        )
+
     t_min, t_max = _time_bounds_ns(session, tab, blk)
     t_step = max(round((t_max - t_min) / 200.0, 2), 0.1)
 
     in_name = tab.resolved_inputs.get(blk.block_id, "")
     in_var_obj = tab.variables.get(in_name) or session.shared_artifacts.get(in_name)
+    in_kind = in_var_obj.kind if in_var_obj else (blk.input_kinds[0] if blk.input_kinds else "runs")
+
     if in_var_obj and in_var_obj.kind in ("runs", "features"):
         avail_run_names = in_var_obj.value.names
-    elif in_var_obj and in_var_obj.kind == "average_waveforms":
+    elif in_var_obj and in_var_obj.kind in ("average_waveforms", "fit_collection"):
         avail_run_names = list(in_var_obj.value.keys())
     else:
         avail_run_names = tab.last_processed_runs.names if len(tab.last_processed_runs) else session.resolve_tab_input_runs(tab).names
@@ -661,18 +1084,21 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
     controls: list[Any] = [
         dmc.Group([dmc.Title(blk.label, order=5), _scope_badge(tab, blk)], justify="space-between"),
         dmc.Text(BLOCK_CATALOG[btype]["description"], size="xs", c="dimmed"),
-        # Instant Input Variable selection (no Apply needed)
-        dmc.Select(
-            id={"type": "param-instant", "key": "__input_var__"},
-            label="Input variable (applies immediately)",
-            value=blk.input_var,
-            data=in_opts,
-            size="xs",
-        ),
     ]
 
-    # Compact Batch vs Subset Scope toggle (no clutter or intrusive banners)
-    if blk.supports_batch:
+    if btype not in ("output_view", "compute_fn"):
+        controls.append(
+            dmc.Select(
+                id={"type": "param-instant", "key": "__input_var__"},
+                label="Input variable",
+                value=blk.input_var,
+                data=in_opts,
+                size="xs",
+            )
+        )
+
+    # Batch vs Subset Scope toggle (for batch-capable blocks whose input has multiple runs)
+    if blk.supports_batch and in_kind in ("runs", "features", "average_waveforms"):
         controls.extend(
             [
                 dmc.Text("Scope", size="xs", fw=600, mt=2),
@@ -720,11 +1146,8 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
 
     controls.append(dmc.Divider())
 
-    # ---------------- Block-specific controls ----------------
-    if btype == "invert_polarity":
-        controls.append(dmc.Text("Flips voltage sign (V → -V) on the scoped input runs.", size="xs"))
-
-    elif btype == "baseline_subtraction":
+    # ---------------- Block-specific dynamic controls ----------------
+    if btype == "baseline_subtraction":
         s_val = float(p.get("window_start_ns", t_min))
         e_val = float(p.get("window_end_ns", min(t_max, t_min + 0.25 * (t_max - t_min))))
         controls.extend(
@@ -756,44 +1179,56 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
             ]
         )
 
+    elif btype == "invert_polarity":
+        controls.append(dmc.Text("Flips voltage sign (V → -V) on the scoped input runs.", size="xs"))
+
     elif btype == "smoothing_filter":
-        controls.extend(
-            [
-                dmc.SegmentedControl(
-                    id={"type": "param-instant", "key": "filter_type"},
-                    value=p.get("filter_type", "moving_average"),
-                    data=[
-                        {"value": "moving_average", "label": "Moving Avg"},
-                        {"value": "lowpass", "label": "Low-Pass"},
-                        {"value": "savgol", "label": "SavGol"},
-                    ],
-                ),
-                dmc.Text(f"Window [samples]: {p.get('window_samples', 5)}", id={"type": "slider-readout", "key": "window_samples"}, size="xs", fw=600, mt=4),
-                dmc.Slider(
-                    id={"type": "param-deferred", "key": "window_samples"},
-                    min=3,
-                    max=51,
-                    step=2,
-                    value=int(p.get("window_samples") or 5),
-                    updatemode="drag",
-                    labelAlwaysOn=False,
-                    mt=4,
-                    mb=6,
-                ),
-                dmc.Text(f"Low-Pass Cutoff [MHz]: {p.get('cutoff_mhz', 80.0)}", id={"type": "slider-readout", "key": "cutoff_mhz"}, size="xs", fw=600),
-                dmc.Slider(
-                    id={"type": "param-deferred", "key": "cutoff_mhz"},
-                    min=5,
-                    max=500,
-                    step=5,
-                    value=float(p.get("cutoff_mhz") or 80.0),
-                    updatemode="drag",
-                    labelAlwaysOn=False,
-                    mt=4,
-                    mb=6,
-                ),
-            ]
+        ftype = p.get("filter_type", "moving_average")
+        controls.append(
+            dmc.SegmentedControl(
+                id={"type": "param-instant", "key": "filter_type"},
+                value=ftype,
+                data=[
+                    {"value": "moving_average", "label": "Moving Avg"},
+                    {"value": "lowpass", "label": "Low-Pass"},
+                    {"value": "savgol", "label": "SavGol"},
+                ],
+            )
         )
+        if ftype in ("moving_average", "savgol"):
+            controls.extend(
+                [
+                    dmc.Text(f"Window [samples]: {p.get('window_samples', 5)}", id={"type": "slider-readout", "key": "window_samples"}, size="xs", fw=600, mt=4),
+                    dmc.Slider(
+                        id={"type": "param-deferred", "key": "window_samples"},
+                        min=3,
+                        max=51,
+                        step=2,
+                        value=int(p.get("window_samples") or 5),
+                        updatemode="drag",
+                        labelAlwaysOn=False,
+                        mt=4,
+                        mb=6,
+                    ),
+                ]
+            )
+        if ftype == "lowpass":
+            controls.extend(
+                [
+                    dmc.Text(f"Low-Pass Cutoff [MHz]: {p.get('cutoff_mhz', 80.0)}", id={"type": "slider-readout", "key": "cutoff_mhz"}, size="xs", fw=600, mt=4),
+                    dmc.Slider(
+                        id={"type": "param-deferred", "key": "cutoff_mhz"},
+                        min=5,
+                        max=500,
+                        step=5,
+                        value=float(p.get("cutoff_mhz") or 80.0),
+                        updatemode="drag",
+                        labelAlwaysOn=False,
+                        mt=4,
+                        mb=6,
+                    ),
+                ]
+            )
 
     elif btype == "time_alignment":
         controls.extend(
@@ -833,30 +1268,6 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                     updatemode="drag",
                     labelAlwaysOn=False,
                     color="violet",
-                    mt=4,
-                    mb=6,
-                ),
-            ]
-        )
-
-    elif btype == "saturation_cut":
-        vmin, vmax = _voltage_bounds(session, tab, blk)
-        v_step = max(round((vmax - vmin) / 100.0, 4), 0.0005)
-        cur_min, cur_max = max(vmin, float(p.get("min_v", vmin))), min(vmax, float(p.get("max_v", vmax)))
-        controls.extend(
-            [
-                dmc.Switch(id={"type": "param-switch-instant", "key": "use_min"}, label="Enforce min horizontal line", checked=bool(p.get("use_min", False))),
-                dmc.Switch(id={"type": "param-switch-instant", "key": "use_max"}, label="Enforce max horizontal line", checked=bool(p.get("use_max", True))),
-                dmc.Text(f"Voltage Limits [V]: [{cur_min:.4g}, {cur_max:.4g}]", id={"type": "slider-readout", "key": "range:min_v:max_v"}, size="xs", fw=600, mt=4),
-                dmc.RangeSlider(
-                    id={"type": "param-deferred", "key": "range:min_v:max_v"},
-                    min=vmin,
-                    max=vmax,
-                    step=v_step,
-                    value=[cur_min, cur_max],
-                    updatemode="drag",
-                    labelAlwaysOn=False,
-                    color="red",
                     mt=4,
                     mb=6,
                 ),
@@ -920,20 +1331,189 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         )
 
     elif btype == "visual_cut":
-        target_opts = [{"value": "__ALL__", "label": "All runs in scope"}] + [{"value": r, "label": r} for r in avail_run_names]
-        x_s = f"[{p.get('x_min'):.4g}, {p.get('x_max'):.4g}]" if (p.get("x_min") is not None and p.get("x_max") is not None) else "Drag on a plot"
-        y_s = f"[{p.get('y_min'):.4g}, {p.get('y_max'):.4g}]" if (p.get("y_min") is not None and p.get("y_max") is not None) else "—"
+        cmode = resolve_visual_cut_mode(in_kind, p.get("cut_mode"))
+        controls.append(
+            dmc.SegmentedControl(
+                id={"type": "param-instant", "key": "keep_inside"},
+                value="keep" if bool(p.get("keep_inside", True)) else "exclude",
+                size="xs",
+                data=[{"value": "keep", "label": "Keep Inside"}, {"value": "exclude", "label": "Exclude Inside"}],
+            )
+        )
+        if in_kind in ("runs", "average_waveforms"):
+            vmin, vmax = _voltage_bounds(session, tab, blk)
+            mode_opts = (
+                [
+                    {"value": "peak", "label": "Peak"},
+                    {"value": "trigger", "label": "Trigger"},
+                    {"value": "stay_inside", "label": "Stay Inside"},
+                    {"value": "crop", "label": "Crop"},
+                ]
+                if in_kind == "average_waveforms"
+                else [
+                    {"value": "peak", "label": "Peak"},
+                    {"value": "trigger", "label": "Trigger"},
+                    {"value": "stay_inside", "label": "Stay Inside"},
+                ]
+            )
+            controls.extend(
+                [
+                    dmc.SegmentedControl(
+                        id={"type": "param-instant", "key": "cut_mode"},
+                        value=cmode,
+                        size="xs",
+                        data=mode_opts,
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Switch(id={"type": "param-switch-instant", "key": "use_y_min"}, label="V min", checked=bool(p.get("use_y_min", False)), size="xs"),
+                            dmc.Switch(id={"type": "param-switch-instant", "key": "use_y_max"}, label="V max", checked=bool(p.get("use_y_max", True)), size="xs"),
+                        ],
+                        gap="md",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.TextInput(id={"type": "param-deferred", "key": "y_min"}, label="V min [V]", placeholder=f"{vmin:.4g}", value="" if p.get("y_min") is None else f"{p['y_min']:.8g}", size="xs", style={"flex": 1}),
+                            dmc.TextInput(id={"type": "param-deferred", "key": "y_max"}, label="V max [V]", placeholder=f"{vmax:.4g}", value="" if p.get("y_max") is None else f"{p['y_max']:.8g}", size="xs", style={"flex": 1}),
+                        ],
+                        gap="xs",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Switch(id={"type": "param-switch-instant", "key": "use_x_min"}, label="T min", checked=bool(p.get("use_x_min", False)), size="xs"),
+                            dmc.Switch(id={"type": "param-switch-instant", "key": "use_x_max"}, label="T max", checked=bool(p.get("use_x_max", False)), size="xs"),
+                        ],
+                        gap="md",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.TextInput(id={"type": "param-deferred", "key": "x_min"}, label="T min [ns]", placeholder=f"{t_min:.1f}", value="" if p.get("x_min") is None else f"{p['x_min']:.8g}", size="xs", style={"flex": 1}),
+                            dmc.TextInput(id={"type": "param-deferred", "key": "x_max"}, label="T max [ns]", placeholder=f"{t_max:.1f}", value="" if p.get("x_max") is None else f"{p['x_max']:.8g}", size="xs", style={"flex": 1}),
+                        ],
+                        gap="xs",
+                    ),
+                ]
+            )
+        else:  # features
+            faxes = resolve_visual_cut_axes(p.get("feature_axes"), p.get("cut_mode"))
+            controls.extend(
+                [
+                    dmc.SegmentedControl(
+                        id={"type": "param-instant", "key": "cut_mode"},
+                        value=cmode,
+                        size="xs",
+                        data=[
+                            {"value": "in_region", "label": "In Region"},
+                            {"value": "trigger_run", "label": "Trigger (Whole Run)"},
+                        ],
+                    ),
+                    dmc.SegmentedControl(
+                        id={"type": "param-instant", "key": "feature_axes"},
+                        value=faxes,
+                        size="xs",
+                        data=[{"value": "1d_x", "label": "1D X"}, {"value": "1d_y", "label": "1D Y"}, {"value": "2d_box", "label": "2D Box"}],
+                    ),
+                ]
+            )
+            if faxes in ("1d_x", "2d_box"):
+                controls.extend(
+                    [
+                        dmc.Select(id={"type": "param-instant", "key": "x_column"}, label="X column", value=p.get("x_column", "area_vs"), data=metric_opts, size="xs"),
+                        dmc.Group(
+                            [
+                                dmc.Switch(id={"type": "param-switch-instant", "key": "use_x_min"}, label="X min", checked=bool(p.get("use_x_min", False)), size="xs"),
+                                dmc.Switch(id={"type": "param-switch-instant", "key": "use_x_max"}, label="X max", checked=bool(p.get("use_x_max", False)), size="xs"),
+                            ],
+                            gap="md",
+                        ),
+                        dmc.Group(
+                            [
+                                dmc.TextInput(id={"type": "param-deferred", "key": "x_min"}, label="X min", value="" if p.get("x_min") is None else f"{p['x_min']:.8g}", size="xs", style={"flex": 1}),
+                                dmc.TextInput(id={"type": "param-deferred", "key": "x_max"}, label="X max", value="" if p.get("x_max") is None else f"{p['x_max']:.8g}", size="xs", style={"flex": 1}),
+                            ],
+                            gap="xs",
+                        ),
+                    ]
+                )
+            if faxes in ("1d_y", "2d_box"):
+                controls.extend(
+                    [
+                        dmc.Select(id={"type": "param-instant", "key": "y_column"}, label="Y column", value=p.get("y_column", "peak_amplitude_v"), data=metric_opts, size="xs"),
+                        dmc.Group(
+                            [
+                                dmc.Switch(id={"type": "param-switch-instant", "key": "use_y_min"}, label="Y min", checked=bool(p.get("use_y_min", False)), size="xs"),
+                                dmc.Switch(id={"type": "param-switch-instant", "key": "use_y_max"}, label="Y max", checked=bool(p.get("use_y_max", False)), size="xs"),
+                            ],
+                            gap="md",
+                        ),
+                        dmc.Group(
+                            [
+                                dmc.TextInput(id={"type": "param-deferred", "key": "y_min"}, label="Y min", value="" if p.get("y_min") is None else f"{p['y_min']:.8g}", size="xs", style={"flex": 1}),
+                                dmc.TextInput(id={"type": "param-deferred", "key": "y_max"}, label="Y max", value="" if p.get("y_max") is None else f"{p['y_max']:.8g}", size="xs", style={"flex": 1}),
+                            ],
+                            gap="xs",
+                        ),
+                    ]
+                )
+            controls.append(
+                dmc.Switch(
+                    id={"type": "param-switch-instant", "key": "sync_masked_runs"},
+                    label="Also emit synced masked waveforms (_runs)",
+                    checked=bool(p.get("sync_masked_runs", True)),
+                    size="xs",
+                )
+            )
+
+        controls.append(
+            dmc.Button("Clear Cut Bounds", id={"type": "btn-clear-cut", "block_id": blk.block_id}, color="orange", variant="light", size="xs")
+        )
+
+    elif btype == "compute_fn":
+        all_var_opts = [
+            {
+                "value": v.name,
+                "label": f"{v.name} [{v.kind}]" + (f" ({session.tabs[v.producer_tab_id].title})" if v.producer_tab_id != tab.tab_id and v.producer_tab_id in session.tabs else ""),
+            }
+            for v in avail_vars
+        ]
+        preset_opts = [{"value": k, "label": spec["label"]} for k, spec in COMPUTE_PRESETS.items()]
         controls.extend(
             [
-                dmc.Select(id={"type": "param-instant", "key": "target_run"}, label="Apply cut to", value=p.get("target_run", "__ALL__"), data=target_opts, size="xs"),
-                dmc.SegmentedControl(id={"type": "param-instant", "key": "mode"}, value=p.get("mode", "1d"), data=[{"value": "1d", "label": "1D Range"}, {"value": "2d", "label": "2D Box"}]),
-                dmc.Code(f"X ({p.get('x_column', 'area_vs')}): {x_s}\nY ({p.get('y_column', 'peak_amplitude_v')}): {y_s}", block=True),
-                dmc.Button("Clear Cut Bounds", id={"type": "btn-clear-cut", "block_id": blk.block_id}, color="orange", variant="light", size="xs"),
+                dmc.Select(
+                    id={"type": "param-instant", "key": "preset"},
+                    label="Starter template",
+                    value=p.get("preset", "custom"),
+                    data=preset_opts,
+                    size="xs",
+                ),
+                dmc.MultiSelect(
+                    id={"type": "param-instant", "key": "source_vars"},
+                    label="Input variable(s) (also injected by name)",
+                    placeholder="Optional (meta & run_metadata always available)",
+                    value=[v for v in (p.get("source_vars") or []) if any(o["value"] == v for o in all_var_opts)],
+                    data=all_var_opts,
+                    size="xs",
+                ),
+                dmc.Switch(
+                    id={"type": "param-switch-instant", "key": "sync_to_metadata"},
+                    label="Sync computed columns to Run Metadata",
+                    checked=bool(p.get("sync_to_metadata", False)),
+                    size="xs",
+                ),
+                dmc.Textarea(
+                    id={"type": "param-deferred", "key": "code"},
+                    label="Python calculation (assign to `result`)",
+                    value=str(p.get("code") or ""),
+                    minRows=7,
+                    autosize=True,
+                    spellCheck=False,
+                    styles={"input": {"fontFamily": "monospace", "fontSize": "11px"}},
+                ),
             ]
         )
 
     elif btype == "waveform_view":
-        is_avg = bool(in_var_obj and in_var_obj.kind == "average_waveforms")
+        is_avg = in_kind == "average_waveforms"
         mode_opts = (
             [{"value": "multi_average", "label": "Multi-Run Average"}, {"value": "average", "label": "Single Average (±1σ)"}]
             if is_avg
@@ -947,30 +1527,46 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                 dmc.Select(id={"type": "param-instant", "key": "view_mode"}, label="Plot mode", value=cur_mode, data=mode_opts, size="xs"),
                 dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Run", value=p.get("run_name", ""), data=run_opts, size="xs"),
                 dmc.SegmentedControl(id={"type": "param-instant", "key": "time_unit"}, value=p.get("time_unit", "ns"), data=["ns", "us", "s"]),
-                dmc.Switch(id={"type": "param-switch-instant", "key": "normalize_peak"}, label="Normalize peak (Average)", checked=bool(p.get("normalize_peak", False))),
-                dmc.Switch(id={"type": "param-switch-instant", "key": "show_std_band"}, label="Show ±1σ band (Single Avg)", checked=bool(p.get("show_std_band", True))),
-                dmc.Text(f"Max overlay traces: {p.get('max_traces', 25)}", id={"type": "slider-readout", "key": "max_traces"}, size="xs", fw=600, mt=4),
-                dmc.Slider(id={"type": "param-deferred", "key": "max_traces"}, min=5, max=150, step=5, value=int(p.get("max_traces") or 25), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
             ]
         )
+        if is_avg:
+            controls.extend(
+                [
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "normalize_peak"}, label="Normalize peak", checked=bool(p.get("normalize_peak", False))),
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "show_std_band"}, label="Show ±1σ band (Single)", checked=bool(p.get("show_std_band", True))),
+                ]
+            )
+        elif cur_mode == "overlay":
+            controls.extend(
+                [
+                    dmc.Text(f"Max overlay traces: {p.get('max_traces', 25)}", id={"type": "slider-readout", "key": "max_traces"}, size="xs", fw=600, mt=4),
+                    dmc.Slider(id={"type": "param-deferred", "key": "max_traces"}, min=5, max=150, step=5, value=int(p.get("max_traces") or 25), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
+                ]
+            )
 
     elif btype == "histogram_view":
+        dmode = p.get("dist_mode", "multi_hist")
+        controls.append(
+            dmc.Select(
+                id={"type": "param-instant", "key": "dist_mode"},
+                label="Histogram mode",
+                value=dmode,
+                data=[
+                    {"value": "multi_hist", "label": "Multi-Run Overlay"},
+                    {"value": "single_hist", "label": "Single Run"},
+                    {"value": "separate_hist", "label": "Side-by-Side Metrics"},
+                ],
+                size="xs",
+            )
+        )
+        if dmode != "multi_hist":
+            controls.append(dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Run", value=p.get("run_name", ""), data=run_opts, size="xs"))
+        if dmode == "separate_hist":
+            controls.append(dmc.MultiSelect(id={"type": "param-instant", "key": "metrics"}, label="Metrics", value=p.get("metrics", ["peak_amplitude_v", "area_vs"]), data=metric_opts, size="xs"))
+        else:
+            controls.append(dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"))
         controls.extend(
             [
-                dmc.Select(
-                    id={"type": "param-instant", "key": "dist_mode"},
-                    label="Histogram mode",
-                    value=p.get("dist_mode", "multi_hist"),
-                    data=[
-                        {"value": "multi_hist", "label": "Multi-Run Overlay"},
-                        {"value": "single_hist", "label": "Single Run"},
-                        {"value": "separate_hist", "label": "Side-by-Side Metrics"},
-                    ],
-                    size="xs",
-                ),
-                dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Single-mode run", value=p.get("run_name", ""), data=run_opts, size="xs"),
-                dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"),
-                dmc.MultiSelect(id={"type": "param-instant", "key": "metrics"}, label="Metrics (Side-by-Side)", value=p.get("metrics", ["peak_amplitude_v", "area_vs"]), data=metric_opts, size="xs"),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "log_y"}, label="Log Y axis", checked=bool(p.get("log_y", False))),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "normalize_area"}, label="Normalize area", checked=bool(p.get("normalize_area", True))),
                 dmc.Text(f"Bins: {p.get('bins', 100)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600, mt=4),
@@ -979,54 +1575,304 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         )
 
     elif btype == "scatter_view":
+        smode = p.get("scatter_mode", "multi_scatter")
+        controls.append(
+            dmc.SegmentedControl(
+                id={"type": "param-instant", "key": "scatter_mode"},
+                value=smode,
+                data=[{"value": "multi_scatter", "label": "Multi-Run"}, {"value": "single_scatter", "label": "Single"}, {"value": "density", "label": "2D Density"}],
+            )
+        )
+        if smode != "multi_scatter":
+            controls.append(dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Run", value=p.get("run_name", ""), data=run_opts, size="xs"))
         controls.extend(
             [
-                dmc.SegmentedControl(
-                    id={"type": "param-instant", "key": "scatter_mode"},
-                    value=p.get("scatter_mode", "multi_scatter"),
-                    data=[{"value": "multi_scatter", "label": "Multi-Run"}, {"value": "single_scatter", "label": "Single"}, {"value": "density", "label": "2D Density"}],
-                ),
-                dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Single-mode run", value=p.get("run_name", ""), data=run_opts, size="xs"),
                 dmc.Select(id={"type": "param-instant", "key": "x_column"}, label="X metric", value=p.get("x_column", "peak_amplitude_v"), data=metric_opts, size="xs"),
                 dmc.Select(id={"type": "param-instant", "key": "y_column"}, label="Y metric", value=p.get("y_column", "area_vs"), data=metric_opts, size="xs"),
             ]
         )
 
-    elif btype == "curve_fit":
-        fr = f"[{p.get('fit_min'):.4g}, {p.get('fit_max'):.4g}]" if (p.get("fit_min") is not None and p.get("fit_max") is not None) else "Full range (X-Select a Histogram)"
+    elif btype == "output_view":
+        omode = p.get("output_mode", "table")
+        all_var_opts = [
+            {
+                "value": v.name,
+                "label": f"{v.name} [{v.kind}]" + (f" ({session.tabs[v.producer_tab_id].title})" if v.producer_tab_id != tab.tab_id and v.producer_tab_id in session.tabs else ""),
+            }
+            for v in avail_vars
+        ]
+        src_vars = collect_output_source_vars(session, tab, blk, tab.variables)
+        param_opts = available_output_param_options(src_vars)
+
         controls.extend(
             [
-                dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Run", value=p.get("run_name", ""), data=run_opts, size="xs"),
-                dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Histogram metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"),
-                dmc.Select(
-                    id={"type": "param-instant", "key": "model_choice"},
-                    label="Model",
-                    value=p.get("model_choice", "gaussian"),
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "output_mode"},
+                    value=omode,
+                    size="xs",
                     data=[
-                        {"value": "gaussian", "label": "Gaussian peak (histogram)"},
-                        {"value": "gaussian_linear", "label": "Gaussian + linear bg (histogram)"},
-                        {"value": "multi_gaussian", "label": "Multi-Gaussian finger (histogram)"},
-                        {"value": "exponential", "label": "Exponential decay (avg waveform)"},
-                        {"value": "double_exponential", "label": "Double exponential (avg waveform)"},
-                        {"value": "custom", "label": "Custom Python function (fit_function)"},
+                        {"value": "table", "label": "Table"},
+                        {"value": "trend", "label": "Trend Plot"},
+                        {"value": "overlay", "label": "Overlay"},
                     ],
+                ),
+                dmc.MultiSelect(
+                    id={"type": "param-instant", "key": "source_vars"},
+                    label="Source variable(s)",
+                    placeholder="Auto (latest fit / result)",
+                    value=[v for v in (p.get("source_vars") or []) if any(o["value"] == v for o in all_var_opts)],
+                    data=all_var_opts,
                     size="xs",
                 ),
-                dmc.Text(f"Peaks: {p.get('num_peaks', 4)}", id={"type": "slider-readout", "key": "num_peaks"}, size="xs", fw=600, mt=4),
-                dmc.Slider(id={"type": "param-deferred", "key": "num_peaks"}, min=2, max=10, step=1, value=int(p.get("num_peaks") or 4), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
-                dmc.Text(f"Bins: {p.get('bins', 120)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600),
-                dmc.Slider(id={"type": "param-deferred", "key": "bins"}, min=30, max=300, step=10, value=int(p.get("bins") or 120), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
-                dmc.Code(f"Fit range: {fr}", block=True),
+            ]
+        )
+        if omode == "trend":
+            x_opts: list[dict[str, str]] = [
+                {"value": "run_index", "label": "Run Index (0, 1, 2...)"},
+                {"value": "run_name", "label": "Run Name"},
+                {"value": "manual", "label": "Manual X values"},
+            ]
+            for mc in session.run_metadata_columns:
+                x_opts.append({"value": f"meta:{mc}", "label": f"Metadata · {mc}"})
+            for po in param_opts:
+                x_opts.append({"value": f"param:{po['value']}", "label": f"Param · {po['label']}"})
+            cur_x = p.get("x_source", "run_index")
+            controls.append(dmc.Select(id={"type": "param-instant", "key": "x_source"}, label="X axis", value=cur_x, data=x_opts, size="xs"))
+            if cur_x == "manual":
+                controls.append(
+                    dmc.TextInput(
+                        id={"type": "param-deferred", "key": "manual_x"},
+                        label="Manual X values (comma-separated)",
+                        placeholder="e.g. 20, 25, 30, 35",
+                        value=str(p.get("manual_x") or ""),
+                        size="xs",
+                    )
+                )
+            controls.extend(
+                [
+                    dmc.MultiSelect(
+                        id={"type": "param-instant", "key": "y_series"},
+                        label="Y series (Left axis)",
+                        placeholder="Auto (first parameter)",
+                        value=[v for v in (p.get("y_series") or []) if any(o["value"] == v for o in param_opts)],
+                        data=param_opts,
+                        size="xs",
+                    ),
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "dual_y"}, label="Enable secondary Y axis (right)", checked=bool(p.get("dual_y", False)), size="xs"),
+                ]
+            )
+            if p.get("dual_y"):
+                controls.append(
+                    dmc.MultiSelect(
+                        id={"type": "param-instant", "key": "y2_series"},
+                        label="Y2 series (Right axis)",
+                        value=[v for v in (p.get("y2_series") or []) if any(o["value"] == v for o in param_opts)],
+                        data=param_opts,
+                        size="xs",
+                    )
+                )
+            controls.extend(
+                [
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "show_error_bars"}, label="Show ± uncertainty error bars", checked=bool(p.get("show_error_bars", True)), size="xs"),
+                    dmc.SegmentedControl(
+                        id={"type": "param-instant", "key": "plot_style"},
+                        value=p.get("plot_style", "markers+lines"),
+                        size="xs",
+                        data=[
+                            {"value": "markers+lines", "label": "Pts + Line"},
+                            {"value": "markers", "label": "Points"},
+                            {"value": "lines", "label": "Line"},
+                        ],
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.TextInput(id={"type": "param-deferred", "key": "x_label"}, label="X label", placeholder="Auto", value=str(p.get("x_label") or ""), size="xs", style={"flex": 1}),
+                            dmc.TextInput(id={"type": "param-deferred", "key": "y_label"}, label="Y label", placeholder="Auto", value=str(p.get("y_label") or ""), size="xs", style={"flex": 1}),
+                        ],
+                        gap="xs",
+                    ),
+                ]
+            )
+        elif omode == "overlay":
+            controls.extend(
+                [
+                    dmc.Select(id={"type": "param-instant", "key": "overlay_metric"}, label="Feature metric (if overlaying features)", value=p.get("overlay_metric", "area_vs"), data=metric_opts, size="xs"),
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "overlay_normalize"}, label="Normalize curves / histograms", checked=bool(p.get("overlay_normalize", False)), size="xs"),
+                    dmc.Text(f"Histogram bins: {p.get('overlay_bins', 100)}", id={"type": "slider-readout", "key": "overlay_bins"}, size="xs", fw=600),
+                    dmc.Slider(id={"type": "param-deferred", "key": "overlay_bins"}, min=20, max=250, step=10, value=int(p.get("overlay_bins") or 100), updatemode="drag", labelAlwaysOn=False, mb=6),
+                ]
+            )
+
+    elif btype == "curve_fit":
+        mchoice = p.get("model_choice", "gaussian")
+        ftarget = p.get("features_target", "histogram")
+
+        # Section 1: Data Target (strictly tailored to input kind!)
+        if in_kind == "features":
+            controls.append(
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "features_target"},
+                    value=ftarget,
+                    size="xs",
+                    data=[{"value": "histogram", "label": "1D Histogram"}, {"value": "scatter", "label": "2D XY Scatter"}],
+                )
+            )
+            if ftarget == "histogram":
+                controls.extend(
+                    [
+                        dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Histogram metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"),
+                        dmc.Text(f"Histogram bins: {p.get('bins', 120)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600, mt=2),
+                        dmc.Slider(id={"type": "param-deferred", "key": "bins"}, min=20, max=300, step=10, value=int(p.get("bins") or 120), updatemode="drag", labelAlwaysOn=False, mb=4),
+                    ]
+                )
+            else:
+                controls.extend(
+                    [
+                        dmc.Select(id={"type": "param-instant", "key": "x_column"}, label="X column", value=p.get("x_column") or "peak_amplitude_v", data=metric_opts, size="xs"),
+                        dmc.Select(id={"type": "param-instant", "key": "y_column"}, label="Y column", value=p.get("y_column") or "area_vs", data=metric_opts, size="xs"),
+                    ]
+                )
+        elif in_kind in ("table", "fit_collection") and in_var_obj is not None:
+            if in_kind == "table":
+                df_t: pd.DataFrame = in_var_obj.value
+                tcols = [str(c) for c in df_t.columns if c != "run_name" and not str(c).endswith("_err")]
+                ecols = [{"value": "", "label": "Auto (<Y>_err)"}] + [{"value": str(c), "label": str(c)} for c in df_t.columns if str(c).endswith("_err")]
+            else:
+                first_fr = next(iter(in_var_obj.value.values())) if in_var_obj.value else None
+                tcols = ["run_index"] + list(session.run_metadata_columns) + (list(first_fr.parameter_names) if first_fr else [])
+                ecols = [{"value": "", "label": "Auto (<Y>_err)"}]
+            controls.extend(
+                [
+                    dmc.Select(id={"type": "param-instant", "key": "x_column"}, label="X column", value=p.get("x_column") or (tcols[0] if tcols else ""), data=tcols, size="xs"),
+                    dmc.Select(id={"type": "param-instant", "key": "y_column"}, label="Y column", value=p.get("y_column") or (tcols[1] if len(tcols) > 1 else ""), data=tcols, size="xs"),
+                    dmc.Select(id={"type": "param-instant", "key": "y_err_column"}, label="Y error column", value=p.get("y_err_column", ""), data=ecols, size="xs"),
+                ]
+            )
+        else:
+            controls.append(dmc.Text("Target: Average Waveform (Voltage vs Time [s], range in ns).", size="xs", c="dimmed"))
+
+        # Section 2: Model & Parameters (strictly tailored to chosen model!)
+        controls.extend(
+            [
+                dmc.Divider(label="Model", labelPosition="left"),
+                dmc.Select(id={"type": "param-instant", "key": "model_choice"}, label="Fit model", value=mchoice, data=FIT_MODEL_OPTIONS, size="xs"),
+            ]
+        )
+        if mchoice == "multi_gaussian":
+            controls.extend(
+                [
+                    dmc.Text(f"Peaks: {p.get('num_peaks', 4)}", id={"type": "slider-readout", "key": "num_peaks"}, size="xs", fw=600, mt=2),
+                    dmc.Slider(id={"type": "param-deferred", "key": "num_peaks"}, min=2, max=10, step=1, value=int(p.get("num_peaks") or 4), updatemode="drag", labelAlwaysOn=False, mb=4),
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "with_linear_bg"}, label="Add linear background", checked=bool(p.get("with_linear_bg", False)), size="xs"),
+                    dmc.Switch(id={"type": "param-switch-instant", "key": "show_components"}, label="Show individual Gaussian components", checked=bool(p.get("show_components", True)), size="xs"),
+                ]
+            )
+        elif mchoice == "custom":
+            controls.append(
                 dmc.Textarea(
                     id={"type": "param-deferred", "key": "custom_code"},
-                    label="Custom Python function (Model = Custom)",
+                    label="Custom Python function",
                     value=p.get("custom_code", ""),
                     minRows=3,
                     autosize=True,
+                    spellCheck=False,
                     styles={"input": {"fontFamily": "monospace", "fontSize": "11px"}},
+                )
+            )
+
+        controls.extend(
+            [
+                dmc.Group(
+                    [
+                        dmc.Switch(id={"type": "param-switch-instant", "key": "auto_guess"}, label="Auto guess", checked=bool(p.get("auto_guess", True)), size="xs"),
+                        dmc.Switch(id={"type": "param-switch-instant", "key": "use_errors"}, label="Use errors", checked=bool(p.get("use_errors", True)), size="xs"),
+                    ],
+                    gap="md",
                 ),
-                dmc.TextInput(id={"type": "param-deferred", "key": "initial_guess"}, label="Initial guess (param=val, ...)", value=p.get("initial_guess", ""), size="xs"),
+                dmc.TextInput(
+                    id={"type": "param-deferred", "key": "initial_guess"},
+                    label="Initial guess (optional override)",
+                    placeholder="e.g. mean=2e-8, sigma=3e-9",
+                    value=str(p.get("initial_guess") or ""),
+                    size="xs",
+                ),
+                dmc.TextInput(
+                    id={"type": "param-deferred", "key": "bounds_text"},
+                    label="Bounds (optional)",
+                    placeholder="e.g. tau=1e-9:1e-6, amplitude=0:inf",
+                    value=str(p.get("bounds_text") or ""),
+                    size="xs",
+                ),
             ]
+        )
+
+        # Section 3: Fit Range (shared or optional per-run) & Batch display
+        controls.append(dmc.Divider(label="Fit Range & Display", labelPosition="left"))
+        range_unit = " [ns]" if in_kind in ("average_waveforms", "runs") else ""
+        controls.append(
+            dmc.Group(
+                [
+                    dmc.TextInput(id={"type": "param-deferred", "key": "fit_min"}, label=f"Fit min{range_unit}", placeholder="Full", value="" if p.get("fit_min") is None else f"{p['fit_min']:.8g}", size="xs", style={"flex": 1}),
+                    dmc.TextInput(id={"type": "param-deferred", "key": "fit_max"}, label=f"Fit max{range_unit}", placeholder="Full", value="" if p.get("fit_max") is None else f"{p['fit_max']:.8g}", size="xs", style={"flex": 1}),
+                ],
+                gap="xs",
+            )
+        )
+        scoped_runs_fit = (tab.resolved_scopes.get(blk.block_id) or ("", avail_run_names))[1]
+        if len(scoped_runs_fit) > 1 and in_kind not in ("table", "fit_collection"):
+            controls.extend(
+                [
+                    dmc.Switch(
+                        id={"type": "param-switch-instant", "key": "per_run_ranges"},
+                        label="Per-run fit ranges (optional override)",
+                        checked=bool(p.get("per_run_ranges", False)),
+                        size="xs",
+                    ),
+                ]
+            )
+            if p.get("per_run_ranges"):
+                edit_rn = p.get("active_edit_run") if p.get("active_edit_run") in scoped_runs_fit else scoped_runs_fit[0]
+                rr = (p.get("run_ranges") or {}).get(edit_rn)
+                r0_s = f"{rr[0]:.8g}" if (rr and rr[0] is not None) else ""
+                r1_s = f"{rr[1]:.8g}" if (rr and rr[1] is not None) else ""
+                controls.extend(
+                    [
+                        dmc.Select(
+                            id={"type": "param-instant", "key": "active_edit_run"},
+                            label="Edit range for run (drags purple lines)",
+                            value=edit_rn,
+                            data=scoped_runs_fit,
+                            size="xs",
+                        ),
+                        dmc.Group(
+                            [
+                                dmc.TextInput(id={"type": "param-deferred", "key": f"per_run_fit:min:{edit_rn}"}, label=f"{edit_rn[:12]} min", placeholder="Shared", value=r0_s, size="xs", style={"flex": 1}),
+                                dmc.TextInput(id={"type": "param-deferred", "key": f"per_run_fit:max:{edit_rn}"}, label=f"{edit_rn[:12]} max", placeholder="Shared", value=r1_s, size="xs", style={"flex": 1}),
+                            ],
+                            gap="xs",
+                        ),
+                    ]
+                )
+            controls.append(
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "display_mode"},
+                    value=p.get("display_mode", "overlay"),
+                    size="xs",
+                    data=[{"value": "overlay", "label": "All Runs Overlaid"}, {"value": "single", "label": "Inspect Single Run"}],
+                )
+            )
+            if p.get("display_mode") == "single":
+                controls.append(
+                    dmc.Select(
+                        id={"type": "param-instant", "key": "inspect_run"},
+                        label="Inspect run",
+                        value=p.get("inspect_run") if p.get("inspect_run") in scoped_runs_fit else scoped_runs_fit[0],
+                        data=scoped_runs_fit,
+                        size="xs",
+                    )
+                )
+        controls.append(
+            dmc.Button("Reset Fit Range (Full)", id={"type": "btn-clear-cut", "block_id": blk.block_id}, color="gray", variant="light", size="xs")
         )
 
     elif btype == "single_cell_calibration":
@@ -1137,7 +1983,7 @@ def render_variables_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.
 
 
 # ---------------------------------------------------------------------------
-# Main 3-Zone AppShell + Prominent Centered Code & Export Action + Local GDrive
+# Main 3-Zone AppShell
 # ---------------------------------------------------------------------------
 
 
@@ -1159,7 +2005,6 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                     gap="xs",
                     wrap="nowrap",
                 ),
-                # Center group: Analysis tabs + Prominent Code & Export button!
                 dmc.Group(
                     [
                         html.Div(id="top-tab-strip"),
@@ -1226,65 +2071,159 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                         pt="xs",
                         children=dmc.Stack(
                             [
-                                dmc.Text("Shared Data Pool (all tabs)", size="xs", fw=600),
-                                dmc.Button("Load Demo Multi-Run Set (4 runs)", id="btn-load-demo", color="teal", size="xs", fullWidth=True),
-                                # Local Folder / Mounted Google Drive (FUSE read-only friendly!)
-                                dmc.Divider(label="Local / Mounted Drive Folder", labelPosition="left"),
-                                dmc.TextInput(id="input-folder-path", label="Folder path", value=initial_dir, debounce=True, size="xs"),
-                                dmc.Group(
-                                    [
-                                        dmc.Button("↑ Up", id="btn-folder-up", size="xs", variant="subtle"),
-                                        dmc.Select(
-                                            id="select-subfolder",
-                                            placeholder="Jump to subfolder..." if initial_subfolders else "No subfolders",
-                                            data=initial_subfolders,
-                                            value=None,
-                                            searchable=True,
-                                            clearable=True,
-                                            size="xs",
-                                            style={"flex": 1},
-                                        ),
-                                    ],
-                                    gap=4,
+                                # 1. Browse & Load Card (clean, primary actions right up front!)
+                                dmc.Paper(
+                                    withBorder=True,
+                                    p="xs",
+                                    radius="sm",
+                                    children=dmc.Stack(
+                                        [
+                                            dmc.Text("Browse & Load Data", size="xs", fw=700),
+                                            dmc.TextInput(
+                                                id="input-folder-path",
+                                                label="Folder / Drive path",
+                                                value=initial_dir,
+                                                debounce=True,
+                                                size="xs",
+                                            ),
+                                            dmc.Group(
+                                                [
+                                                    dmc.Button("↑ Up", id="btn-folder-up", size="xs", variant="light"),
+                                                    dmc.Select(
+                                                        id="select-subfolder",
+                                                        placeholder="Jump to subfolder..." if initial_subfolders else "No subfolders",
+                                                        data=initial_subfolders,
+                                                        value=None,
+                                                        searchable=True,
+                                                        clearable=True,
+                                                        size="xs",
+                                                        style={"flex": 1},
+                                                    ),
+                                                ],
+                                                gap=4,
+                                            ),
+                                            dmc.Group(
+                                                [
+                                                    dmc.Button("Scan Files", id="btn-scan-folder", size="xs", variant="light", style={"flex": 1}),
+                                                    dmc.Button("Load Folder", id="btn-load-folder", size="xs", color="blue", style={"flex": 1.3}),
+                                                ],
+                                                gap="xs",
+                                            ),
+                                            dmc.Accordion(
+                                                variant="separated",
+                                                radius="xs",
+                                                children=[
+                                                    dmc.AccordionItem(
+                                                        value="load-opts",
+                                                        children=[
+                                                            dmc.AccordionControl("Load Options"),
+                                                            dmc.AccordionPanel(
+                                                                dmc.Stack(
+                                                                    [
+                                                                        dmc.Select(
+                                                                            id="select-folder-layout",
+                                                                            label="Folder structure",
+                                                                            value="auto",
+                                                                            size="xs",
+                                                                            data=[
+                                                                                {"value": "auto", "label": "Auto (flat or 1 folder / run)"},
+                                                                                {"value": "flat", "label": "Flat folder (files directly inside)"},
+                                                                                {"value": "run_subfolders", "label": "Subfolder per run (waveforms/<run>/)"},
+                                                                                {"value": "recursive", "label": "All subfolders (recursive)"},
+                                                                            ],
+                                                                        ),
+                                                                        dmc.TextInput(
+                                                                            id="input-processed-dir",
+                                                                            label="Processed (.npz) cache folder",
+                                                                            value=str(Path.home() / ".cache" / "pulselab" / "npz"),
+                                                                            debounce=True,
+                                                                            size="xs",
+                                                                        ),
+                                                                        dmc.Switch(
+                                                                            id="switch-prefer-cache",
+                                                                            label="Auto-load matching .npz if available",
+                                                                            checked=True,
+                                                                            size="xs",
+                                                                        ),
+                                                                        dmc.Group(
+                                                                            [
+                                                                                dmc.TextInput(id="input-folder-pattern", label="File pattern", value="*", size="xs", style={"flex": 1}),
+                                                                                dmc.NumberInput(id="input-max-acquisitions", label="Max acq / run", placeholder="All", min=1, step=500, size="xs", style={"flex": 1}),
+                                                                            ],
+                                                                            gap="xs",
+                                                                        ),
+                                                                    ],
+                                                                    gap="xs",
+                                                                )
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    dmc.AccordionItem(
+                                                        value="single-file",
+                                                        children=[
+                                                            dmc.AccordionControl("Single File & Metadata Preview"),
+                                                            dmc.AccordionPanel(
+                                                                dmc.Stack(
+                                                                    [
+                                                                        dmc.Select(
+                                                                            id="select-discovered-file",
+                                                                            placeholder="Click 'Scan Files' first",
+                                                                            data=[],
+                                                                            searchable=True,
+                                                                            size="xs",
+                                                                        ),
+                                                                        dmc.Group(
+                                                                            [
+                                                                                dmc.Button("Inspect", id="btn-inspect-meta", size="xs", variant="outline", style={"flex": 1}),
+                                                                                dmc.Button("Load File", id="btn-load-single", size="xs", variant="light", style={"flex": 1}),
+                                                                            ],
+                                                                            gap="xs",
+                                                                        ),
+                                                                        html.Pre(
+                                                                            "Click Inspect to view file metadata.",
+                                                                            id="metadata-preview-code",
+                                                                            style={
+                                                                                "maxHeight": "185px",
+                                                                                "overflow": "auto",
+                                                                                "fontSize": "11px",
+                                                                                "lineHeight": "1.35",
+                                                                                "backgroundColor": "#f8f9fa",
+                                                                                "padding": "8px",
+                                                                                "borderRadius": "4px",
+                                                                                "border": "1px solid #dee2e6",
+                                                                                "margin": 0,
+                                                                                "whiteSpace": "pre",
+                                                                            },
+                                                                        ),
+                                                                    ],
+                                                                    gap="xs",
+                                                                )
+                                                            ),
+                                                        ],
+                                                    ),
+                                                ],
+                                            ),
+                                            html.Div(id="data-status-alert"),
+                                        ],
+                                        gap="xs",
+                                    ),
                                 ),
-                                dmc.Group(
-                                    [
-                                        dmc.TextInput(id="input-folder-pattern", label="Pattern", value="*", size="xs", style={"flex": 1}),
-                                        dmc.NumberInput(id="input-max-acquisitions", label="Max acq", placeholder="All", min=1, step=500, size="xs", style={"flex": 1}),
-                                    ],
-                                    gap="xs",
+                                # 2. Dedicated Loaded Data Menu + Run Metadata Table
+                                html.Div(id="loaded-data-panel"),
+                                # 3. Active Tab Run Filter
+                                dmc.Paper(
+                                    withBorder=True,
+                                    p="xs",
+                                    radius="sm",
+                                    children=dmc.MultiSelect(
+                                        id="select-tab-runs",
+                                        label="Active tab input runs (empty = all loaded)",
+                                        placeholder="All loaded runs",
+                                        data=[],
+                                        size="xs",
+                                    ),
                                 ),
-                                dmc.Switch(id="switch-folder-recursive", label="Include subfolders", checked=False, size="xs"),
-                                dmc.Group(
-                                    [
-                                        dmc.Button("Scan", id="btn-scan-folder", size="xs", variant="light", style={"flex": 1}),
-                                        dmc.Button("Load Folder", id="btn-load-folder", size="xs", color="blue", style={"flex": 1}),
-                                    ],
-                                    gap="xs",
-                                ),
-                                dmc.Select(id="select-discovered-file", label="Single file", placeholder="Scan folder first", data=[], searchable=True, size="xs"),
-                                dmc.Group(
-                                    [
-                                        dmc.Button("Inspect", id="btn-inspect-meta", size="xs", variant="outline", style={"flex": 1}),
-                                        dmc.Button("Load File", id="btn-load-single", size="xs", variant="light", style={"flex": 1}),
-                                    ],
-                                    gap="xs",
-                                ),
-                                html.Div(id="data-status-alert"),
-                                dmc.Code("Metadata preview...", id="metadata-preview-code", block=True),
-                                dmc.Divider(label="Active Tab Input Runs", labelPosition="left"),
-                                dmc.MultiSelect(id="select-tab-runs", label="Runs fed to current tab (empty = all)", placeholder="All loaded runs", data=[], size="xs"),
-                                dmc.Divider(label="Manage Pool & Cache", labelPosition="left"),
-                                dmc.Select(id="select-manage-run", placeholder="Select run", data=[], size="xs"),
-                                dmc.Group(
-                                    [
-                                        dmc.Button("Save .npz", id="btn-save-cache", size="xs", variant="light", style={"flex": 1}),
-                                        dmc.Button("Remove", id="btn-remove-run", size="xs", color="red", variant="subtle", style={"flex": 1}),
-                                        dmc.Button("Clear", id="btn-clear-runs", size="xs", color="red", variant="outline", style={"flex": 1}),
-                                    ],
-                                    gap=4,
-                                ),
-                                # Optional Remote Sync (collapsed by default; ideal when Drive isn't FUSE-mounted)
+                                # 4. Optional Remote Drive Sync (collapsed by default)
                                 dmc.Accordion(
                                     variant="contained",
                                     radius="sm",
@@ -1393,18 +2332,16 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                             [
                                 html.Div(id="inspector-container"),
                                 dmc.Button(
-                                    "Apply Heavy Changes (Sliders / Text)",
+                                    "Apply Settings",
                                     id="btn-apply-inspector",
                                     color="blue",
                                     size="xs",
                                     fullWidth=True,
                                 ),
-                                dmc.Text(
-                                    "Dropdowns, toggles, scope & mode changes apply automatically.",
-                                    size="xs",
-                                    c="dimmed",
+                                html.Div(
+                                    id="settings-status-indicator",
+                                    children=render_settings_status_bar("idle", "gray", "No block selected"),
                                 ),
-                                html.Div(id="inspector-status-alert"),
                             ],
                             gap="xs",
                         ),
@@ -1500,6 +2437,7 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
                                 minRows=16,
                                 maxRows=26,
                                 autosize=True,
+                                spellCheck=False,
                                 styles={"input": {"fontFamily": "monospace", "fontSize": "12px"}},
                             ),
                             html.Div(id="code-runner-status"),
@@ -1513,13 +2451,11 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
         ),
     )
 
-    center_main = dmc.AppShellMain(html.Div(id="center-canvas-grid"))
-
     return dmc.MantineProvider(
         theme={"primaryColor": "blue"},
         children=[
             dcc.Store(id="session-id-store", data=initial_session),
-            dcc.Store(id="rev-store", data={"rev": 0}),
+            dcc.Store(id="rev-store", data={"rev": 0, "targets": "all"}),
             dcc.Store(id="sidebar-ui-store", data={"left_open": True, "right_open": True}),
             dcc.Download(id="download-ipynb"),
             dcc.Download(id="download-py"),
@@ -1527,11 +2463,16 @@ def build_layout(default_data_dir: str | None = None) -> dmc.MantineProvider:
             export_modal,
             dmc.AppShell(
                 id="studio-appshell",
-                header={"height": 58},
-                navbar={"width": 310, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
-                aside={"width": 350, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
+                header={"height": 54},
+                navbar={"width": 320, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
+                aside={"width": 355, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
                 padding="sm",
-                children=[header, left_navbar, center_main, right_aside],
+                children=[
+                    header,
+                    left_navbar,
+                    dmc.AppShellMain(html.Div(id="center-canvas-grid")),
+                    right_aside,
+                ],
             ),
         ],
     )

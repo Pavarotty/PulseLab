@@ -1,4 +1,8 @@
-"""Dash v4 callbacks for PulseLab Studio v2.1 (zero duplicate IDs, live Patch() previews, zero snap-back)."""
+"""Dash v4 callbacks for PulseLab Studio v3.0.
+
+Zero duplicate IDs, live Patch() previews, zero snap-back, foolproof permanent Settings status indicator,
+Loaded Data & Run Metadata actions, and targeted low-latency panel updates.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,7 @@ from typing import Any
 import dash
 import dash_mantine_components as dmc
 import nbformat
-from dash import ALL, MATCH, Input, Output, Patch, State, ctx, dcc, no_update
+from dash import ALL, Input, Output, Patch, State, ctx, dcc, no_update
 
 import pulselab as pl
 from pulselab_studio.codegen_export import build_multi_tab_export
@@ -17,13 +21,16 @@ from pulselab_studio.layout import (
     list_immediate_subfolders,
     render_card_footer,
     render_center_canvas,
+    render_loaded_data_panel,
     render_pipeline_list,
     render_settings_inspector,
+    render_settings_status_bar,
     render_top_tab_strip,
     render_variables_inspector,
 )
-from pulselab_studio.models import PendingVisualEdit, SessionStore
+from pulselab_studio.models import COMPUTE_PRESETS, SessionStore
 from pulselab_studio.pipeline import (
+    compute_settings_status,
     execute_tab_pipeline,
     get_range_spec_for_block,
     parse_line_drag,
@@ -44,8 +51,22 @@ def _has_real_click() -> bool:
     return bool(ctx.triggered) and ctx.triggered[0].get("value") not in (None, 0)
 
 
+def _parse_optional_float_strict(raw: Any, label: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    try:
+        return float(txt)
+    except ValueError as exc:
+        raise ValueError(f"Invalid number for '{label}': {raw!r}") from exc
+
+
 def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
-    """Attach all interactive callbacks for PulseLab Studio v2.1."""
+    """Attach all interactive callbacks for PulseLab Studio v3.0."""
 
     # ------------------------------------------------------------------
     # 1. Collapsible Sidebars & Center Code/Export Modal
@@ -67,8 +88,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             left_open = not left_open
         elif ctx.triggered_id == "btn-toggle-right":
             right_open = not right_open
-        navbar_cfg = {"width": 310, "breakpoint": "sm", "collapsed": {"desktop": not left_open, "mobile": not left_open}}
-        aside_cfg = {"width": 350, "breakpoint": "sm", "collapsed": {"desktop": not right_open, "mobile": not right_open}}
+        navbar_cfg = {"width": 320, "breakpoint": "sm", "collapsed": {"desktop": not left_open, "mobile": not left_open}}
+        aside_cfg = {"width": 355, "breakpoint": "sm", "collapsed": {"desktop": not right_open, "mobile": not right_open}}
         return navbar_cfg, aside_cfg, {"left_open": left_open, "right_open": right_open}
 
     @app.callback(
@@ -81,7 +102,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return not bool(is_open)
 
     # ------------------------------------------------------------------
-    # 2. Shared Data Pool: Fast Folder Nav (FUSE-friendly), Google Drive Sync, Scan, Load, Cache
+    # 2. Shared Data Pool: Folder Nav, Scan, Load, Loaded Data Actions, Run Metadata
     # ------------------------------------------------------------------
 
     @app.callback(
@@ -191,12 +212,16 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input("btn-scan-folder", "n_clicks"),
         State("input-folder-path", "value"),
         State("input-folder-pattern", "value"),
-        State("switch-folder-recursive", "checked"),
+        State("select-folder-layout", "value"),
         prevent_initial_call=True,
     )
-    def scan_folder_cb(_n, folder_path: str, pattern: str, recursive: bool):
+    def scan_folder_cb(_n, folder_path: str, pattern: str, folder_layout: str | None):
         try:
-            files = pl.discover_run_files(folder_path or ".", pattern=pattern or "*", recursive=bool(recursive))
+            files = pl.discover_run_files(
+                folder_path or ".",
+                pattern=pattern or "*",
+                folder_layout=folder_layout or "auto",
+            )
             if not files:
                 return [], None, _alert("No supported oscilloscope or .npz files found.", "yellow")
             opts = [{"value": str(p), "label": p.name} for p in files]
@@ -212,7 +237,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     )
     def inspect_meta_cb(_n, selected_file: str | None):
         if not selected_file:
-            return "Scan a folder and select a file first."
+            return "Click 'Scan Files' and pick a file first."
         try:
             return json.dumps(pl.inspect_metadata(selected_file).summary_dict(), indent=2)
         except Exception as exc:
@@ -224,77 +249,167 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("input-colab-data-dir", "value", allow_duplicate=True),
         Input("btn-load-folder", "n_clicks"),
         Input("btn-load-single", "n_clicks"),
-        Input("btn-load-demo", "n_clicks"),
-        Input("btn-remove-run", "n_clicks"),
-        Input("btn-clear-runs", "n_clicks"),
-        Input("btn-save-cache", "n_clicks"),
+        Input({"type": "btn-run-remove", "run_name": ALL}, "n_clicks"),
+        Input({"type": "btn-run-cache", "run_name": ALL}, "n_clicks"),
+        Input({"type": "btn-save-all-cache", "idx": ALL}, "n_clicks"),
+        Input({"type": "btn-clear-runs", "idx": ALL}, "n_clicks"),
         State("session-id-store", "data"),
         State("rev-store", "data"),
         State("input-folder-path", "value"),
         State("input-folder-pattern", "value"),
-        State("switch-folder-recursive", "checked"),
+        State("select-folder-layout", "value"),
+        State("input-processed-dir", "value"),
+        State("switch-prefer-cache", "checked"),
         State("input-max-acquisitions", "value"),
         State("select-discovered-file", "value"),
-        State("select-manage-run", "value"),
         prevent_initial_call=True,
     )
     def data_pool_actions_cb(
         _n_fld,
         _n_sgl,
-        _n_demo,
-        _n_rem,
-        _n_clr,
-        _n_cache,
+        _rem_clicks,
+        _cache_clicks,
+        _save_all_clicks,
+        _clr_clicks,
         session_id: str,
         rev: dict[str, Any],
         folder_path: str,
         pattern: str,
-        recursive: bool,
+        folder_layout: str | None,
+        processed_dir: str | None,
+        prefer_cache: bool,
         max_acq: Any,
         selected_file: str | None,
-        manage_run: str | None,
     ):
+        if not _has_real_click():
+            return no_update, no_update, no_update
         session = store.get_or_create(session_id)
+        if processed_dir and processed_dir.strip():
+            session.processed_dir = processed_dir.strip()
+        session.prefer_processed_cache = bool(prefer_cache)
+        session.folder_layout = folder_layout or "auto"
         trig = ctx.triggered_id
         max_acq_int = int(max_acq) if max_acq not in (None, "") else None
         try:
             if trig == "btn-load-folder":
                 names = session.load_folder(
-                    folder_path or ".", pattern=pattern or "*", recursive=bool(recursive), max_acquisitions=max_acq_int
+                    folder_path or ".",
+                    pattern=pattern or "*",
+                    max_acquisitions=max_acq_int,
+                    folder_layout=session.folder_layout,
+                    processed_dir=session.processed_dir,
+                    prefer_processed_cache=session.prefer_processed_cache,
                 )
                 execute_tab_pipeline(session, session.active_tab_id)
+                hits = session.last_cache_hits
+                hit_note = f" ({hits} from .npz cache, {len(names) - hits} raw)" if hits else ""
                 return (
                     _bump(rev),
-                    _alert(f"Loaded {len(names)} run(s) into shared Data Pool.", "teal"),
+                    _alert(f"Loaded {len(names)} run(s){hit_note}.", "teal"),
                     session.suggested_colab_data_dir,
                 )
             if trig == "btn-load-single":
                 if not selected_file:
-                    return no_update, _alert("Select a discovered file first.", "yellow"), no_update
-                ds = session.load_file(selected_file, max_acquisitions=max_acq_int)
+                    return no_update, _alert("Scan a folder and select a file first.", "yellow"), no_update
+                ds = session.load_file(
+                    selected_file,
+                    max_acquisitions=max_acq_int,
+                    processed_dir=session.processed_dir,
+                    prefer_processed_cache=session.prefer_processed_cache,
+                )
                 execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Loaded '{ds.run_name}' ({ds.num_acquisitions} acq).", "teal"), no_update
-            if trig == "btn-load-demo":
-                names = session.load_demo_multi_run_set()
-                execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Loaded 4 demo runs: {', '.join(names)}", "teal"), no_update
-            if trig == "btn-remove-run":
-                if not manage_run or manage_run not in session.raw_runs:
-                    return no_update, _alert("Select a run to remove.", "yellow"), no_update
-                session.remove_run(manage_run)
-                execute_tab_pipeline(session, session.active_tab_id)
-                return _bump(rev), _alert(f"Removed '{manage_run}'.", "blue"), no_update
-            if trig == "btn-clear-runs":
-                session.clear_all_runs()
-                return _bump(rev), _alert("Cleared shared Data Pool.", "blue"), no_update
-            if trig == "btn-save-cache":
-                if not manage_run or manage_run not in session.raw_runs:
-                    return no_update, _alert("Select a run to cache.", "yellow"), no_update
-                out = session.save_run_cache(manage_run, (folder_path or ".") + "/cache")
-                return no_update, _alert(f"Saved cache: {out}", "teal"), no_update
+                hit_note = " (from .npz cache)" if session.last_cache_hits else ""
+                return _bump(rev), _alert(f"Loaded '{ds.run_name}' ({ds.num_acquisitions} acq){hit_note}.", "teal"), no_update
+            if isinstance(trig, dict):
+                ttype = trig.get("type")
+                if ttype == "btn-run-remove":
+                    rn = trig["run_name"]
+                    if rn in session.raw_runs:
+                        session.remove_run(rn)
+                        execute_tab_pipeline(session, session.active_tab_id)
+                        return _bump(rev), _alert(f"Removed '{rn}'.", "blue"), no_update
+                elif ttype == "btn-run-cache":
+                    rn = trig["run_name"]
+                    if rn in session.raw_runs:
+                        out = session.save_run_cache(rn, session.processed_dir)
+                        return no_update, _alert(f"Saved .npz: {out}", "teal"), no_update
+                elif ttype == "btn-save-all-cache":
+                    out_dir, count = session.save_all_runs_cache(session.processed_dir)
+                    return no_update, _alert(f"Saved {count} run(s) as .npz in {out_dir}.", "teal"), no_update
+                elif ttype == "btn-clear-runs":
+                    session.clear_all_runs()
+                    return _bump(rev), _alert("Cleared all loaded runs.", "blue"), no_update
         except Exception as exc:
             return no_update, _alert(str(exc), "red", title="Data Pool Error"), no_update
         return no_update, no_update, no_update
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("data-status-alert", "children", allow_duplicate=True),
+        Input({"type": "btn-add-meta-col", "idx": ALL}, "n_clicks"),
+        Input({"type": "btn-auto-parse-meta", "idx": ALL}, "n_clicks"),
+        Input({"type": "btn-del-meta-col", "col": ALL}, "n_clicks"),
+        Input({"type": "input-meta-val", "run_name": ALL, "col": ALL}, "value"),
+        State({"type": "input-new-meta-col", "idx": ALL}, "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def run_metadata_cb(
+        _n_add,
+        _n_parse,
+        _n_del,
+        _meta_vals,
+        new_col_vals: list[str] | None,
+        session_id: str,
+        rev: dict[str, Any],
+    ):
+        if not ctx.triggered or not isinstance(ctx.triggered_id, dict):
+            return no_update, no_update
+        trig = ctx.triggered_id
+        ttype = trig.get("type")
+        session = store.get_or_create(session_id)
+
+        if ttype == "btn-add-meta-col":
+            if not _has_real_click():
+                return no_update, no_update
+            raw_col = (new_col_vals[0] if new_col_vals else "") or ""
+            if not raw_col.strip():
+                return no_update, _alert("Enter a parameter column name (e.g. temperature_c).", "yellow")
+            col = session.add_metadata_column(raw_col)
+            execute_tab_pipeline(session, session.active_tab_id)
+            return _bump(rev, targets=["data", "canvas", "inspector", "vars"]), _alert(f"Added metadata column '{col}'.", "teal")
+
+        if ttype == "btn-auto-parse-meta":
+            if not _has_real_click():
+                return no_update, no_update
+            added = session.auto_parse_run_metadata()
+            execute_tab_pipeline(session, session.active_tab_id)
+            msg = f"Parsed metadata columns: {', '.join(added)}" if added else "Parsed run names (no new columns found)."
+            return _bump(rev, targets=["data", "canvas", "inspector", "vars"]), _alert(msg, "teal" if added else "blue")
+
+        if ttype == "btn-del-meta-col":
+            if not _has_real_click():
+                return no_update, no_update
+            col = trig["col"]
+            session.remove_metadata_column(col)
+            execute_tab_pipeline(session, session.active_tab_id)
+            return _bump(rev, targets=["data", "canvas", "inspector", "vars"]), _alert(f"Removed metadata column '{col}'.", "blue")
+
+        if ttype == "input-meta-val":
+            rn = trig["run_name"]
+            col = trig["col"]
+            val = ctx.triggered[0].get("value")
+            cur = session.run_metadata.get(rn, {}).get(col)
+            cur_s = "" if cur is None else str(cur)
+            new_s = "" if val is None else str(val).strip()
+            if new_s == cur_s:
+                return no_update, no_update
+            session.set_run_metadata_value(rn, col, val)
+            execute_tab_pipeline(session, session.active_tab_id)
+            return _bump(rev, targets=["canvas", "inspector", "vars"]), no_update
+
+        return no_update, no_update
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
@@ -359,7 +474,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             return no_update
 
         if trig == "btn-new-tab":
-            tab = session.create_tab(starter_blocks=False)
+            tab = session.create_tab()
             execute_tab_pipeline(session, tab.tab_id)
             return _bump(rev)
         if trig == "btn-dup-tab":
@@ -390,7 +505,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return no_update
 
     # ------------------------------------------------------------------
-    # 4. Left Pipeline & Center Card Block Actions (STRICTLY DISTINCT IDs!)
+    # 4. Left Pipeline & Center Card Block Actions
     # ------------------------------------------------------------------
 
     @app.callback(
@@ -456,7 +571,6 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 if selection_changes_hybrid_lines(tab, prev_sel, bid):
                     execute_tab_pipeline(session, tab.tab_id)
                     return _bump(rev, targets=["pipeline", "canvas", "inspector"]), "right-settings"
-                # Fast path: ZERO math & ZERO Plotly redraw — only swap inspector + card border!
                 return _bump(rev, targets=["pipeline", "inspector", "borders"]), "right-settings"
             if ttype == "btn-pipe-toggle":
                 session.toggle_block(tab.tab_id, trig["block_id"])
@@ -486,16 +600,32 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 tlist = ["canvas", "inspector"] if prev_sel == trig["block_id"] else ["pipeline", "canvas", "inspector"]
                 return _bump(rev, targets=tlist), no_update
             if ttype == "btn-clear-cut":
-                session.update_block_params(
-                    tab.tab_id,
-                    trig["block_id"],
-                    {"x_min": None, "x_max": None, "y_min": None, "y_max": None},
-                )
+                target_blk = tab.get_block(trig["block_id"])
+                if target_blk and target_blk.block_type == "curve_fit":
+                    session.update_block_params(
+                        tab.tab_id, trig["block_id"], {"fit_min": None, "fit_max": None, "run_ranges": {}}
+                    )
+                else:
+                    session.update_block_params(
+                        tab.tab_id,
+                        trig["block_id"],
+                        {
+                            "x_min": None,
+                            "x_max": None,
+                            "y_min": None,
+                            "y_max": None,
+                            "use_x_min": False,
+                            "use_x_max": False,
+                            "use_y_min": False,
+                            "use_y_max": False,
+                        },
+                    )
+                tab.pending_edits.pop(trig["block_id"], None)
+                tab.selection_reset_seq += 1
                 execute_tab_pipeline(session, tab.tab_id)
                 return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
         return no_update, no_update
 
-    # Inline Quick Dropdowns inside Left Pipeline, Peak/Gate switcher & Picker Run Selector on Operation Card
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
         Input({"type": "pipe-quick-select", "block_id": ALL, "key": ALL}, "value"),
@@ -543,12 +673,12 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return no_update
 
     # ------------------------------------------------------------------
-    # 5. Instant Lightweight Settings vs Heavy Deferred Sliders (Patch() + Apply)
+    # 5. Instant Settings, Live Deferred Preview, Foolproof Permanent Status Indicator & Apply Settings
     # ------------------------------------------------------------------
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
-        Output("inspector-status-alert", "children", allow_duplicate=True),
+        Output("settings-status-indicator", "children", allow_duplicate=True),
         Input({"type": "param-instant", "key": ALL}, "value"),
         Input({"type": "param-switch-instant", "key": ALL}, "checked"),
         State("session-id-store", "data"),
@@ -556,7 +686,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         prevent_initial_call=True,
     )
     def instant_settings_cb(_vals, _switches, session_id: str, rev: dict[str, Any]):
-        """Auto-apply lightweight Settings controls (dropdowns, toggles, scope, modes) with zero friction."""
+        """Auto-apply lightweight Settings controls (dropdowns, toggles, scope, modes) with foolproof status."""
         if not ctx.triggered:
             return no_update, no_update
         trig = ctx.triggered_id
@@ -571,7 +701,6 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         if blk is None or key is None:
             return no_update, no_update
 
-        # Equality guard so inspector re-renders never trigger spurious recomputes
         if key == "__input_var__":
             cleaned = str(val or "").strip()
             if cleaned == blk.input_var:
@@ -600,30 +729,65 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if aval == blk.active_range_target:
                 return no_update, no_update
             blk.active_range_target = aval
+        elif key == "keep_inside":
+            bval = str(val or "keep") == "keep"
+            if bool(blk.params.get("keep_inside", True)) == bval:
+                return no_update, no_update
+            blk.params["keep_inside"] = bval
+        elif key == "preset" and blk.block_type == "compute_fn":
+            pval = str(val or "custom")
+            if blk.params.get("preset") == pval:
+                return no_update, no_update
+            blk.params["preset"] = pval
+            spec = COMPUTE_PRESETS.get(pval)
+            if spec:
+                blk.params["code"] = spec["code"]
+                blk.params["sync_to_metadata"] = bool(spec.get("sync_to_metadata", False))
         else:
             if trig.get("type") == "param-switch-instant":
                 val = bool(val)
-            elif val is None and key in ("run_name", "calib_name"):
+            elif val is None and key in ("run_name", "calib_name", "x_column", "y_column", "y_err_column", "inspect_run", "active_edit_run"):
                 val = ""
+            elif val is None and key in ("source_vars", "y_series", "y2_series", "metrics"):
+                val = []
             if blk.params.get(key) == val:
                 return no_update, no_update
             blk.params[key] = val
+            # When enabling a Visual Cut threshold switch while its value is empty,
+            # auto-seed it to the exact coordinate drawn on the picker for 100% 1-to-1 sync!
+            if (
+                blk.block_type == "visual_cut"
+                and val is True
+                and key in ("use_x_min", "use_x_max", "use_y_min", "use_y_max")
+            ):
+                bkey = key[4:]
+                if blk.params.get(bkey) is None:
+                    res = tab.block_results.get(blk.block_id)
+                    pbounds = (res.metadata.get("param_bounds") or {}) if res else {}
+                    axis_b = pbounds.get("x" if bkey.startswith("x_") else "y")
+                    if axis_b is not None:
+                        lo_b, hi_b = float(axis_b[0]), float(axis_b[1])
+                        span_b = max(hi_b - lo_b, 1e-15)
+                        frac = 0.20 if bkey == "y_min" else 0.15
+                        raw_seed = (lo_b + frac * span_b) if bkey.endswith("_min") else (hi_b - 0.15 * span_b)
+                        blk.params[bkey] = float(f"{raw_seed:.4g}")
 
         execute_tab_pipeline(session, tab.tab_id)
-        if blk.last_error:
-            return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(blk.last_error, "red", title="Block Error")
-        return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
+        st, col, msg = compute_settings_status(tab, blk)
+        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if (blk.block_type == "compute_fn" and blk.params.get("sync_to_metadata")) else ["pipeline", "canvas", "inspector", "vars"]
+        return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
 
     @app.callback(
         Output({"type": "slider-readout", "key": ALL}, "children"),
         Output({"type": "picker-graph", "block_id": ALL}, "figure", allow_duplicate=True),
         Output({"type": "canvas-graph", "block_id": ALL}, "figure", allow_duplicate=True),
+        Output("settings-status-indicator", "children", allow_duplicate=True),
         Input({"type": "param-deferred", "key": ALL}, "value"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
-    def live_slider_preview_cb(_vals, session_id: str):
-        """Instant live readout & Patch() shape preview while dragging heavy RangeSliders (no recompute until Apply)."""
+    def live_deferred_preview_cb(_vals, session_id: str):
+        """Instant live readout, Patch() shape preview, and foolproof dirty/synced status check."""
         readout_ids = [o["id"]["key"] for o in ctx.outputs_list[0]]
         picker_ids = [o["id"]["block_id"] for o in ctx.outputs_list[1]]
         canvas_ids = [o["id"]["block_id"] for o in ctx.outputs_list[2]]
@@ -634,30 +798,34 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
 
         trig = ctx.triggered_id
         if not isinstance(trig, dict) or trig.get("type") != "param-deferred":
-            return readout_out, picker_out, canvas_out
-
-        key = trig["key"]
-        val = ctx.triggered[0].get("value")
-        if val is None:
-            return readout_out, picker_out, canvas_out
+            return readout_out, picker_out, canvas_out, no_update
 
         session = store.get_or_create(session_id)
         tab = session.active_tab
         blk = tab.get_block(tab.selected_block_id)
         if blk is None:
-            return readout_out, picker_out, canvas_out
+            return readout_out, picker_out, canvas_out, no_update
+
+        # Always compute exact foolproof Settings status against ALL current draft controls
+        draft_pairs = [(item["id"]["key"], item.get("value")) for item in ctx.inputs_list[0]]
+        st, col, msg = compute_settings_status(tab, blk, draft_controls=draft_pairs)
+        status_ui = render_settings_status_bar(st, col, msg)
+
+        key = trig["key"]
+        val = ctx.triggered[0].get("value")
+        if val is None:
+            return readout_out, picker_out, canvas_out, status_ui
 
         if key in readout_ids:
             r_idx = readout_ids.index(key)
             if key.startswith("range:") and isinstance(val, (list, tuple)) and len(val) == 2:
                 _, k0, _ = key.split(":", 2)
-                unit = "V" if k0 == "min_v" else "ns"
+                unit = "V" if k0 in ("min_v", "y_min") else "ns"
                 prefix = {
                     "window_start_ns": "Baseline Window",
                     "start_ns": "Crop Window",
                     "peak_start_ns": "Peak Window",
                     "gate_start_ns": "Integration Gate",
-                    "min_v": "Voltage Limits",
                 }.get(k0, "Range")
                 readout_out[r_idx] = f"{prefix} [{unit}]: [{float(val[0]):.3g}, {float(val[1]):.3g}]"
             else:
@@ -666,7 +834,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     "cutoff_mhz": "Low-Pass Cutoff [MHz]",
                     "threshold_fraction": "Threshold fraction",
                     "max_traces": "Max overlay traces",
-                    "bins": "Bins",
+                    "bins": "Histogram bins" if blk.block_type == "curve_fit" else "Bins",
+                    "overlay_bins": "Histogram bins",
                     "num_peaks": "Peaks",
                     "pde": "SiPM PDE",
                 }.get(key, key)
@@ -676,7 +845,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             _, k_start, k_end = key.split(":", 2)
             v0, v1 = float(val[0]), float(val[1])
             if blk.params.get(k_start) == v0 and blk.params.get(k_end) == v1:
-                return readout_out, picker_out, canvas_out
+                return readout_out, picker_out, canvas_out, status_ui
 
             spec = get_range_spec_for_block(blk)
             if spec and spec["start_key"] == k_start:
@@ -714,11 +883,34 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     if res and res.shape_bindings:
                         canvas_out[i] = _patch_for_bindings(res.shape_bindings, res.figure)
 
-        return readout_out, picker_out, canvas_out
+        elif blk.block_type == "visual_cut" and key in ("x_min", "x_max", "y_min", "y_max"):
+            try:
+                num_v = float(str(val).strip())
+            except (TypeError, ValueError):
+                num_v = None
+            if num_v is not None and blk.block_id in picker_ids:
+                p_idx = picker_ids.index(blk.block_id)
+                res = tab.block_results.get(blk.block_id)
+                if res and res.picker_shape_bindings:
+                    matched = [b for b in res.picker_shape_bindings if b.get("single_key") == key]
+                    if matched:
+                        patch = Patch()
+                        for b in matched:
+                            sidx = b["shape_index"]
+                            disp_v = num_v * float(b["ns_to_disp"])
+                            if b["axis"] == "x":
+                                patch["layout"]["shapes"][sidx]["x0"] = disp_v
+                                patch["layout"]["shapes"][sidx]["x1"] = disp_v
+                            else:
+                                patch["layout"]["shapes"][sidx]["y0"] = disp_v
+                                patch["layout"]["shapes"][sidx]["y1"] = disp_v
+                        picker_out[p_idx] = patch
+
+        return readout_out, picker_out, canvas_out, status_ui
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
-        Output("inspector-status-alert", "children"),
+        Output("settings-status-indicator", "children", allow_duplicate=True),
         Input("btn-apply-inspector", "n_clicks"),
         State({"type": "param-deferred", "key": ALL}, "value"),
         State("session-id-store", "data"),
@@ -726,82 +918,116 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         prevent_initial_call=True,
     )
     def apply_settings_cb(_n, _deferred_values, session_id: str, rev: dict[str, Any]):
+        """Force-apply ALL current settings on the selected block and recompute."""
         session = store.get_or_create(session_id)
         tab = session.active_tab
         blk = tab.get_block(tab.selected_block_id)
         if blk is None:
-            return no_update, _alert("No block selected.", "yellow")
+            return no_update, render_settings_status_bar("idle", "gray", "No block selected")
 
+        numeric_keys = {"x_min", "x_max", "y_min", "y_max", "fit_min", "fit_max"}
         updates: dict[str, Any] = {}
-        for item in ctx.states_list[0]:
-            key = item["id"]["key"]
-            val = item.get("value")
-            if key.startswith("range:") and isinstance(val, (list, tuple)) and len(val) == 2:
-                _, k_start, k_end = key.split(":", 2)
-                updates[k_start] = float(val[0])
-                updates[k_end] = float(val[1])
-            else:
-                updates[key] = val
+        per_run_updates: dict[str, list[float | None]] = {}
+
+        try:
+            for item in ctx.states_list[0]:
+                key = item["id"]["key"]
+                val = item.get("value")
+                if key.startswith("range:") and isinstance(val, (list, tuple)) and len(val) == 2:
+                    _, k_start, k_end = key.split(":", 2)
+                    updates[k_start] = float(val[0])
+                    updates[k_end] = float(val[1])
+                elif key.startswith("per_run_fit:"):
+                    _, role, rn = key.split(":", 2)
+                    cur_pair = per_run_updates.setdefault(rn, list((blk.params.get("run_ranges") or {}).get(rn, [None, None])))
+                    parsed_num = _parse_optional_float_strict(val, f"{rn} {role}")
+                    if role == "min":
+                        cur_pair[0] = parsed_num
+                    else:
+                        cur_pair[1] = parsed_num
+                elif key in numeric_keys:
+                    updates[key] = _parse_optional_float_strict(val, key)
+                else:
+                    updates[key] = val
+        except ValueError as exc:
+            blk.last_error = str(exc)
+            st, col, msg = compute_settings_status(tab, blk)
+            return no_update, render_settings_status_bar(st, col, msg)
+
+        if per_run_updates:
+            rr = dict(blk.params.get("run_ranges") or {})
+            for rn, pair in per_run_updates.items():
+                if pair[0] is not None and pair[1] is not None:
+                    rr[rn] = sorted((float(pair[0]), float(pair[1])))
+                else:
+                    rr.pop(rn, None)
+            updates["run_ranges"] = rr
 
         session.update_block_params(tab.tab_id, blk.block_id, updates)
         tab.pending_edits.pop(blk.block_id, None)
+        # Force fresh recomputation of the selected block on explicit Apply Settings
+        blk.invalidate_cache()
         execute_tab_pipeline(session, tab.tab_id)
-        if blk.last_error:
-            return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(blk.last_error, "red", title="Block Error")
-        return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), _alert(f"Applied heavy settings to '{blk.label}'.", "teal")
+        st, col, msg = compute_settings_status(tab, blk)
+        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if (blk.block_type == "compute_fn" and blk.params.get("sync_to_metadata")) else ["pipeline", "canvas", "inspector", "vars"]
+        return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
 
     # ------------------------------------------------------------------
-    # 6. Direct Graphical Drag & Box Select (MATCH Footer — ZERO Snap-Back & ZERO Jitter!)
+    # 6. Direct Graphical Drag & Box Select (Atomic Footer + Status — ZERO Snap-Back & ZERO Jitter!)
     # ------------------------------------------------------------------
 
     @app.callback(
-        Output({"type": "card-footer", "block_id": MATCH}, "children", allow_duplicate=True),
-        Input({"type": "picker-graph", "block_id": MATCH}, "relayoutData"),
+        Output({"type": "card-footer", "block_id": ALL}, "children", allow_duplicate=True),
+        Output("settings-status-indicator", "children", allow_duplicate=True),
+        Input({"type": "picker-graph", "block_id": ALL}, "relayoutData"),
+        Input({"type": "picker-graph", "block_id": ALL}, "selectedData"),
+        Input({"type": "canvas-graph", "block_id": ALL}, "relayoutData"),
+        Input({"type": "canvas-graph", "block_id": ALL}, "selectedData"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
-    def capture_picker_drag_cb(relayout_data: dict[str, Any] | None, session_id: str):
-        if not relayout_data or not isinstance(ctx.triggered_id, dict):
-            return no_update
-        block_id = ctx.triggered_id["block_id"]
-        session = store.get_or_create(session_id)
-        tab = session.active_tab
-        edit = parse_line_drag(tab, block_id, relayout_data, is_picker=True)
-        if edit is None:
-            return no_update
-        session.stage_visual_edit(tab.tab_id, block_id, edit)
-        # Update ONLY this card's fixed-height footer -> graph stays untouched (ZERO snap-back!)
-        return render_card_footer(block_id, edit, "")
-
-    @app.callback(
-        Output({"type": "card-footer", "block_id": MATCH}, "children", allow_duplicate=True),
-        Input({"type": "canvas-graph", "block_id": MATCH}, "relayoutData"),
-        Input({"type": "canvas-graph", "block_id": MATCH}, "selectedData"),
-        State("session-id-store", "data"),
-        prevent_initial_call=True,
-    )
-    def capture_canvas_interaction_cb(
-        relayout_data: dict[str, Any] | None,
-        selected_data: dict[str, Any] | None,
+    def capture_graph_interaction_cb(
+        _p_relayout,
+        _p_selected,
+        _c_relayout,
+        _c_selected,
         session_id: str,
     ):
+        footer_ids = [o["id"]["block_id"] for o in ctx.outputs_list[0]]
+        footer_out: list[Any] = [no_update] * len(footer_ids)
         if not ctx.triggered or not isinstance(ctx.triggered_id, dict):
-            return no_update
-        block_id = ctx.triggered_id["block_id"]
+            return footer_out, no_update
+
+        trig = ctx.triggered_id
+        block_id = trig.get("block_id")
+        ttype = trig.get("type")
         prop_id = ctx.triggered[0].get("prop_id", "")
+        val = ctx.triggered[0].get("value")
+        if not block_id or not val:
+            return footer_out, no_update
+
         session = store.get_or_create(session_id)
         tab = session.active_tab
+        is_picker = ttype == "picker-graph"
 
         edit = None
         if prop_id.endswith(".relayoutData"):
-            edit = parse_line_drag(tab, block_id, relayout_data, is_picker=False)
+            edit = parse_line_drag(tab, block_id, val, is_picker=is_picker)
         elif prop_id.endswith(".selectedData"):
-            edit = parse_plot_box_selection(tab, block_id, selected_data)
-
+            edit = parse_plot_box_selection(tab, block_id, val)
         if edit is None:
-            return no_update
+            return footer_out, no_update
+
         session.stage_visual_edit(tab.tab_id, block_id, edit)
-        return render_card_footer(block_id, edit, "")
+        if block_id in footer_ids:
+            footer_out[footer_ids.index(block_id)] = render_card_footer(block_id, edit, "")
+
+        sel_blk = tab.get_block(tab.selected_block_id)
+        status_ui = no_update
+        if sel_blk is not None and (sel_blk.block_id == block_id or edit.payload.get("target_block_id") == sel_blk.block_id):
+            st, col, msg = compute_settings_status(tab, sel_blk)
+            status_ui = render_settings_status_bar(st, col, msg)
+        return footer_out, status_ui
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
@@ -856,7 +1082,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return render_variables_inspector(session, tab)
 
     # ------------------------------------------------------------------
-    # 8. Fast Card Border Highlight (0 Plotly Redraws on Selection!) & Targeted Workbench Sync
+    # 8. Fast Card Border Highlight (0 Plotly Redraws!) & Targeted Workbench Sync
     # ------------------------------------------------------------------
 
     @app.callback(
@@ -870,22 +1096,34 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         if targets == "all" or (isinstance(targets, list) and "borders" not in targets):
             return [no_update] * len(ctx.outputs_list)
         session = store.get_or_create(session_id)
-        sel_id = session.active_tab.selected_block_id
-        return [
-            {"borderColor": "#228be6", "borderWidth": "2px"} if o["id"]["block_id"] == sel_id else {}
-            for o in ctx.outputs_list
-        ]
+        tab = session.active_tab
+        sel_id = tab.selected_block_id
+        styles: list[dict[str, str]] = []
+        for o in ctx.outputs_list:
+            bid = o["id"]["block_id"]
+            blk = tab.get_block(bid)
+            is_sel = bid == sel_id
+            if blk and blk.block_type == "section_note":
+                styles.append(
+                    {"borderColor": "#228be6", "borderWidth": "2px", "borderLeft": "4px solid #228be6"}
+                    if is_sel
+                    else {"borderLeft": "4px solid #868e96"}
+                )
+            else:
+                styles.append({"borderColor": "#228be6", "borderWidth": "2px"} if is_sel else {})
+        return styles
 
     @app.callback(
         Output("badge-global-runs", "children"),
         Output("badge-global-runs", "color"),
         Output("top-tab-strip", "children"),
+        Output("loaded-data-panel", "children"),
         Output("select-tab-runs", "data"),
         Output("select-tab-runs", "value"),
-        Output("select-manage-run", "data"),
         Output("pipeline-list-container", "children"),
         Output("center-canvas-grid", "children"),
         Output("inspector-container", "children"),
+        Output("settings-status-indicator", "children"),
         Output("select-inspect-var", "data"),
         Output("select-inspect-var", "value"),
         Output("variables-inspector-container", "children"),
@@ -915,16 +1153,23 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         upd_insp = is_all or ("inspector" in tset)
         upd_vars = is_all or ("vars" in tset)
 
-        run_names = session.raw_runs.names if upd_data else None
-        if upd_data and run_names is not None:
+        if upd_data:
+            run_names = session.raw_runs.names
             n_runs = len(run_names)
             badge_txt: Any = f"{n_runs} run{'s' if n_runs != 1 else ''}"
             badge_col: Any = "blue" if n_runs > 0 else "gray"
+            loaded_panel: Any = render_loaded_data_panel(session, tab)
             tab_runs_data: Any = run_names
             tab_runs_val: Any = tab.selected_runs
-            manage_data: Any = run_names
         else:
-            badge_txt = badge_col = tab_runs_data = tab_runs_val = manage_data = no_update
+            badge_txt = badge_col = loaded_panel = tab_runs_data = tab_runs_val = no_update
+
+        if upd_insp:
+            insp_ui: Any = render_settings_inspector(session, tab)
+            st, col, msg = compute_settings_status(tab, tab.get_block(tab.selected_block_id))
+            status_bar: Any = render_settings_status_bar(st, col, msg)
+        else:
+            insp_ui = status_bar = no_update
 
         if upd_vars:
             all_vars = dict(tab.variables)
@@ -954,12 +1199,13 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             badge_txt,
             badge_col,
             top_strip,
+            loaded_panel,
             tab_runs_data,
             tab_runs_val,
-            manage_data,
             render_pipeline_list(session, tab) if upd_pipe else no_update,
             render_center_canvas(tab) if upd_canvas else no_update,
-            render_settings_inspector(session, tab) if upd_insp else no_update,
+            insp_ui,
+            status_bar,
             var_opts,
             var_val,
             vars_panel,
@@ -1009,7 +1255,6 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         mount_drive: bool,
         session_id: str,
     ):
-        # Skip all codegen work while the Export modal is closed (0 ms overhead on normal clicks!)
         if not opened:
             return no_update, no_update, no_update
         session = store.get_or_create(session_id)
@@ -1050,6 +1295,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         tab = session.active_tab
         ns: dict[str, Any] = {
             "raw_runs_pool": session.raw_runs,
+            "run_metadata": session.run_metadata,
             "runs": tab.last_processed_runs,
             "features": tab.last_features,
         }

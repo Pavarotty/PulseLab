@@ -24,6 +24,7 @@ from pulselab.analysis import (
     filter_by_2d_box,
     filter_by_feature_range,
     filter_saturated_waveforms,
+    filter_waveforms_by_window,
     fit_average_waveform,
     fit_function,
     fit_gaussian_peak,
@@ -99,6 +100,7 @@ from pulselab.plotting import (
     plot_separate_histograms,
     plot_single_cell_calibration,
     plot_waveforms_overlay,
+    plot_xy_fit,
 )
 from pulselab.processing import (
     align_waveforms,
@@ -177,6 +179,7 @@ __all__ = [
     "filter_by_2d_box",
     "filter_by_feature_range",
     "filter_saturated_waveforms",
+    "filter_waveforms_by_window",
     "fit_average_waveform",
     "fit_function",
     "fit_gaussian_peak",
@@ -203,6 +206,7 @@ __all__ = [
     "plot_separate_histograms",
     "plot_single_cell_calibration",
     "plot_waveforms_overlay",
+    "plot_xy_fit",
     "save_colab_notebook",
     "save_dataset_cache",
     "subtract_baseline",

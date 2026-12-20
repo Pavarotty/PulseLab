@@ -91,8 +91,10 @@ def plot_histogram(
     fig.update_layout(
         title=resolved_title,
         xaxis_title=_format_axis_label(histogram.variable_name, histogram.unit),
+        xaxis=dict(exponentformat="power"),
         yaxis_title=y_label,
         yaxis_type="log" if log_y else "linear",
+        yaxis=dict(exponentformat="power"),
         template=DEFAULT_TEMPLATE,
         bargap=0.0,
         margin=dict(l=65, r=30, t=70, b=55),
@@ -153,12 +155,14 @@ def plot_separate_histograms(
             )
         fig.update_xaxes(
             title_text=_format_axis_label(hist.variable_name, hist.unit),
+            exponentformat="power",
             row=row,
             col=col,
         )
         fig.update_yaxes(
             title_text="Density" if hist.is_density else "Counts",
             type="log" if log_y else "linear",
+            exponentformat="power",
             row=row,
             col=col,
         )
@@ -220,8 +224,10 @@ def plot_multi_run_histograms(
     fig.update_layout(
         title=resolved_title,
         xaxis_title=_format_axis_label(first_hist.variable_name, first_hist.unit),
+        xaxis=dict(exponentformat="power"),
         yaxis_title=y_label,
         yaxis_type="log" if log_y else "linear",
+        yaxis=dict(exponentformat="power"),
         barmode="overlay",
         template=DEFAULT_TEMPLATE,
         margin=dict(l=65, r=30, t=70, b=55),
@@ -312,7 +318,9 @@ def plot_metric_scatter(
     fig.update_layout(
         title=resolved_title,
         xaxis_title=_format_axis_label(x_column, x_unit),
+        xaxis=dict(exponentformat="power"),
         yaxis_title=_format_axis_label(y_column, y_unit),
+        yaxis=dict(exponentformat="power"),
         template=DEFAULT_TEMPLATE,
         margin=dict(l=70, r=30, t=70, b=55),
     )
@@ -356,7 +364,9 @@ def plot_multi_run_scatter(
     fig.update_layout(
         title=resolved_title,
         xaxis_title=_format_axis_label(x_column, x_unit),
+        xaxis=dict(exponentformat="power"),
         yaxis_title=_format_axis_label(y_column, y_unit),
+        yaxis=dict(exponentformat="power"),
         template=DEFAULT_TEMPLATE,
         margin=dict(l=70, r=30, t=70, b=55),
     )
@@ -442,10 +452,10 @@ def plot_single_cell_calibration(
         col=2,
     )
 
-    fig.update_xaxes(title_text=_format_axis_label(histogram.variable_name, histogram.unit), row=1, col=1)
-    fig.update_yaxes(title_text="Counts", row=1, col=1)
+    fig.update_xaxes(title_text=_format_axis_label(histogram.variable_name, histogram.unit), exponentformat="power", row=1, col=1)
+    fig.update_yaxes(title_text="Counts", exponentformat="power", row=1, col=1)
     fig.update_xaxes(title_text="Peak Index (k)", dtick=1, row=1, col=2)
-    fig.update_yaxes(title_text=_format_axis_label("Peak Position", calibration.unit), row=1, col=2)
+    fig.update_yaxes(title_text=_format_axis_label("Peak Position", calibration.unit), exponentformat="power", row=1, col=2)
 
     fig.update_layout(
         title=title or f"Single-Cell Calibration — {histogram.run_name}",
@@ -453,5 +463,71 @@ def plot_single_cell_calibration(
         bargap=0.0,
         height=460,
         margin=dict(l=65, r=30, t=80, b=55),
+    )
+    return fig
+
+
+def plot_xy_fit(
+    x: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
+    fit_result: FitResult | None = None,
+    y_err: Sequence[float] | np.ndarray | None = None,
+    x_label: str = "X",
+    y_label: str = "Y",
+    series_name: str = "Data",
+    title: str | None = None,
+    max_points: int = 15000,
+) -> go.Figure:
+    """Plot 1D XY scatter or parameter trend data with optional error bars and overlaid fit curve."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    err_arr = np.asarray(y_err, dtype=np.float64) if y_err is not None else None
+    finite = np.isfinite(x_arr) & np.isfinite(y_arr)
+    x_arr = x_arr[finite]
+    y_arr = y_arr[finite]
+    if err_arr is not None:
+        err_arr = err_arr[finite]
+
+    if len(x_arr) > max_points:
+        rng = np.random.default_rng(42)
+        idx = np.sort(rng.choice(len(x_arr), size=max_points, replace=False))
+        x_plot, y_plot = x_arr[idx], y_arr[idx]
+        err_plot = err_arr[idx] if err_arr is not None else None
+    else:
+        x_plot, y_plot, err_plot = x_arr, y_arr, err_arr
+
+    fig = go.Figure()
+    use_gl = len(x_plot) > 1000 and err_plot is None
+    trace_cls = go.Scattergl if use_gl else go.Scatter
+    trace_kwargs: dict = dict(
+        x=x_plot,
+        y=y_plot,
+        mode="markers",
+        name=series_name,
+        marker=dict(size=7 if len(x_plot) <= 200 else 4, opacity=0.85 if len(x_plot) <= 200 else 0.55),
+    )
+    if err_plot is not None and np.any(np.isfinite(err_plot) & (err_plot > 0)):
+        trace_kwargs["error_y"] = dict(type="data", array=np.where(np.isfinite(err_plot), err_plot, 0.0), visible=True)
+    fig.add_trace(trace_cls(**trace_kwargs))
+
+    if fit_result is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=fit_result.x_curve,
+                y=fit_result.y_curve,
+                mode="lines",
+                name=f"Fit: {fit_result.model_name}",
+                line=dict(color="#d62728", width=2.4),
+            )
+        )
+
+    fig.update_layout(
+        title=title or f"{y_label} vs {x_label}",
+        xaxis_title=x_label,
+        xaxis=dict(exponentformat="power"),
+        yaxis_title=y_label,
+        yaxis=dict(exponentformat="power"),
+        template=DEFAULT_TEMPLATE,
+        margin=dict(l=70, r=30, t=65, b=55),
     )
     return fig

@@ -1,8 +1,9 @@
-"""Data models, shared DataPool, explicit Input->Output variables, and cross-tab dependencies for Studio v2.1."""
+"""Data models, shared DataPool, Run Metadata, explicit Input->Output variables, and cross-tab dependencies for Studio v3.0."""
 
 from __future__ import annotations
 
 import copy
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -16,24 +17,188 @@ import pulselab as pl
 from pulselab.codegen.naming import slugify_identifier
 
 # ---------------------------------------------------------------------------
-# Plug-and-play Block Catalog (15 blocks across 4 categories)
+# Filename Physical Parameter Auto-Parser (supports both legacy & uniform YYYY-MM-DD_Sample_PTxxx_xxV_Source_SC)
+# ---------------------------------------------------------------------------
+
+_DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+_PT_RES_RE = re.compile(r"(?<![A-Za-z0-9])PT(\d+(?:\.\d+)?)(?![A-Za-z0-9])", re.IGNORECASE)
+_SOURCE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d{2,3}(?:Na|Am|Co|Cs|Fe|Sr|Ba|Eu|Bi|Mn|Cd|Gd|Cf|Pu)|LED|Dark|Laser)(?![A-Za-z0-9])"
+)
+
+_META_UNIT_PATTERNS: tuple[tuple[str, re.Pattern[str], float], ...] = (
+    ("voltage_v", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*V(?![A-Za-z])"), 1.0),
+    ("voltage_v", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*mV(?![A-Za-z])"), 1e-3),
+    ("resistance_ohm", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*(?:Ohm|ohm|Ω)(?![A-Za-z])"), 1.0),
+    ("resistance_ohm", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*(?:kOhm|kohm|kΩ)(?![A-Za-z])"), 1e3),
+    ("temperature_k", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*K(?![A-Za-z])"), 1.0),
+    ("temperature_c", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*(?:degC|°C|C)(?![A-Za-z])"), 1.0),
+    ("energy_kev", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*keV(?![A-Za-z])"), 1.0),
+    ("energy_kev", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*MeV(?![A-Za-z])"), 1e3),
+    ("freq_mhz", re.compile(r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*MHz(?![A-Za-z])"), 1.0),
+)
+
+
+def _round_sig(val: float, sig: int = 8) -> float:
+    """Round float to ``sig`` significant figures (NEVER zeroes out 1e-8 V·s values like round(x, 6)!)."""
+    return float(f"{float(val):.{sig}g}")
+
+
+def parse_metadata_from_run_name(run_name: str) -> dict[str, Any]:
+    """Extract numeric & categorical physical parameters embedded in a run filename.
+
+    Supports both uniform lab naming (``2026-12-17_CTC_PT880_51.2V_241Am_22Na_SC_1``)
+    and legacy naming (``CTC_52.9V_1001Ohm_SC``).
+    """
+    base = run_name.split("/")[-1]
+    found: dict[str, Any] = {}
+
+    # 1. PT1000 resistance tag (e.g. PT802 -> 802.0 Ohm) takes priority for resistance_ohm
+    pt_m = _PT_RES_RE.search(base)
+    if pt_m:
+        try:
+            found["resistance_ohm"] = float(pt_m.group(1))
+        except ValueError:
+            pass
+
+    # 2. Standard numeric unit patterns (voltage_v, legacy Ohm, temperature, energy, freq)
+    for col, pat, scale in _META_UNIT_PATTERNS:
+        if col in found:
+            continue
+        m = pat.search(base)
+        if m:
+            try:
+                found[col] = _round_sig(float(m.group(1)) * scale, 9)
+            except ValueError:
+                pass
+
+    # 3. Date (YYYY-MM-DD)
+    date_m = _DATE_RE.search(base)
+    if date_m:
+        found["date"] = date_m.group(1)
+
+    # 4. Sample name (token right after date, or leading pure-alpha token like CTC / LYSO)
+    tokens = [tok for tok in base.split("_") if tok]
+    if tokens:
+        cand_idx = 1 if (_DATE_RE.fullmatch(tokens[0]) and len(tokens) > 1) else 0
+        cand = tokens[cand_idx]
+        if (
+            re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", cand)
+            and not _PT_RES_RE.fullmatch(cand)
+            and not _SOURCE_RE.fullmatch(cand)
+            and cand.upper() not in ("SC", "BIASTBD")
+            and not cand.lower().startswith("run")
+        ):
+            found["sample"] = cand
+
+    # 5. Radioactive / optical source(s) (supports multi-source e.g. 241Am_22Na -> "241Am, 22Na")
+    srcs = list(dict.fromkeys(_SOURCE_RE.findall(base)))
+    if srcs:
+        found["sources"] = ", ".join(srcs)
+
+    # 6. Single-cell flag
+    if any(tok.upper() == "SC" for tok in tokens):
+        found["run_type"] = "SC"
+    elif "date" in found or "sources" in found or pt_m:
+        found["run_type"] = "normal"
+
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Built-in Starter Presets for the Flexible 'Compute' Block
+# ---------------------------------------------------------------------------
+
+COMPUTE_PRESETS: dict[str, dict[str, Any]] = {
+    "custom": {
+        "label": "Custom Python",
+        "sync_to_metadata": False,
+        "code": (
+            "# Selected variables are available by name, plus `meta` (DataFrame), `run_metadata` (dict), np, pd, pl.\n"
+            "# Assign your output to `result` (DataFrame, dict, FeatureCollection, RunCollection, FitResult, or scalar).\n"
+            "result = meta.copy()\n"
+        ),
+    },
+    "pt1000_temp": {
+        "label": "PT1000 Resistance → Temperature (°C, K)",
+        "sync_to_metadata": True,
+        "code": (
+            "# Exact IEC 60751 / Callendar-Van Dusen inversion for PT1000 (accurate above & below 0 °C)\n"
+            "R0, A, B, C = 1000.0, 3.9083e-3, -5.775e-7, -4.183e-12\n"
+            "def pt1000_to_c(R):\n"
+            "    if R is None or not np.isfinite(R):\n"
+            "        return np.nan\n"
+            "    if R >= R0:\n"
+            "        return (-A + np.sqrt(A**2 - 4 * B * (1.0 - R / R0))) / (2 * B)\n"
+            "    T = (R - R0) / (R0 * A)\n"
+            "    for _ in range(8):\n"
+            "        f = R0 * (1 + A*T + B*T**2 + C*(T - 100.0)*T**3) - R\n"
+            "        df = R0 * (A + 2*B*T + C*(4*T**3 - 300.0*T**2))\n"
+            "        T -= f / df\n"
+            "    return float(T)\n"
+            "\n"
+            "df = meta.copy()\n"
+            "df['temperature_c'] = [pt1000_to_c(r) for r in df['resistance_ohm']]\n"
+            "df['temperature_k'] = df['temperature_c'] + 273.15\n"
+            "result = df\n"
+        ),
+    },
+    "ly_ratio": {
+        "label": "Peak / Single-Cell → Photoelectrons & LY",
+        "sync_to_metadata": False,
+        "code": (
+            "# Select your photopeak fit (first) and single-cell fit/calibration (second) in Source Variables.\n"
+            "# Adjust energy_mev & parameter names as needed.\n"
+            "energy_mev = 0.0595  # e.g. 241Am 59.5 keV (use 0.511 for 22Na)\n"
+            "v_list = list(inputs.values())\n"
+            "peak_src, sc_src = v_list[0], v_list[1]\n"
+            "rows = []\n"
+            "for rn, p_fit in (peak_src.items() if isinstance(peak_src, dict) else [('run', peak_src)]):\n"
+            "    p_val, p_err = p_fit.parameters['mean'], p_fit.uncertainties['mean']\n"
+            "    if isinstance(sc_src, dict):\n"
+            "        sc_fit = sc_src.get(rn, next(iter(sc_src.values())))\n"
+            "        sc_val, sc_err = sc_fit.parameters['mean'], sc_fit.uncertainties['mean']\n"
+            "    elif hasattr(sc_src, 'single_cell_value'):\n"
+            "        sc_val, sc_err = sc_src.single_cell_value, sc_src.single_cell_uncertainty\n"
+            "    else:\n"
+            "        sc_val, sc_err = sc_src.parameters['mean'], sc_src.uncertainties['mean']\n"
+            "    n_pe = p_val / sc_val\n"
+            "    n_pe_err = abs(n_pe) * np.sqrt((p_err / p_val)**2 + (sc_err / sc_val)**2)\n"
+            "    rows.append({\n"
+            "        'run_name': rn,\n"
+            "        **run_metadata.get(rn, {}),\n"
+            "        'photoelectrons': n_pe,\n"
+            "        'photoelectrons_err': n_pe_err,\n"
+            "        'light_yield_pe_per_mev': n_pe / energy_mev,\n"
+            "        'light_yield_pe_per_mev_err': n_pe_err / energy_mev,\n"
+            "    })\n"
+            "result = pd.DataFrame(rows)\n"
+        ),
+    },
+    "feature_col": {
+        "label": "Add Derived Feature Column",
+        "sync_to_metadata": False,
+        "code": (
+            "# Select a FeatureCollection variable in Source Variables to derive a new per-event column.\n"
+            "fc_in = next(iter(inputs.values()))\n"
+            "out = pl.FeatureCollection()\n"
+            "for rn, ft in fc_in.items():\n"
+            "    area = ft.column('area_vs', active_only=False)\n"
+            "    amp = ft.column('peak_amplitude_v', active_only=False)\n"
+            "    ratio = np.divide(area, amp, out=np.full_like(area, np.nan), where=np.abs(amp) > 1e-12)\n"
+            "    out.add(ft.add_column('eff_width_s', ratio), name=rn)\n"
+            "result = out\n"
+        ),
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Plug-and-play Block Catalog (Studio v3.0 — 5 categories, 16 blocks)
 # ---------------------------------------------------------------------------
 
 BLOCK_CATALOG: dict[str, dict[str, Any]] = {
-    # Processing
-    "invert_polarity": {
-        "category": "Processing",
-        "label": "Invert Polarity",
-        "description": "Flip waveform voltage polarity (V -> -V).",
-        "produces_plot": False,
-        "has_range_picker": False,
-        "supports_batch": True,
-        "default_scope": "batch",
-        "input_kinds": ("runs",),
-        "output_kind": "runs",
-        "output_prefix": "runs_inv",
-        "default_params": {},
-    },
+    # Processing (Baseline Subtraction FIRST, Invert Polarity SECOND)
     "baseline_subtraction": {
         "category": "Processing",
         "label": "Baseline Subtraction",
@@ -42,6 +207,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_bl",
@@ -51,6 +217,20 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "method": "median",
         },
     },
+    "invert_polarity": {
+        "category": "Processing",
+        "label": "Invert Polarity",
+        "description": "Flip waveform voltage polarity (V -> -V).",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": True,
+        "default_scope": "batch",
+        "badge_code": "B",
+        "input_kinds": ("runs",),
+        "output_kind": "runs",
+        "output_prefix": "runs_inv",
+        "default_params": {},
+    },
     "smoothing_filter": {
         "category": "Processing",
         "label": "Smoothing Filter",
@@ -59,6 +239,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_filt",
@@ -77,6 +258,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_aligned",
@@ -94,30 +276,13 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_crop",
         "default_params": {
             "start_ns": -100.0,
             "end_ns": 220.0,
-        },
-    },
-    "saturation_cut": {
-        "category": "Processing",
-        "label": "Saturation Cut",
-        "description": "Mask out waveforms clipping outside horizontal [min_v, max_v] thresholds.",
-        "produces_plot": False,
-        "has_range_picker": True,
-        "supports_batch": True,
-        "default_scope": "batch",
-        "input_kinds": ("runs",),
-        "output_kind": "runs",
-        "output_prefix": "runs_nosat",
-        "default_params": {
-            "min_v": -1.0,
-            "max_v": 1.0,
-            "use_min": False,
-            "use_max": True,
         },
     },
     # Features & Transforms
@@ -129,6 +294,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "average_waveforms",
         "output_prefix": "avg_wfm",
@@ -144,6 +310,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("runs",),
         "output_kind": "features",
         "output_prefix": "features",
@@ -160,35 +327,64 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     },
     "visual_cut": {
         "category": "Features & Transforms",
-        "label": "Visual Selection Cut",
-        "description": "Apply 1D range or 2D box selection mask captured directly from plots.",
+        "label": "Visual Cut",
+        "description": "Unified visual cut (Peak, Trigger, Stay Inside, In Region, Crop) on Waveforms, Features, or Average Waveforms.",
         "produces_plot": False,
-        "has_range_picker": False,
+        "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
-        "input_kinds": ("features",),
-        "output_kind": "features",
-        "output_prefix": "features_cut",
+        "badge_code": "B",
+        "input_kinds": ("runs", "features", "average_waveforms"),
+        "output_kind": "auto",
+        "output_prefix": "cut",
         "default_params": {
-            "target_run": "__ALL__",
-            "mode": "1d",
+            "cut_mode": "auto",  # runs/avg: "peak"|"trigger"|"stay_inside"|"crop"; features: "in_region"|"trigger_run"
+            "feature_axes": "1d_x",  # for features: "1d_x" | "1d_y" | "2d_box"
+            "keep_inside": True,
+            "use_x_min": False,
+            "use_x_max": False,
+            "use_y_min": False,
+            "use_y_max": True,
             "x_column": "area_vs",
+            "y_column": "peak_amplitude_v",
             "x_min": None,
             "x_max": None,
-            "y_column": "peak_amplitude_v",
             "y_min": None,
             "y_max": None,
+            "sync_masked_runs": True,
+            "target_run": "__ALL__",
+            "source_plot_id": "",
         },
     },
-    # Plots
+    "compute_fn": {
+        "category": "Features & Transforms",
+        "label": "Compute",
+        "description": "Flexible Python calculation taking 1+ variables & Run Metadata to produce a new variable (e.g. PT1000→T, LY).",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": False,
+        "default_scope": "compute",
+        "badge_code": "fx",
+        "input_kinds": ("runs", "features", "average_waveforms", "fit", "fit_collection", "calibration", "light_yield", "table"),
+        "output_kind": "auto",
+        "output_prefix": "calc",
+        "default_params": {
+            "source_vars": [],
+            "preset": "custom",
+            "code": COMPUTE_PRESETS["custom"]["code"],
+            "sync_to_metadata": False,
+        },
+    },
+    # Plots & Output
     "waveform_view": {
-        "category": "Plots",
+        "category": "Plots & Output",
         "label": "Waveform View",
         "description": "Visualize a RunCollection (Overlay / Persistence) or an AverageWaveform variable.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "single",
+        "badge_code": "S",
         "input_kinds": ("runs", "average_waveforms"),
         "output_kind": None,
         "output_prefix": "",
@@ -202,13 +398,14 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         },
     },
     "histogram_view": {
-        "category": "Plots",
+        "category": "Plots & Output",
         "label": "1D Histogram",
-        "description": "Single, Side-by-Side, or Multi-Run overlaid histograms with X-Select.",
+        "description": "Single, Side-by-Side, or Multi-Run overlaid histograms with interactive selection.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("features",),
         "output_kind": None,
         "output_prefix": "",
@@ -223,13 +420,14 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         },
     },
     "scatter_view": {
-        "category": "Plots",
+        "category": "Plots & Output",
         "label": "2D Scatter / Density",
         "description": "Cross-metric 2D correlation with interactive Box-Select cuts.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
+        "badge_code": "B",
         "input_kinds": ("features",),
         "output_kind": None,
         "output_prefix": "",
@@ -240,29 +438,73 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "y_column": "area_vs",
         },
     },
-    # Fitting & Calibration
-    "curve_fit": {
-        "category": "Fitting & Calibration",
-        "label": "Curve Fit",
-        "description": "Built-in models or arbitrary custom Python callable (fit_function).",
+    "output_view": {
+        "category": "Plots & Output",
+        "label": "Output",
+        "description": "Inspect numeric tables, plot parameter trends (± err) vs Run Metadata, or overlay multiple variables.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": False,
-        "default_scope": "single",
-        "input_kinds": ("features", "average_waveforms", "runs"),
+        "default_scope": "output",
+        "badge_code": "O",
+        "input_kinds": ("fit", "fit_collection", "calibration", "light_yield", "features", "average_waveforms", "runs", "table"),
+        "output_kind": "table",
+        "output_prefix": "out",
+        "default_params": {
+            "output_mode": "table",  # "table" | "trend" | "overlay"
+            "source_vars": [],
+            "x_source": "run_index",  # "run_index" | "run_name" | "meta:<col>" | "param:<key>" | "manual"
+            "manual_x": "",
+            "y_series": [],
+            "y2_series": [],
+            "dual_y": False,
+            "show_error_bars": True,
+            "plot_style": "markers+lines",
+            "overlay_metric": "area_vs",
+            "overlay_bins": 100,
+            "overlay_normalize": False,
+            "x_label": "",
+            "y_label": "",
+            "y2_label": "",
+        },
+    },
+    # Fitting & Calibration
+    "curve_fit": {
+        "category": "Fitting & Calibration",
+        "label": "Fit Function",
+        "description": "Multi-input (Histogram, Avg Waveform, 2D Scatter, Output Series) single/batch fitting with all core models.",
+        "produces_plot": True,
+        "has_range_picker": False,
+        "supports_batch": True,
+        "default_scope": "batch",
+        "badge_code": "B",
+        "input_kinds": ("features", "average_waveforms", "runs", "table", "fit_collection"),
         "output_kind": "fit",
         "output_prefix": "fit",
         "default_params": {
             "run_name": "",
-            "target_type": "histogram",
+            "features_target": "histogram",  # "histogram" | "scatter"
             "metric": "area_vs",
+            "x_column": "",
+            "y_column": "",
+            "y_err_column": "",
             "bins": 120,
-            "model_choice": "gaussian",
+            "model_choice": "gaussian",  # linear|gaussian|gaussian_linear|multi_gaussian|exponential|double_exponential|custom
+            "num_peaks": 4,
+            "with_linear_bg": False,
+            "auto_guess": True,
+            "initial_guess": "",
+            "bounds_text": "",
+            "use_errors": True,
             "fit_min": None,
             "fit_max": None,
-            "num_peaks": 4,
+            "per_run_ranges": False,
+            "run_ranges": {},
+            "active_edit_run": "",
+            "display_mode": "overlay",  # "overlay" | "single"
+            "inspect_run": "",
+            "show_components": False,
             "custom_code": "def custom_model(x, amp, mean, sigma):\n    return amp * np.exp(-0.5 * ((x - mean) / sigma) ** 2)",
-            "initial_guess": "",
         },
     },
     "single_cell_calibration": {
@@ -273,6 +515,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "single",
+        "badge_code": "S",
         "input_kinds": ("features", "runs"),
         "output_kind": "calibration",
         "output_prefix": "calib_spe",
@@ -293,6 +536,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "single",
+        "badge_code": "S",
         "input_kinds": ("features",),
         "output_kind": "light_yield",
         "output_prefix": "ly",
@@ -309,13 +553,32 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "add_pe_column": True,
         },
     },
+    # Organization
+    "section_note": {
+        "category": "Organization",
+        "label": "Section / Note",
+        "description": "Text / Markdown separator card to organize cells (exports as Markdown cell in .ipynb and comment in .py).",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": False,
+        "default_scope": "note",
+        "badge_code": "MD",
+        "input_kinds": (),
+        "output_kind": None,
+        "output_prefix": "",
+        "default_params": {
+            "title": "Section Title",
+            "text": "Add notes, physical assumptions, or section headers here.",
+        },
+    },
 }
 
 CATALOG_CATEGORIES: tuple[str, ...] = (
     "Processing",
     "Features & Transforms",
-    "Plots",
+    "Plots & Output",
     "Fitting & Calibration",
+    "Organization",
 )
 
 
@@ -328,7 +591,6 @@ class RunLoadRecord:
     source_path: str
     format_name: str = "auto"
     max_acquisitions: int | None = None
-    is_demo: bool = False
 
 
 @dataclass
@@ -343,11 +605,11 @@ class PipelineBlock:
     input_var: str = ""  # empty => auto-chain from previous compatible step
     output_var: str = ""
     pin_output: bool = False
-    scope_mode: str = "batch"  # "batch" (all input runs) | "subset" (selected runs) | "single"
+    scope_mode: str = "batch"  # "batch" | "subset" | "single" | "output" | "note"
     target_runs: list[str] = field(default_factory=list)
     picker_run: str = "__COMPARE_AVG__"  # "__COMPARE_AVG__" or a specific run name
     show_inline_picker: bool = False
-    active_range_target: str = "gate"  # "peak" | "gate" for extract_features
+    active_range_target: str = "gate"  # "peak"|"gate" for extract_features; "x"|"y" for visual_cut 2D
     last_error: str | None = None
     last_summary: str = ""
     last_operation_desc: str = ""
@@ -355,6 +617,7 @@ class PipelineBlock:
     # Incremental execution & picker caches (zero recompute on cache hits)
     cache_compute_key: tuple[Any, ...] | None = field(default=None, repr=False)
     cache_output_var: Any = field(default=None, repr=False)
+    cache_extra_vars: list[Any] = field(default_factory=list, repr=False)
     cache_scope: tuple[str, list[str]] | None = field(default=None, repr=False)
     cache_result: Any = field(default=None, repr=False)
     cache_summary: str = field(default="", repr=False)
@@ -366,6 +629,7 @@ class PipelineBlock:
     def invalidate_cache(self) -> None:
         self.cache_compute_key = None
         self.cache_output_var = None
+        self.cache_extra_vars = []
         self.cache_scope = None
         self.cache_result = None
         self.cache_picker_key = None
@@ -396,13 +660,17 @@ class PipelineBlock:
     def input_kinds(self) -> tuple[str, ...]:
         return tuple(BLOCK_CATALOG[self.block_type]["input_kinds"])
 
+    @property
+    def badge_code(self) -> str:
+        return str(BLOCK_CATALOG[self.block_type].get("badge_code", "B" if self.supports_batch else "S"))
+
 
 @dataclass
 class TabVariable:
     """Named data variable produced by a step (inspectable as a table in the Variables panel)."""
 
     name: str
-    kind: str  # "runs" | "features" | "average_waveforms" | "fit" | "calibration" | "light_yield"
+    kind: str  # "runs" | "features" | "average_waveforms" | "fit" | "fit_collection" | "calibration" | "light_yield" | "table"
     value: Any
     producer_tab_id: str
     producer_block_id: str | None = None
@@ -412,6 +680,7 @@ class TabVariable:
     table_head: list[str] = field(default_factory=list)
     table_rows: list[list[Any]] = field(default_factory=list)
     table_built: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -422,7 +691,10 @@ class BlockExecutionResult:
     picker_figure: go.Figure | None = None
     summary_text: str = ""
     error: str | None = None
-    # Each binding maps Plotly shape_index -> {"target_block_id", "axis", "param_key", "bound_role", "ns_to_disp", "label"}
+    # Optional tabular data rendered directly inside a Fit Function or Output card
+    table_head: list[str] = field(default_factory=list)
+    table_rows: list[list[Any]] = field(default_factory=list)
+    # Each binding maps Plotly shape_index -> {"target_block_id", "axis", "start_key", "end_key", "bound_role", ...}
     shape_bindings: list[dict[str, Any]] = field(default_factory=list)
     picker_shape_bindings: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -433,7 +705,7 @@ class PendingVisualEdit:
     """Unapplied graphical interaction staged on a card (Preview -> explicit Apply)."""
 
     card_block_id: str
-    kind: str  # "line_range_x" | "line_range_y" | "selection_1d" | "selection_2d"
+    kind: str  # "line_range_x" | "line_range_y" | "selection_1d" | "selection_2d" | "fit_range_drag"
     summary: str
     payload: dict[str, Any]
 
@@ -464,11 +736,12 @@ class AnalysisTab:
 
     # Explicit per-card pending graphical edits (zero global layout jump)
     pending_edits: dict[str, PendingVisualEdit] = field(default_factory=dict)
+    selection_reset_seq: int = 0
 
     # Cached outputs from latest pipeline execution
     variables: dict[str, TabVariable] = field(default_factory=dict)
     resolved_inputs: dict[str, str] = field(default_factory=dict)
-    resolved_scopes: dict[str, tuple[str, list[str]]] = field(default_factory=dict)  # block_id -> (kind_label, run_names)
+    resolved_scopes: dict[str, tuple[str, list[str]]] = field(default_factory=dict)
     last_processed_runs: pl.RunCollection = field(default_factory=pl.RunCollection)
     last_features: pl.FeatureCollection = field(default_factory=pl.FeatureCollection)
     block_results: dict[str, BlockExecutionResult] = field(default_factory=dict)
@@ -498,12 +771,18 @@ class AnalysisTab:
 
 @dataclass
 class StudioSession:
-    """Server-side RAM session holding the shared DataPool, open AnalysisTabs, and Pinned variables."""
+    """Server-side RAM session holding the shared DataPool, Run Metadata, AnalysisTabs, and Pinned variables."""
 
     session_id: str
     raw_runs: pl.RunCollection = field(default_factory=pl.RunCollection)
     run_records: dict[str, RunLoadRecord] = field(default_factory=dict)
+    run_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+    run_metadata_columns: list[str] = field(default_factory=list)
     loaded_folder: str | None = None
+    processed_dir: str = field(default_factory=lambda: str(Path.home() / ".cache" / "pulselab" / "npz"))
+    prefer_processed_cache: bool = True
+    folder_layout: str = "auto"
+    last_cache_hits: int = 0
     suggested_colab_data_dir: str = "/content/drive/MyDrive/PulseLabData"
 
     tabs: dict[str, AnalysisTab] = field(default_factory=dict)
@@ -511,6 +790,7 @@ class StudioSession:
     active_tab_id: str = ""
     shared_artifacts: dict[str, TabVariable] = field(default_factory=dict)
     raw_version: int = 0
+    meta_version: int = 0
     _var_version_seq: int = 0
     _tab_counter: int = 0
     _block_counter: int = 0
@@ -521,7 +801,7 @@ class StudioSession:
 
     def __post_init__(self) -> None:
         if not self.tab_order:
-            self.create_tab(title="Analysis 1", starter_blocks=True)
+            self.create_tab(title="Analysis 1")
 
     def next_var_version(self) -> int:
         self._var_version_seq += 1
@@ -537,7 +817,6 @@ class StudioSession:
         t_max_ns = float(ds.time_axis_s[-1] * 1e9) if len(ds.time_axis_s) else 250.0
         act = ds.active_voltages
         if act.size > 0:
-            # Sample at most 2000 waveforms uniformly for instant UI slider bounds & overview stats
             stride = max(1, act.shape[0] // 2000)
             sample = act[::stride]
             v_min = float(np.nanmin(sample))
@@ -559,7 +838,6 @@ class StudioSession:
             resolved = root.resolve()
         except OSError:
             resolved = root
-        # 1. Check /proc/mounts for fuse.rclone mount points on Linux
         proc_mounts = Path("/proc/mounts")
         if proc_mounts.exists():
             try:
@@ -573,13 +851,67 @@ class StudioSession:
                             return str(resolved.relative_to(mp)).replace("\\", "/")
             except OSError:
                 pass
-        # 2. Fallback heuristic for mounted Google Drive folder names (e.g. ~/gdriveuni/..., ~/GoogleDrive/...)
         for idx, part in enumerate(resolved.parts):
             low = part.lower()
             if (low.startswith("gdrive") and "cache" not in low) or low in ("googledrive", "google drive", "mydrive"):
                 tail = resolved.parts[idx + 1 :]
                 return "/".join(tail)
         return None
+
+    # ------------------------------------------------------------------
+    # Run Metadata Management (Physical Scan Parameters: T, V, R, ...)
+    # ------------------------------------------------------------------
+
+    def auto_parse_run_metadata(self, run_names: list[str] | None = None) -> list[str]:
+        """Auto-extract numeric & categorical tags from loaded run names into ``run_metadata``."""
+        targets = list(run_names) if run_names is not None else self.raw_runs.names
+        added_cols: list[str] = []
+        numeric_priority = ("resistance_ohm", "voltage_v", "temperature_c", "temperature_k", "energy_kev", "freq_mhz")
+        for rn in targets:
+            parsed = parse_metadata_from_run_name(rn)
+            if not parsed:
+                continue
+            entry = self.run_metadata.setdefault(rn, {})
+            ordered_keys = [k for k in numeric_priority if k in parsed] + [k for k in parsed if k not in numeric_priority]
+            for col in ordered_keys:
+                val = parsed[col]
+                if col not in self.run_metadata_columns:
+                    self.run_metadata_columns.append(col)
+                    added_cols.append(col)
+                entry.setdefault(col, val)
+        if targets:
+            self.meta_version += 1
+        return added_cols
+
+    def add_metadata_column(self, col_name: str) -> str:
+        clean = slugify_identifier(col_name, default="param")
+        if clean not in self.run_metadata_columns:
+            self.run_metadata_columns.append(clean)
+            for rn in self.raw_runs.names:
+                self.run_metadata.setdefault(rn, {})
+            self.meta_version += 1
+        return clean
+
+    def remove_metadata_column(self, col_name: str) -> None:
+        if col_name in self.run_metadata_columns:
+            self.run_metadata_columns = [c for c in self.run_metadata_columns if c != col_name]
+            for entry in self.run_metadata.values():
+                entry.pop(col_name, None)
+            self.meta_version += 1
+
+    def set_run_metadata_value(self, run_name: str, col_name: str, raw_val: Any) -> None:
+        if col_name not in self.run_metadata_columns:
+            self.run_metadata_columns.append(col_name)
+        entry = self.run_metadata.setdefault(run_name, {})
+        if raw_val is None or str(raw_val).strip() == "":
+            entry.pop(col_name, None)
+        else:
+            text = str(raw_val).strip()
+            try:
+                entry[col_name] = float(text)
+            except ValueError:
+                entry[col_name] = text
+        self.meta_version += 1
 
     # ------------------------------------------------------------------
     # Shared DataPool management
@@ -590,9 +922,23 @@ class StudioSession:
         file_path: str | Path,
         run_name: str | None = None,
         max_acquisitions: int | None = None,
+        processed_dir: str | Path | None = None,
+        prefer_processed_cache: bool | None = None,
     ) -> pl.WaveformDataset:
         path = Path(file_path).expanduser()
-        dataset = pl.load_waveforms(path, run_name=run_name, max_acquisitions=max_acquisitions)
+        rname = run_name or path.stem
+        use_cache = self.prefer_processed_cache if prefer_processed_cache is None else bool(prefer_processed_cache)
+        pdir = Path(processed_dir if processed_dir is not None else self.processed_dir).expanduser() if (use_cache and (processed_dir or self.processed_dir)) else None
+        actual_path = path
+        cache_hit = False
+        if pdir is not None and path.suffix.lower() != ".npz":
+            for cand in (pdir / f"{rname}.npz", pdir / f"{path.stem}.npz"):
+                if cand.exists() and cand.is_file():
+                    actual_path = cand
+                    cache_hit = True
+                    break
+        dataset = pl.load_waveforms(actual_path, run_name=rname, max_acquisitions=max_acquisitions)
+        self.last_cache_hits = 1 if cache_hit else 0
         self.raw_runs.add(dataset, name=dataset.run_name)
         self.raw_version += 1
         self.run_records[dataset.run_name] = RunLoadRecord(
@@ -601,8 +947,8 @@ class StudioSession:
             source_path=str(path),
             format_name=dataset.metadata.source_format,
             max_acquisitions=max_acquisitions,
-            is_demo=False,
         )
+        self.auto_parse_run_metadata([dataset.run_name])
         return dataset
 
     def load_folder(
@@ -611,10 +957,21 @@ class StudioSession:
         pattern: str = "*",
         recursive: bool = False,
         max_acquisitions: int | None = None,
+        folder_layout: str | None = None,
+        processed_dir: str | Path | None = None,
+        prefer_processed_cache: bool | None = None,
     ) -> list[str]:
         root = Path(directory).expanduser()
+        layout = folder_layout or self.folder_layout or "auto"
+        use_cache = self.prefer_processed_cache if prefer_processed_cache is None else bool(prefer_processed_cache)
+        pdir = (processed_dir if processed_dir is not None else self.processed_dir) if use_cache else None
         loaded = pl.load_folder(
-            root, pattern=pattern, recursive=recursive, max_acquisitions=max_acquisitions
+            root,
+            pattern=pattern,
+            recursive=recursive,
+            max_acquisitions=max_acquisitions,
+            folder_layout=layout,
+            processed_dir=pdir or None,
         )
         self.loaded_folder = str(root)
         drive_sub = self._detect_drive_mount_subpath(root)
@@ -623,9 +980,12 @@ class StudioSession:
                 f"/content/drive/MyDrive/{drive_sub}" if drive_sub else "/content/drive/MyDrive"
             )
         added: list[str] = []
+        hits = 0
         for name, ds in loaded.items():
             self.raw_runs.add(ds, name=name)
             src = ds.source_paths[0] if ds.source_paths else root / f"{name}.csv"
+            if src.suffix.lower() == ".npz" and pdir and Path(pdir).expanduser() in src.parents:
+                hits += 1
             rel_name = str(src.relative_to(root)).replace("\\", "/") if root in src.parents else src.name
             self.run_records[name] = RunLoadRecord(
                 run_name=name,
@@ -633,10 +993,11 @@ class StudioSession:
                 source_path=str(src),
                 format_name=ds.metadata.source_format,
                 max_acquisitions=max_acquisitions,
-                is_demo=False,
             )
             added.append(name)
+        self.last_cache_hits = hits
         self.raw_version += 1
+        self.auto_parse_run_metadata(added)
         return added
 
     def sync_and_load_gdrive(
@@ -657,34 +1018,18 @@ class StudioSession:
             credentials_path=credentials_path or None,
         )
         added = self.load_folder(local_dir, pattern=pattern, recursive=True, max_acquisitions=max_acquisitions)
-        # Suggest matching Colab Drive path when rclone remote:subpath is used (wins over cache dir path)
         if ":" in source and not source.startswith(("http://", "https://")):
             subpath = source.split(":", 1)[1].strip("/")
             self.suggested_colab_data_dir = f"/content/drive/MyDrive/{subpath}" if subpath else "/content/drive/MyDrive"
         return local_dir, added
-
-    def load_demo_multi_run_set(self) -> list[str]:
-        demo_runs = build_demo_multi_run_collection()
-        added: list[str] = []
-        for name, ds in demo_runs.items():
-            self.raw_runs.add(ds, name=name)
-            self.run_records[name] = RunLoadRecord(
-                run_name=name,
-                filename=f"{name}.csv",
-                source_path=f"<synthetic>/{name}.csv",
-                format_name="rohde_schwarz_csv",
-                max_acquisitions=None,
-                is_demo=True,
-            )
-            added.append(name)
-        self.raw_version += 1
-        return added
 
     def remove_run(self, run_name: str) -> None:
         if run_name in self.raw_runs:
             self.raw_runs.remove(run_name)
             self.raw_version += 1
         self.run_records.pop(run_name, None)
+        self.run_metadata.pop(run_name, None)
+        self.meta_version += 1
         for tab in self.tabs.values():
             if run_name in tab.selected_runs:
                 tab.selected_runs = [r for r in tab.selected_runs if r != run_name]
@@ -693,6 +1038,9 @@ class StudioSession:
         self.raw_runs = pl.RunCollection()
         self.raw_version += 1
         self.run_records.clear()
+        self.run_metadata.clear()
+        self.run_metadata_columns.clear()
+        self.meta_version += 1
         self.loaded_folder = None
         self.shared_artifacts.clear()
         self._stats_cache.clear()
@@ -711,17 +1059,29 @@ class StudioSession:
             for blk in tab.blocks:
                 blk.invalidate_cache()
 
-    def save_run_cache(self, run_name: str, output_dir: str | Path) -> Path:
-        """Save ``run_name`` to ``.npz``, automatically falling back to ``~/.cache/pulselab/npz`` on read-only mounts."""
+    def save_run_cache(self, run_name: str, output_dir: str | Path | None = None) -> Path:
+        """Save ``run_name`` to ``.npz`` inside ``processed_dir``, falling back on read-only mounts."""
         ds = self.raw_runs[run_name]
-        primary_dir = Path(output_dir).expanduser()
-        out_path = primary_dir / f"{run_name}.npz"
+        primary_dir = Path(output_dir if output_dir is not None else self.processed_dir).expanduser()
+        safe_name = run_name.replace("/", "_")
+        out_path = primary_dir / f"{safe_name}.npz"
         try:
             return pl.save_dataset_cache(ds, out_path)
         except OSError:
             slug = slugify_identifier(primary_dir.parent.name or primary_dir.name, default="local")
             fallback_dir = Path.home() / ".cache" / "pulselab" / "npz" / slug
-            return pl.save_dataset_cache(ds, fallback_dir / f"{run_name}.npz")
+            return pl.save_dataset_cache(ds, fallback_dir / f"{safe_name}.npz")
+
+    def save_all_runs_cache(self, output_dir: str | Path | None = None) -> tuple[Path, int]:
+        """Save every loaded run into ``processed_dir`` as ``.npz`` cache files."""
+        target = Path(output_dir if output_dir is not None else self.processed_dir).expanduser()
+        last_dir = target
+        count = 0
+        for rn in self.raw_runs.names:
+            saved = self.save_run_cache(rn, target)
+            last_dir = saved.parent
+            count += 1
+        return last_dir, count
 
     # ------------------------------------------------------------------
     # Multi-Tab Lifecycle
@@ -731,7 +1091,7 @@ class StudioSession:
     def active_tab(self) -> AnalysisTab:
         if self.active_tab_id not in self.tabs:
             if not self.tab_order:
-                self.create_tab(title="Analysis 1", starter_blocks=True)
+                self.create_tab(title="Analysis 1")
             else:
                 self.active_tab_id = self.tab_order[0]
         return self.tabs[self.active_tab_id]
@@ -740,7 +1100,6 @@ class StudioSession:
         self,
         title: str | None = None,
         selected_runs: list[str] | None = None,
-        starter_blocks: bool = False,
     ) -> AnalysisTab:
         self._tab_counter += 1
         tab_id = f"tab_{self._tab_counter}"
@@ -752,12 +1111,6 @@ class StudioSession:
         self.tabs[tab_id] = tab
         self.tab_order.append(tab_id)
         self.active_tab_id = tab_id
-        if starter_blocks:
-            self.add_block(tab_id, "baseline_subtraction")
-            self.add_block(tab_id, "waveform_view")
-            self.add_block(tab_id, "extract_features")
-            self.add_block(tab_id, "histogram_view")
-            tab.selected_block_id = tab.blocks[0].block_id
         return tab
 
     def duplicate_tab(self, tab_id: str) -> AnalysisTab:
@@ -813,7 +1166,7 @@ class StudioSession:
         self.tabs.pop(tab_id)
         self.tab_order = [tid for tid in self.tab_order if tid != tab_id]
         if not self.tab_order:
-            self.create_tab(title="Analysis 1", starter_blocks=True)
+            self.create_tab(title="Analysis 1")
         elif self.active_tab_id == tab_id:
             self.active_tab_id = self.tab_order[0]
 
@@ -873,11 +1226,21 @@ class StudioSession:
 
         if len(self.raw_runs) > 0:
             first_ds = next(iter(self.raw_runs.values()))
-            t_min_ns = float(first_ds.time_axis_s[0] * 1e9)
-            t_max_ns = float(first_ds.time_axis_s[-1] * 1e9)
-            if block_type == "crop_time_window" and not params:
+            t_min_ns = round(float(first_ds.time_axis_s[0] * 1e9), 1)
+            t_max_ns = round(float(first_ds.time_axis_s[-1] * 1e9), 1)
+            if block_type == "baseline_subtraction" and not params:
+                merged_params["window_start_ns"] = max(t_min_ns, min(t_max_ns, merged_params["window_start_ns"]))
+                merged_params["window_end_ns"] = max(
+                    merged_params["window_start_ns"], min(t_max_ns, merged_params["window_end_ns"])
+                )
+            elif block_type == "crop_time_window" and not params:
                 merged_params["start_ns"] = round(t_min_ns + 0.05 * (t_max_ns - t_min_ns), 2)
                 merged_params["end_ns"] = round(t_max_ns - 0.05 * (t_max_ns - t_min_ns), 2)
+            elif block_type == "extract_features" and not params:
+                merged_params["peak_start_ns"] = max(t_min_ns, min(t_max_ns, merged_params["peak_start_ns"]))
+                merged_params["peak_end_ns"] = max(merged_params["peak_start_ns"], min(t_max_ns, merged_params["peak_end_ns"]))
+                merged_params["gate_start_ns"] = max(t_min_ns, min(t_max_ns, merged_params["gate_start_ns"]))
+                merged_params["gate_end_ns"] = max(merged_params["gate_start_ns"], min(t_max_ns, merged_params["gate_end_ns"]))
             elif block_type == "light_yield" and not merged_params.get("calib_name"):
                 calibs = self.available_calibrations(tab_id)
                 if calibs:
@@ -888,7 +1251,6 @@ class StudioSession:
             if output_var
             else self._allocate_output_var(tab, block_type)
         )
-        # Single-cell calibrations are pinned by default so other tabs can consume them directly
         default_pin = block_type == "single_cell_calibration"
         blk = PipelineBlock(
             block_id=f"blk_{self._block_counter}",
@@ -909,10 +1271,10 @@ class StudioSession:
         tab = self.tabs[tab_id]
         removed = tab.get_block(block_id)
         tab.blocks = [b for b in tab.blocks if b.block_id != block_id]
+        tab.selection_reset_seq += 1
         tab.block_results.pop(block_id, None)
         tab.pending_edits.pop(block_id, None)
         tab.resolved_inputs.pop(block_id, None)
-        # Also remove any pending edits targeting this block
         tab.pending_edits = {
             k: v
             for k, v in tab.pending_edits.items()
@@ -920,7 +1282,8 @@ class StudioSession:
         }
         if removed and removed.output_var:
             tab.variables.pop(removed.output_var, None)
-            if tab.selected_var_name == removed.output_var:
+            tab.variables.pop(f"{removed.output_var}_runs", None)
+            if tab.selected_var_name in (removed.output_var, f"{removed.output_var}_runs"):
                 tab.selected_var_name = next(iter(tab.variables.keys()), "")
         self.shared_artifacts = {
             k: v
@@ -970,33 +1333,64 @@ class StudioSession:
 
         blk.output_var = clean_new
 
-        # Migrate cached variable in tab.variables and blk.cache_output_var (preserving version_id!)
+        # Migrate primary cached variable
         cached_var = tab.variables.pop(old_name, None) or blk.cache_output_var
         if cached_var is not None:
             cached_var.name = clean_new
             tab.variables[clean_new] = cached_var
             blk.cache_output_var = cached_var
 
-        if old_name in self.shared_artifacts and self.shared_artifacts[old_name].producer_block_id == block_id:
-            art = self.shared_artifacts.pop(old_name)
-            art.name = clean_new
-            if blk.pin_output:
-                self.shared_artifacts[clean_new] = art
+        # Migrate optional companion masked runs variable (`<old>_runs` -> `<new>_runs`)
+        old_runs = f"{old_name}_runs"
+        new_runs = f"{clean_new}_runs"
+        extra_var = tab.variables.pop(old_runs, None)
+        if extra_var is not None:
+            extra_var.name = new_runs
+            tab.variables[new_runs] = extra_var
+        for ev in blk.cache_extra_vars:
+            if ev.name == old_runs:
+                ev.name = new_runs
+
+        for old_k, new_k in ((old_name, clean_new), (old_runs, new_runs)):
+            if old_k in self.shared_artifacts and self.shared_artifacts[old_k].producer_block_id == block_id:
+                art = self.shared_artifacts.pop(old_k)
+                art.name = new_k
+                if blk.pin_output:
+                    self.shared_artifacts[new_k] = art
 
         if tab.selected_var_name == old_name:
             tab.selected_var_name = clean_new
+        elif tab.selected_var_name == old_runs:
+            tab.selected_var_name = new_runs
 
-        # Propagate explicit downstream references so renaming never breaks downstream cells!
+        # Propagate explicit downstream references
         for other_tab in self.tabs.values():
             for other_blk in other_tab.blocks:
                 if other_blk.block_id == block_id:
                     continue
                 if other_blk.input_var == old_name:
                     other_blk.input_var = clean_new
+                elif other_blk.input_var == old_runs:
+                    other_blk.input_var = new_runs
                 if other_tab.resolved_inputs.get(other_blk.block_id) == old_name:
                     other_tab.resolved_inputs[other_blk.block_id] = clean_new
+                elif other_tab.resolved_inputs.get(other_blk.block_id) == old_runs:
+                    other_tab.resolved_inputs[other_blk.block_id] = new_runs
                 if other_blk.block_type == "light_yield" and other_blk.params.get("calib_name") == old_name:
                     other_blk.params["calib_name"] = clean_new
+                if other_blk.block_type in ("output_view", "compute_fn"):
+                    sv = other_blk.params.get("source_vars") or []
+                    if old_name in sv or old_runs in sv:
+                        other_blk.params["source_vars"] = [
+                            clean_new if v == old_name else (new_runs if v == old_runs else v) for v in sv
+                        ]
+                    if other_blk.block_type == "output_view":
+                        for skey in ("y_series", "y2_series"):
+                            ys = other_blk.params.get(skey) or []
+                            other_blk.params[skey] = [
+                                s.replace(f"{old_name}::", f"{clean_new}::", 1) if s.startswith(f"{old_name}::") else s
+                                for s in ys
+                            ]
         return True
 
     def update_block_params(self, tab_id: str, block_id: str, updates: dict[str, Any]) -> None:
@@ -1060,7 +1454,9 @@ class StudioSession:
         self.tabs[tab_id].pending_edits[card_block_id] = edit
 
     def discard_visual_edit(self, tab_id: str, card_block_id: str) -> None:
-        self.tabs[tab_id].pending_edits.pop(card_block_id, None)
+        tab = self.tabs[tab_id]
+        tab.pending_edits.pop(card_block_id, None)
+        tab.selection_reset_seq += 1
 
     def apply_visual_edit(
         self,
@@ -1070,30 +1466,58 @@ class StudioSession:
     ) -> str:
         tab = self.tabs[tab_id]
         edit = tab.pending_edits.pop(card_block_id, None)
+        tab.selection_reset_seq += 1
         if edit is None:
             return "No pending visual edit."
 
         payload = edit.payload
-        if edit.kind in ("line_range_x", "line_range_y"):
+        if edit.kind in ("line_range_x", "line_range_y", "fit_range_drag"):
             target_blk = tab.get_block(payload["target_block_id"])
             if target_blk is None:
                 return "Target block no longer exists."
+            if payload.get("single_key"):
+                sk = str(payload["single_key"])
+                val_s = _round_sig(float(payload["val"]), 8)
+                target_blk.params[sk] = val_s
+                if target_blk.block_type == "visual_cut":
+                    target_blk.params[f"use_{sk}"] = True
+                tab.selected_block_id = target_blk.block_id
+                unit = payload.get("unit") or ""
+                return f"Updated {target_blk.label} ({sk}) to {val_s:.4g}{(' ' + unit) if unit else ''}."
+
+            v0, v1 = sorted((_round_sig(float(payload["v0"]), 8), _round_sig(float(payload["v1"]), 8)))
+            if edit.kind == "fit_range_drag" and payload.get("per_run_key"):
+                rr = dict(target_blk.params.get("run_ranges") or {})
+                rr[str(payload["per_run_key"])] = [v0, v1]
+                target_blk.params["run_ranges"] = rr
+                tab.selected_block_id = target_blk.block_id
+                return f"Updated fit range for {payload['per_run_key']} to [{v0:.4g}, {v1:.4g}]."
             s_key, e_key = payload["start_key"], payload["end_key"]
-            v0, v1 = sorted((float(payload["v0"]), float(payload["v1"])))
-            target_blk.params[s_key] = round(v0, 4)
-            target_blk.params[e_key] = round(v1, 4)
+            target_blk.params[s_key] = v0
+            target_blk.params[e_key] = v1
+            if target_blk.block_type == "visual_cut":
+                if s_key == "x_min":
+                    if payload.get("enable_min", True):
+                        target_blk.params["use_x_min"] = True
+                    if payload.get("enable_max", True):
+                        target_blk.params["use_x_max"] = True
+                elif s_key == "y_min":
+                    if payload.get("enable_min", True):
+                        target_blk.params["use_y_min"] = True
+                    if payload.get("enable_max", True):
+                        target_blk.params["use_y_max"] = True
             tab.selected_block_id = target_blk.block_id
-            unit = "ns" if edit.kind == "line_range_x" else "V"
-            return f"Updated {target_blk.label} to [{v0:.3g}, {v1:.3g}] {unit}."
+            unit = payload.get("unit") or ("ns" if edit.kind == "line_range_x" else "V" if edit.kind == "line_range_y" else "")
+            return f"Updated {target_blk.label} to [{v0:.4g}, {v1:.4g}]{(' ' + unit) if unit else ''}."
 
         if edit.kind in ("selection_1d", "selection_2d"):
             action = target_action or payload.get("default_action", "cut")
             src_idx = tab.block_index(card_block_id)
+            src_blk = tab.get_block(card_block_id)
             src_resolved_in = tab.resolved_inputs.get(card_block_id, "")
             src_scoped_runs = (tab.resolved_scopes.get(card_block_id) or ("", []))[1]
 
             if action == "fit_range":
-                # Reuse ONLY an immediately following curve_fit; otherwise insert right after this histogram!
                 fit_blk: PipelineBlock | None = None
                 if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "curve_fit":
                     fit_blk = tab.blocks[src_idx + 1]
@@ -1105,19 +1529,26 @@ class StudioSession:
                 fit_blk.enabled = True
                 if src_resolved_in:
                     fit_blk.input_var = src_resolved_in
+                if src_blk and src_blk.block_type == "scatter_view":
+                    fit_blk.params["features_target"] = "scatter"
+                    fit_blk.params["x_column"] = payload.get("x_column", "peak_amplitude_v")
+                    fit_blk.params["y_column"] = payload.get("y_column", "area_vs")
+                elif src_blk and src_blk.block_type == "histogram_view":
+                    fit_blk.params["features_target"] = "histogram"
+                    if payload.get("x_column"):
+                        fit_blk.params["metric"] = payload["x_column"]
                 fit_blk.params["fit_min"] = float(payload["x_min"])
                 fit_blk.params["fit_max"] = float(payload["x_max"])
-                if payload.get("x_column"):
-                    fit_blk.params["metric"] = payload["x_column"]
                 if payload.get("run_name") and payload["run_name"] != "__ALL__":
+                    fit_blk.scope_mode = "subset"
+                    fit_blk.target_runs = [payload["run_name"]]
                     fit_blk.params["run_name"] = payload["run_name"]
-                elif src_scoped_runs and fit_blk.params.get("run_name") not in src_scoped_runs:
+                elif src_scoped_runs:
                     fit_blk.params["run_name"] = src_scoped_runs[0]
                 tab.selected_block_id = fit_blk.block_id
-                return f"Set Curve Fit range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
+                return f"Set Fit Function range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
 
             if action == "ly_range":
-                # Reuse ONLY an immediately following light_yield; otherwise insert right after this histogram!
                 ly_blk: PipelineBlock | None = None
                 if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "light_yield":
                     ly_blk = tab.blocks[src_idx + 1]
@@ -1138,36 +1569,79 @@ class StudioSession:
                 tab.selected_block_id = ly_blk.block_id
                 return f"Set Light Yield range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
 
-            # Apply as Visual Selection Cut (place right before the source plot card or reuse an adjacent cut)
-            cut_blk: PipelineBlock | None = None
-            if src_idx > 0 and tab.blocks[src_idx - 1].block_type == "visual_cut":
-                cut_blk = tab.blocks[src_idx - 1]
-            elif 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "visual_cut":
-                cut_blk = tab.blocks[src_idx + 1]
+            # Unified Visual Cut: ALWAYS reuse/insert IMMEDIATELY AFTER the source plot (idx + 1)
+            # OR update in-place if the selection came directly from the Visual Cut's own inline picker!
+            if src_blk is not None and src_blk.block_type == "visual_cut":
+                cut_blk = src_blk
             else:
-                cut_blk = tab.find_first_block("visual_cut", enabled_only=False)
-            if cut_blk is None:
-                cut_blk = self.add_block(tab_id, "visual_cut", input_var=src_resolved_in)
-                insert_at = src_idx if src_idx >= 0 else len(tab.blocks) - 1
-                if tab.blocks[-1].block_id == cut_blk.block_id:
-                    tab.blocks.pop()
-                    tab.blocks.insert(insert_at, cut_blk)
+                cut_blk = None
+                if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "visual_cut":
+                    cut_blk = tab.blocks[src_idx + 1]
+                if cut_blk is None:
+                    cut_blk = self.add_block(tab_id, "visual_cut", input_var=src_resolved_in)
+                    if src_idx >= 0 and tab.blocks[-1].block_id == cut_blk.block_id:
+                        tab.blocks.pop()
+                        tab.blocks.insert(src_idx + 1, cut_blk)
+                cut_blk.params["source_plot_id"] = card_block_id
+                if src_resolved_in:
+                    cut_blk.input_var = src_resolved_in
+
             cut_blk.enabled = True
-            cut_blk.params["mode"] = "2d" if edit.kind == "selection_2d" else "1d"
-            cut_blk.params["x_column"] = payload.get("x_column", "area_vs")
-            cut_blk.params["x_min"] = float(payload["x_min"])
-            cut_blk.params["x_max"] = float(payload["x_max"])
-            if edit.kind == "selection_2d":
-                cut_blk.params["y_column"] = payload.get("y_column", "peak_amplitude_v")
-                cut_blk.params["y_min"] = float(payload["y_min"])
-                cut_blk.params["y_max"] = float(payload["y_max"])
+            in_kind = payload.get("input_kind", "features")
+            if in_kind in ("runs", "average_waveforms"):
+                if cut_blk.params.get("cut_mode") in (None, "", "auto", "y_range", "box_2d", "filter_runs"):
+                    cut_blk.params["cut_mode"] = "peak"
+                if edit.kind == "selection_2d" and payload.get("x_min") is not None and payload.get("y_min") is not None:
+                    cut_blk.params["x_min"] = _round_sig(float(payload["x_min"]), 8)
+                    cut_blk.params["x_max"] = _round_sig(float(payload["x_max"]), 8)
+                    cut_blk.params["y_min"] = _round_sig(float(payload["y_min"]), 8)
+                    cut_blk.params["y_max"] = _round_sig(float(payload["y_max"]), 8)
+                    cut_blk.params["use_x_min"] = True
+                    cut_blk.params["use_x_max"] = True
+                    cut_blk.params["use_y_min"] = True
+                    cut_blk.params["use_y_max"] = True
+                elif payload.get("y_min") is not None:
+                    cut_blk.params["y_min"] = _round_sig(float(payload["y_min"]), 8)
+                    cut_blk.params["y_max"] = _round_sig(float(payload["y_max"]), 8)
+                    cut_blk.params["use_y_min"] = True
+                    cut_blk.params["use_y_max"] = True
             else:
-                cut_blk.params["y_min"] = None
-                cut_blk.params["y_max"] = None
+                if cut_blk.params.get("cut_mode") not in ("in_region", "trigger_run"):
+                    cut_blk.params["cut_mode"] = "in_region"
+                if edit.kind == "selection_2d":
+                    cut_blk.params["feature_axes"] = "2d_box"
+                    cut_blk.params["x_column"] = payload.get("x_column", cut_blk.params.get("x_column", "area_vs"))
+                    cut_blk.params["y_column"] = payload.get("y_column", cut_blk.params.get("y_column", "peak_amplitude_v"))
+                    cut_blk.params["x_min"] = _round_sig(float(payload["x_min"]), 8)
+                    cut_blk.params["x_max"] = _round_sig(float(payload["x_max"]), 8)
+                    cut_blk.params["y_min"] = _round_sig(float(payload["y_min"]), 8)
+                    cut_blk.params["y_max"] = _round_sig(float(payload["y_max"]), 8)
+                    cut_blk.params["use_x_min"] = True
+                    cut_blk.params["use_x_max"] = True
+                    cut_blk.params["use_y_min"] = True
+                    cut_blk.params["use_y_max"] = True
+                elif payload.get("target_axis") == "y":
+                    cut_blk.params["feature_axes"] = "1d_y"
+                    cut_blk.params["y_column"] = payload.get("y_column", cut_blk.params.get("y_column", "peak_amplitude_v"))
+                    cut_blk.params["y_min"] = _round_sig(float(payload["x_min"]), 8)
+                    cut_blk.params["y_max"] = _round_sig(float(payload["x_max"]), 8)
+                    cut_blk.params["use_y_min"] = True
+                    cut_blk.params["use_y_max"] = True
+                    cut_blk.params["use_x_min"] = False
+                    cut_blk.params["use_x_max"] = False
+                else:
+                    cut_blk.params["feature_axes"] = "1d_x"
+                    cut_blk.params["x_column"] = payload.get("x_column", cut_blk.params.get("x_column", "area_vs"))
+                    cut_blk.params["x_min"] = _round_sig(float(payload["x_min"]), 8)
+                    cut_blk.params["x_max"] = _round_sig(float(payload["x_max"]), 8)
+                    cut_blk.params["use_x_min"] = True
+                    cut_blk.params["use_x_max"] = True
+                    cut_blk.params["use_y_min"] = False
+                    cut_blk.params["use_y_max"] = False
             if payload.get("run_name"):
                 cut_blk.params["target_run"] = payload["run_name"]
             tab.selected_block_id = cut_blk.block_id
-            return f"Applied {cut_blk.params['mode'].upper()} cut on {cut_blk.params['x_column']}."
+            return f"Applied Visual Cut ({cut_blk.params['cut_mode']})."
 
         return "Visual edit applied."
 
@@ -1189,6 +1663,10 @@ class StudioSession:
                 cname = str(blk.params.get("calib_name") or "").strip()
                 if cname:
                     referenced_names.append(cname)
+            if blk.block_type in ("output_view", "compute_fn"):
+                for sv in blk.params.get("source_vars") or []:
+                    if sv:
+                        referenced_names.append(str(sv))
             for ref in referenced_names:
                 if ref in self.shared_artifacts:
                     prod_tab = self.shared_artifacts[ref].producer_tab_id
@@ -1264,80 +1742,3 @@ class SessionStore:
             if sid not in self._sessions:
                 self._sessions[sid] = StudioSession(session_id=sid)
             return self._sessions[sid]
-
-
-# ---------------------------------------------------------------------------
-# Synthetic 4-run demo dataset
-# ---------------------------------------------------------------------------
-
-
-def build_demo_multi_run_collection(seed: int = 42) -> pl.RunCollection:
-    """Create a realistic 4-run synthetic dataset (1 SiPM SPE run + 3 bias-scan crystal runs)."""
-    rng = np.random.default_rng(seed)
-    dt = 8e-10
-    n_samples = 500
-    t = -145.6e-9 + np.arange(n_samples, dtype=np.float64) * dt
-
-    tau_rise = 4.0e-9
-    tau_decay = 40.0e-9
-    raw_shape = np.where(t >= 0.0, np.exp(-t / tau_decay) - np.exp(-t / tau_rise), 0.0)
-    unit_pulse = raw_shape / np.max(raw_shape)
-    gate_mask = (t >= -10e-9) & (t <= 200e-9)
-    trapezoid_fn = getattr(np, "trapezoid", None) or np.trapz
-    unit_area = float(trapezoid_fn(unit_pulse[gate_mask], x=t[gate_mask]))
-
-    collection = pl.RunCollection()
-
-    # 1. SiPM single-cell finger spectrum run (1 cell ~ 2.5e-10 V*s)
-    spe_counts = [(0, 150), (1, 210), (2, 150), (3, 90)]
-    true_cell_area = 2.5e-10
-    spe_amp_per_pe = true_cell_area / unit_area
-    spe_amps = np.concatenate(
-        [rng.normal(k * spe_amp_per_pe, 0.14 * spe_amp_per_pe, size=n) for k, n in spe_counts]
-    )
-    rng.shuffle(spe_amps)
-    spe_voltages = (
-        -0.0012
-        + spe_amps[:, np.newaxis] * unit_pulse[np.newaxis, :]
-        + rng.normal(0.0, 0.00025, size=(len(spe_amps), n_samples))
-    ).astype(np.float32)
-    spe_meta = pl.AcquisitionMetadata(
-        sample_interval_s=dt,
-        record_length=n_samples,
-        num_acquisitions=len(spe_amps),
-        time_start_s=float(t[0]),
-        time_stop_s=float(t[-1] + dt),
-        impedance_ohm=50.0,
-        source_format="rohde_schwarz_csv",
-    )
-    collection.add(pl.WaveformDataset("SiPM_SPE_50.0V", t, spe_voltages, spe_meta))
-
-    # 2. Three crystal bias-voltage runs
-    for label, gain_factor, offset_v in [
-        ("LYSO_50.0V", 1.00, -0.0015),
-        ("LYSO_51.0V", 1.18, -0.0018),
-        ("LYSO_52.0V", 1.38, -0.0020),
-    ]:
-        pe_photopeak = rng.normal(800.0 * gain_factor, 42.0 * gain_factor, size=360)
-        pe_compton = rng.uniform(180.0 * gain_factor, 650.0 * gain_factor, size=140)
-        all_pe = np.concatenate([pe_photopeak, pe_compton])
-        rng.shuffle(all_pe)
-
-        amps = (all_pe * true_cell_area) / unit_area
-        voltages = (
-            offset_v
-            + amps[:, np.newaxis] * unit_pulse[np.newaxis, :]
-            + rng.normal(0.0, 0.0015, size=(len(amps), n_samples))
-        ).astype(np.float32)
-        meta = pl.AcquisitionMetadata(
-            sample_interval_s=dt,
-            record_length=n_samples,
-            num_acquisitions=len(amps),
-            time_start_s=float(t[0]),
-            time_stop_s=float(t[-1] + dt),
-            impedance_ohm=50.0,
-            source_format="rohde_schwarz_csv",
-        )
-        collection.add(pl.WaveformDataset(label, t, voltages, meta))
-
-    return collection

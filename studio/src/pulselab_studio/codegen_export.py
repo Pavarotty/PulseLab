@@ -1,4 +1,13 @@
-"""Ordered multi-tab Python script and Google Colab notebook (.ipynb) exporter for Studio v2.1."""
+"""Ordered multi-tab Python script and Google Colab notebook (.ipynb) exporter for PulseLab Studio v3.1.
+
+Emits:
+- Shared Data Pool + optional Processed `.npz` cache auto-check + Run Metadata dictionary
+- Native Markdown cells (.ipynb) & commented sections (.py) for Section / Note blocks
+- Unified adaptive Visual Cut (Peak / Trigger / Stay Inside / Crop / In Region / Trigger Whole Run)
+- Flexible Compute (`fx`) Python transforms with optional Run Metadata sync
+- Multi-input Batch/Single Fit Function with all pulselab core models
+- Output cell tables, XY trend plots (with error bars / dual-Y), and multi-variable overlays
+"""
 
 from __future__ import annotations
 
@@ -9,6 +18,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from pulselab.codegen.naming import slugify_identifier
 from pulselab_studio.models import AnalysisTab, StudioSession
+from pulselab_studio.pipeline import resolve_visual_cut_axes, resolve_visual_cut_mode
 
 
 def _ns_expr(val_ns: Any) -> str:
@@ -24,6 +34,7 @@ def _emit_setup_code(
     auto_install: bool,
     mount_drive: bool,
     for_notebook: bool,
+    processed_dir: str = "",
 ) -> str:
     lines = [
         "import sys",
@@ -51,14 +62,19 @@ def _emit_setup_code(
                     '    drive.mount("/content/drive")',
                 ]
             )
+    proc_line = f"PROCESSED_DIR = Path({processed_dir!r})" if processed_dir else "PROCESSED_DIR = None"
     lines.extend(
         [
             "",
+            "import math",
             "import numpy as np",
             "import pandas as pd",
+            "import plotly.graph_objects as go",
+            "from plotly.subplots import make_subplots",
             "import pulselab as pl",
             "",
             f"DATA_DIR = Path({data_dir!r})",
+            proc_line,
         ]
     )
     return "\n".join(lines)
@@ -66,18 +82,39 @@ def _emit_setup_code(
 
 def _emit_data_pool_code(session: StudioSession, needed_runs: list[str]) -> str:
     if not needed_runs:
-        return "# No runs loaded in the shared Data Pool yet.\nraw_runs_pool = pl.RunCollection()"
+        lines = ["# No runs loaded in the shared Data Pool yet.", "raw_runs_pool = pl.RunCollection()", "run_metadata = {}"]
+        return "\n".join(lines)
 
+    use_cache_helper = bool(session.processed_dir and session.prefer_processed_cache)
     lines = ["# Load shared Data Pool runs"]
+    if use_cache_helper:
+        lines.extend(
+            [
+                "def _load_run(raw_rel: str, run_name: str, max_acquisitions=None):",
+                "    if PROCESSED_DIR is not None:",
+                '        cached = PROCESSED_DIR / f"{run_name}.npz"',
+                "        if cached.exists():",
+                "            return pl.load_waveforms(cached, run_name=run_name, max_acquisitions=max_acquisitions)",
+                "    return pl.load_waveforms(DATA_DIR / raw_rel, run_name=run_name, max_acquisitions=max_acquisitions)",
+                "",
+            ]
+        )
+
     mapping_parts: list[str] = []
     for rn in needed_runs:
         rec = session.run_records.get(rn)
         var_name = f"wfm_{slugify_identifier(rn, default='run')}"
         filename = rec.filename if rec else f"{rn}.csv"
-        kwargs = [f"DATA_DIR / {filename!r}", f"run_name={rn!r}"]
-        if rec and rec.max_acquisitions is not None:
-            kwargs.append(f"max_acquisitions={rec.max_acquisitions}")
-        lines.append(f"{var_name} = pl.load_waveforms({', '.join(kwargs)})")
+        if use_cache_helper:
+            kwargs = [repr(filename), f"run_name={rn!r}"]
+            if rec and rec.max_acquisitions is not None:
+                kwargs.append(f"max_acquisitions={rec.max_acquisitions}")
+            lines.append(f"{var_name} = _load_run({', '.join(kwargs)})")
+        else:
+            kwargs = [f"DATA_DIR / {filename!r}", f"run_name={rn!r}"]
+            if rec and rec.max_acquisitions is not None:
+                kwargs.append(f"max_acquisitions={rec.max_acquisitions}")
+            lines.append(f"{var_name} = pl.load_waveforms({', '.join(kwargs)})")
         mapping_parts.append(f"{rn!r}: {var_name}")
 
     lines.append("")
@@ -85,26 +122,60 @@ def _emit_data_pool_code(session: StudioSession, needed_runs: list[str]) -> str:
     for part in mapping_parts:
         lines.append(f"    {part},")
     lines.append("})")
+
+    filtered_meta = {rn: dict(session.run_metadata.get(rn, {})) for rn in needed_runs if session.run_metadata.get(rn)}
+    lines.append("")
+    lines.append("# Physical run metadata (parsed from filenames or entered in Studio)")
+    lines.append(f"run_metadata = {filtered_meta!r}")
     return "\n".join(lines)
 
 
-def _emit_tab_code(
+def _model_fn_expr(model_choice: str, num_peaks: int, with_lin_bg: bool) -> str:
+    if model_choice == "linear":
+        return "pl.linear_model"
+    if model_choice == "gaussian":
+        return "pl.gaussian_model"
+    if model_choice == "gaussian_linear":
+        return "pl.gaussian_plus_linear_model"
+    if model_choice == "multi_gaussian":
+        return f"pl.make_multi_gaussian_model({num_peaks}, with_linear_background={with_lin_bg!r})[0]"
+    if model_choice == "exponential":
+        return "pl.exponential_decay_model"
+    if model_choice == "double_exponential":
+        return "pl.double_exponential_decay_model"
+    return "custom_model"
+
+
+def _emit_tab_chunks(
     session: StudioSession,
     tab: AnalysisTab,
     shared_var_map: dict[str, tuple[str, str]],
-) -> str:
-    """Emit explicit Input->Operation->Output code ONLY for currently present enabled blocks."""
+) -> list[tuple[str, str]]:
+    """Emit ordered ``("code" | "markdown", content)`` chunks for a single AnalysisTab.
+
+    ``section_note`` blocks produce true ``("markdown", ...)`` chunks so `.ipynb` notebooks
+    contain native Markdown cells and `.py` scripts contain clean `# %%` section comments!
+    """
     slug = slugify_identifier(tab.title, default=tab.tab_id)
     local_vars: dict[str, tuple[str, str]] = {}  # logical_name -> (python_var_name, kind)
+    chunks: list[tuple[str, str]] = []
 
     raw_py_var = f"raw_runs_{slug}"
-    lines: list[str] = [f"# Analysis Tab: {tab.title}"]
+    cur_code: list[str] = [f"# Analysis Tab: {tab.title}"]
     if tab.selected_runs:
         sel = ", ".join(f"{rn!r}: raw_runs_pool[{rn!r}]" for rn in tab.selected_runs if rn in session.raw_runs)
-        lines.append(f"{raw_py_var} = pl.RunCollection({{{sel}}})")
+        cur_code.append(f"{raw_py_var} = pl.RunCollection({{{sel}}})")
     else:
-        lines.append(f"{raw_py_var} = raw_runs_pool")
+        cur_code.append(f"{raw_py_var} = raw_runs_pool")
     local_vars["raw_runs"] = (raw_py_var, "runs")
+    latest_runs_py = raw_py_var
+
+    def _flush_code() -> None:
+        nonlocal cur_code
+        body = "\n".join(cur_code).strip()
+        if body:
+            chunks.append(("code", body))
+        cur_code = []
 
     def _resolve_py_input(blk) -> tuple[str, str]:
         if blk.input_var:
@@ -129,12 +200,190 @@ def _emit_tab_code(
             continue
         p = blk.params
         btype = blk.block_type
-        in_py, in_kind = _resolve_py_input(blk)
+
+        # Section / Note -> Native Markdown cell (.ipynb) / section comment (.py)
+        if btype == "section_note":
+            _flush_code()
+            ntitle = str(p.get("title") or "").strip()
+            ntext = str(p.get("text") or "").strip()
+            md = f"### {ntitle}\n\n{ntext}".strip() if ntitle else ntext
+            chunks.append(("markdown", md or "### Note"))
+            continue
+
+        lines = cur_code
         out_py = _py_out(blk.output_var, blk.pin_output) if blk.output_var else ""
         lines.append("")
 
-        # Apply explicit subset scoping if the user restricted a batch-capable block to specific run(s)
-        if blk.supports_batch and blk.scope_mode == "subset" and blk.target_runs:
+        # Compute block (flexible multi-input Python transform)
+        if btype == "compute_fn":
+            src_names = [v for v in (p.get("source_vars") or []) if v in local_vars or v in shared_var_map]
+            lines.append(f"# [Compute] -> {out_py or 'result'} (sources: {src_names or ['meta']})")
+            lines.append(
+                f"meta = pd.DataFrame([{{'run_name': _rn, **run_metadata.get(_rn, {{}})}} for _rn in {raw_py_var}.names])"
+            )
+            in_dict_parts: list[str] = []
+            for sv in src_names:
+                sv_py, _ = local_vars.get(sv) or shared_var_map[sv]
+                clean_sv = slugify_identifier(sv, default="src")
+                if clean_sv != sv_py:
+                    lines.append(f"{clean_sv} = {sv_py}")
+                in_dict_parts.append(f"{sv!r}: {sv_py}")
+            lines.append(f"inputs = {{{', '.join(in_dict_parts)}}}")
+            code_body = str(p.get("code") or "result = meta").rstrip()
+            lines.extend(code_body.splitlines())
+            if out_py:
+                lines.append(f"{out_py} = result")
+            if bool(p.get("sync_to_metadata", False)):
+                target_res = out_py or "result"
+                lines.extend(
+                    [
+                        f"if isinstance({target_res}, pd.DataFrame) and 'run_name' in {target_res}.columns:",
+                        f"    for _, _r in {target_res}.iterrows():",
+                        "        _rn = str(_r['run_name'])",
+                        "        _entry = run_metadata.setdefault(_rn, {})",
+                        f"        for _c in {target_res}.columns:",
+                        "            if _c != 'run_name' and not str(_c).endswith('_err') and pd.notna(_r[_c]):",
+                        "                _entry[str(_c)] = _r[_c]",
+                    ]
+                )
+            out_tab_var = tab.variables.get(blk.output_var)
+            out_kind = out_tab_var.kind if out_tab_var is not None else "table"
+            if blk.output_var:
+                local_vars[blk.output_var] = (out_py, out_kind)
+                if blk.pin_output:
+                    shared_var_map[blk.output_var] = (out_py, out_kind)
+                if out_kind == "runs":
+                    latest_runs_py = out_py
+            continue
+
+        # Output cell (consumes multiple variables)
+        if btype == "output_view":
+            fig_idx += 1
+            fig_var = f"fig_{slug}_{fig_idx}"
+            omode = p.get("output_mode") or "table"
+            src_names = [v for v in (p.get("source_vars") or []) if v in local_vars or v in shared_var_map]
+            if not src_names:
+                for name in reversed(list(local_vars.keys())):
+                    if local_vars[name][1] in ("fit_collection", "fit", "calibration", "light_yield", "table", "features"):
+                        src_names = [name]
+                        break
+            lines.append(f"# [Output ({omode})] sources: {src_names}")
+            lines.append("_out_rows = {}")
+            for sv in src_names:
+                sv_py, sv_kind = local_vars.get(sv) or shared_var_map[sv]
+                pref = f"{sv}__" if len(src_names) > 1 else ""
+                if sv_kind == "fit_collection":
+                    lines.extend(
+                        [
+                            f"for _rn, _fr in {sv_py}.items():",
+                            "    _row = _out_rows.setdefault(_rn, {'run_name': _rn, **run_metadata.get(_rn, {})})",
+                            "    for _pn in _fr.parameter_names:",
+                            f"        _row[{pref!r} + _pn] = _fr.parameters[_pn]",
+                            f"        _row[{pref!r} + _pn + '_err'] = _fr.uncertainties[_pn]",
+                            f"    _row[{pref + 'r_squared'!r}] = _fr.r_squared",
+                        ]
+                    )
+                elif sv_kind == "fit":
+                    lines.extend(
+                        [
+                            f"_row = _out_rows.setdefault({sv!r}, {{'run_name': {sv!r}, **run_metadata.get({sv!r}, {{}})}})",
+                            f"for _pn in {sv_py}.parameter_names:",
+                            f"    _row[{pref!r} + _pn] = {sv_py}.parameters[_pn]",
+                            f"    _row[{pref!r} + _pn + '_err'] = {sv_py}.uncertainties[_pn]",
+                        ]
+                    )
+                elif sv_kind == "calibration":
+                    lines.extend(
+                        [
+                            f"_row = _out_rows.setdefault({sv!r}, {{'run_name': {sv!r}}})",
+                            f"_row[{pref + 'single_cell_value'!r}] = {sv_py}.single_cell_value",
+                            f"_row[{pref + 'single_cell_value_err'!r}] = {sv_py}.single_cell_uncertainty",
+                        ]
+                    )
+                elif sv_kind == "features":
+                    lines.extend(
+                        [
+                            f"for _rn, _ft in {sv_py}.items():",
+                            "    _row = _out_rows.setdefault(_rn, {'run_name': _rn, **run_metadata.get(_rn, {})})",
+                            "    for _c in _ft.feature_columns:",
+                            "        _vals = _ft.column(_c, active_only=True)",
+                            f"        _row[{pref!r} + _c + '_mean'] = float(np.nanmean(_vals))",
+                        ]
+                    )
+                elif sv_kind == "table":
+                    lines.extend(
+                        [
+                            f"for _idx, _tr in {sv_py}.iterrows():",
+                            f"    _rn = str(_tr['run_name']) if 'run_name' in {sv_py}.columns else f'row_{{_idx}}'",
+                            "    _row = _out_rows.setdefault(_rn, {'run_name': _rn, **run_metadata.get(_rn, {})})",
+                            f"    for _c in {sv_py}.columns:",
+                            "        if _c != 'run_name':",
+                            f"            _row[{pref!r} + str(_c)] = _tr[_c]",
+                        ]
+                    )
+            lines.append(f"{out_py or '_out_df'} = pd.DataFrame(list(_out_rows.values()))")
+            if omode == "table":
+                lines.append(f"print({out_py or '_out_df'})")
+            elif omode == "trend":
+                x_src = str(p.get("x_source") or "run_index")
+                y_series = list(p.get("y_series") or [])
+                y2_series = list(p.get("y2_series") or []) if p.get("dual_y") else []
+                df_v = out_py or "_out_df"
+                lines.append(f"{df_v}['run_index'] = np.arange(len({df_v}), dtype=float)")
+                if x_src == "manual":
+                    mx = [float(v.strip()) for v in str(p.get("manual_x") or "").split(",") if v.strip()]
+                    lines.append(f"{df_v}['x'] = {mx!r}[:len({df_v})]")
+                elif x_src.startswith("meta:"):
+                    lines.append(f"{df_v}['x'] = {df_v}[{x_src.split(':', 1)[1]!r}]")
+                elif x_src.startswith("param:"):
+                    ps = x_src.split(":", 1)[1]
+                    col = ps.replace("::", "__") if len(src_names) > 1 else ps.split("::", 1)[-1]
+                    lines.append(f"{df_v}['x'] = {df_v}[{col!r}]")
+                else:
+                    lines.append(f"{df_v}['x'] = {df_v}[{x_src!r}]")
+                if y2_series:
+                    lines.append(f"{fig_var} = make_subplots(specs=[[{{'secondary_y': True}}]])")
+                else:
+                    lines.append(f"{fig_var} = go.Figure()")
+                for spec in y_series:
+                    col = spec.replace("::", "__") if len(src_names) > 1 else spec.split("::", 1)[-1]
+                    add_arg = ", secondary_y=False" if y2_series else ""
+                    lines.append(
+                        f"{fig_var}.add_trace(go.Scatter(x={df_v}['x'], y={df_v}[{col!r}], "
+                        f"error_y=dict(type='data', array={df_v}[{col + '_err'!r}]) if {col + '_err'!r} in {df_v}.columns else None, "
+                        f"mode={p.get('plot_style', 'markers+lines')!r}, name={spec!r}){add_arg})"
+                    )
+                for spec in y2_series:
+                    col = spec.replace("::", "__") if len(src_names) > 1 else spec.split("::", 1)[-1]
+                    lines.append(
+                        f"{fig_var}.add_trace(go.Scatter(x={df_v}['x'], y={df_v}[{col!r}], "
+                        f"error_y=dict(type='data', array={df_v}[{col + '_err'!r}]) if {col + '_err'!r} in {df_v}.columns else None, "
+                        f"mode={p.get('plot_style', 'markers+lines')!r}, name={spec!r}), secondary_y=True)"
+                    )
+                lines.append(f"{fig_var}.show()")
+            else:
+                lines.append(f"{fig_var} = go.Figure()")
+                for sv in src_names:
+                    sv_py, sv_kind = local_vars.get(sv) or shared_var_map[sv]
+                    if sv_kind == "fit":
+                        lines.append(f"{fig_var}.add_trace(go.Scatter(x={sv_py}.x_curve, y={sv_py}.y_curve, mode='lines', name={sv!r}))")
+                    elif sv_kind == "fit_collection":
+                        lines.append(f"for _rn, _fr in {sv_py}.items():")
+                        lines.append(f"    {fig_var}.add_trace(go.Scatter(x=_fr.x_curve, y=_fr.y_curve, mode='lines', name=f'{sv}:{{_rn}}'))")
+                    elif sv_kind == "average_waveforms":
+                        lines.append(f"for _rn, _avg in {sv_py}.items():")
+                        lines.append(f"    {fig_var}.add_trace(go.Scatter(x=_avg.time_axis_s * 1e9, y=_avg.mean_voltage_v, mode='lines', name=f'{sv}:{{_rn}}'))")
+                lines.append(f"{fig_var}.show()")
+
+            if blk.output_var:
+                local_vars[blk.output_var] = (out_py, "table")
+                if blk.pin_output:
+                    shared_var_map[blk.output_var] = (out_py, "table")
+            continue
+
+        in_py, in_kind = _resolve_py_input(blk)
+
+        if blk.supports_batch and blk.scope_mode == "subset" and blk.target_runs and in_kind in ("runs", "features", "average_waveforms"):
             scoped_var = f"_sub_{slugify_identifier(blk.block_id, default='blk')}"
             if in_kind == "runs":
                 lines.append(f"{scoped_var} = pl.RunCollection({{rn: {in_py}[rn] for rn in {blk.target_runs!r} if rn in {in_py}}})")
@@ -146,11 +395,9 @@ def _emit_tab_code(
                 lines.append(f"{scoped_var} = {{rn: {in_py}[rn] for rn in {blk.target_runs!r} if rn in {in_py}}}")
                 in_py = scoped_var
 
-        if btype == "invert_polarity":
-            lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
-            lines.append(f"{out_py} = {in_py}.apply(pl.invert_polarity)")
+        emitted_out_kind = blk.output_kind
 
-        elif btype == "baseline_subtraction":
+        if btype == "baseline_subtraction":
             lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
             lines.append(
                 f"{out_py} = {in_py}.apply(\n"
@@ -160,6 +407,12 @@ def _emit_tab_code(
                 f"    method={p.get('method', 'median')!r},\n"
                 ")"
             )
+            latest_runs_py = out_py
+
+        elif btype == "invert_polarity":
+            lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
+            lines.append(f"{out_py} = {in_py}.apply(pl.invert_polarity)")
+            latest_runs_py = out_py
 
         elif btype == "smoothing_filter":
             ftype = p.get("filter_type", "moving_average")
@@ -171,6 +424,7 @@ def _emit_tab_code(
             else:
                 win = max(5, int(p.get("window_samples") or 11) | 1)
                 lines.append(f"{out_py} = {in_py}.apply(pl.apply_savgol_filter, window_samples={win}, polyorder={int(p.get('polyorder') or 3)})")
+            latest_runs_py = out_py
 
         elif btype == "time_alignment":
             lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
@@ -182,6 +436,7 @@ def _emit_tab_code(
                 f"    polarity={p.get('polarity', 'positive')!r},\n"
                 ")"
             )
+            latest_runs_py = out_py
 
         elif btype == "crop_time_window":
             lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
@@ -192,19 +447,7 @@ def _emit_tab_code(
                 f"    end_s={_ns_expr(p.get('end_ns'))},\n"
                 ")"
             )
-
-        elif btype == "saturation_cut":
-            min_v = p.get("min_v") if p.get("use_min") else None
-            max_v = p.get("max_v") if p.get("use_max") else None
-            lines.extend(
-                [
-                    f"# [{blk.label}] {in_py} -> {out_py}",
-                    f"{out_py} = pl.RunCollection({{",
-                    f"    rn: ds.with_mask(pl.filter_saturated_waveforms(ds, min_voltage_v={min_v!r}, max_voltage_v={max_v!r}), reason='saturation_cut')",
-                    f"    for rn, ds in {in_py}.items()",
-                    "})",
-                ]
-            )
+            latest_runs_py = out_py
 
         elif btype == "compute_average_waveform":
             rfilter = p.get("run_filter") or "__ALL__"
@@ -235,31 +478,114 @@ def _emit_tab_code(
             )
 
         elif btype == "visual_cut":
-            mode = p.get("mode", "1d")
-            xc = p.get("x_column", "area_vs")
-            yc = p.get("y_column", "peak_amplitude_v")
-            x_min, x_max = p.get("x_min"), p.get("x_max")
-            y_min, y_max = p.get("y_min"), p.get("y_max")
-            target = p.get("target_run", "__ALL__")
-            lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
-            if x_min is not None or x_max is not None:
+            cmode = resolve_visual_cut_mode(in_kind, p.get("cut_mode"))
+            invert = not bool(p.get("keep_inside", True))
+            emitted_out_kind = in_kind
+            lines.append(f"# [Visual Cut ({cmode}, invert={invert})] {in_py} -> {out_py}")
+            if in_kind == "runs":
+                y_min = p.get("y_min") if p.get("use_y_min") else None
+                y_max = p.get("y_max") if p.get("use_y_max") else None
+                t_expr = (
+                    f"({_ns_expr(p.get('x_min')) if p.get('use_x_min') else 'None'}, {_ns_expr(p.get('x_max')) if p.get('use_x_max') else 'None'})"
+                    if (p.get("use_x_min") or p.get("use_x_max"))
+                    else "None"
+                )
+                rule = {"peak": "peak", "trigger": "any", "stay_inside": "all"}.get(cmode, "peak")
+                lines.extend(
+                    [
+                        f"{out_py} = pl.RunCollection()",
+                        f"for _rn, _ds in {in_py}.items():",
+                        f"    _m = pl.filter_waveforms_by_window(_ds, min_voltage_v={y_min!r}, max_voltage_v={y_max!r}, time_window_s={t_expr}, rule={rule!r}, invert={invert!r})",
+                        f"    _new = _ds.with_mask(_m, reason='visual_cut')",
+                        "    if _new.num_active_acquisitions > 0:",
+                        f"        {out_py}.add(_new, name=_rn)",
+                    ]
+                )
+                latest_runs_py = out_py
+            elif in_kind == "features":
+                faxes = resolve_visual_cut_axes(p.get("feature_axes"), p.get("cut_mode"))
+                xc, yc = p.get("x_column", "area_vs"), p.get("y_column", "peak_amplitude_v")
+                x_min = p.get("x_min") if p.get("use_x_min", False) else None
+                x_max = p.get("x_max") if p.get("use_x_max", False) else None
+                y_min = p.get("y_min") if p.get("use_y_min", False) else None
+                y_max = p.get("y_max") if p.get("use_y_max", False) else None
+                sync_runs = bool(p.get("sync_masked_runs", True))
+                runs_out_py = f"{out_py}_runs"
                 lines.append(f"{out_py} = pl.FeatureCollection()")
+                if sync_runs:
+                    lines.append(f"{runs_out_py} = pl.RunCollection()")
                 lines.append(f"for _rn, _ft in {in_py}.items():")
-                cond = "True" if target == "__ALL__" else f"_rn == {target!r}"
-                lines.append(f"    if {cond}:")
-                if mode == "2d" and (y_min is not None or y_max is not None):
-                    lines.append(
-                        f"        _m = pl.filter_by_2d_box(_ft, {xc!r}, {yc!r}, ({x_min!r}, {x_max!r}), ({y_min!r}, {y_max!r}))"
+                if faxes == "2d_box":
+                    lines.append(f"    _raw_m = pl.filter_by_2d_box(_ft, {xc!r}, {yc!r}, ({x_min!r}, {x_max!r}), ({y_min!r}, {y_max!r}), invert=False)")
+                elif faxes == "1d_y":
+                    lines.append(f"    _raw_m = pl.filter_by_feature_range(_ft, {yc!r}, min_value={y_min!r}, max_value={y_max!r}, invert=False)")
+                else:
+                    lines.append(f"    _raw_m = pl.filter_by_feature_range(_ft, {xc!r}, min_value={x_min!r}, max_value={x_max!r}, invert=False)")
+                if cmode == "trigger_run":
+                    cond = "not bool(np.any(_raw_m))" if invert else "bool(np.any(_raw_m))"
+                    lines.append(f"    if {cond}:")
+                    lines.append(f"        {out_py}.add(_ft, name=_rn)")
+                    if sync_runs:
+                        lines.append(f"        if _rn in {latest_runs_py}:")
+                        lines.append(f"            {runs_out_py}.add({latest_runs_py}[_rn], name=_rn)")
+                else:
+                    if invert:
+                        lines.append("    _base = _ft.active_mask if _ft.active_mask is not None else np.ones(_ft.num_rows, dtype=bool)")
+                        lines.append("    _m = _base & ~_raw_m")
+                    else:
+                        lines.append("    _m = _raw_m")
+                    lines.append("    _new_ft = _ft.with_mask(_m)")
+                    lines.append("    if _new_ft.num_active > 0:")
+                    lines.append(f"        {out_py}.add(_new_ft, name=_rn)")
+                    if sync_runs:
+                        lines.append(f"        if _rn in {latest_runs_py}:")
+                        lines.append(f"            {runs_out_py}.add({latest_runs_py}[_rn].with_mask(_m, reason='visual_cut'), name=_rn)")
+                if sync_runs:
+                    if blk.output_var:
+                        local_vars[f"{blk.output_var}_runs"] = (runs_out_py, "runs")
+                        if blk.pin_output:
+                            shared_var_map[f"{blk.output_var}_runs"] = (runs_out_py, "runs")
+                    latest_runs_py = runs_out_py
+            else:  # average_waveforms
+                y_min = p.get("y_min") if p.get("use_y_min") else None
+                y_max = p.get("y_max") if p.get("use_y_max") else None
+                t_lo = _ns_expr(p.get("x_min")) if p.get("use_x_min") else "None"
+                t_hi = _ns_expr(p.get("x_max")) if p.get("use_x_max") else "None"
+                lines.extend(
+                    [
+                        f"{out_py} = {{}}",
+                        f"for _rn, _avg in {in_py}.items():",
+                        "    _t, _v = _avg.time_axis_s, _avg.mean_voltage_v",
+                        "    _tm = np.ones(len(_t), dtype=bool)",
+                        f"    if {t_lo} is not None: _tm &= _t >= {t_lo}",
+                        f"    if {t_hi} is not None: _tm &= _t <= {t_hi}",
+                    ]
+                )
+                if cmode == "crop":
+                    lines.extend(
+                        [
+                            "    _pm = _tm.copy()",
+                            f"    if {y_min!r} is not None: _pm &= _v >= {y_min!r}",
+                            f"    if {y_max!r} is not None: _pm &= _v <= {y_max!r}",
+                            f"    if {invert!r}: _pm = ~_pm",
+                            "    if int(np.sum(_pm)) > 0:",
+                            f"        {out_py}[_rn] = pl.AverageWaveform(_avg.run_name, _t[_pm], _v[_pm], _avg.std_voltage_v[_pm], _avg.sem_voltage_v[_pm], _avg.num_waveforms_averaged, _avg.alignment_method, _avg.vertical_unit)",
+                        ]
                     )
                 else:
-                    lines.append(
-                        f"        _m = pl.filter_by_feature_range(_ft, {xc!r}, min_value={x_min!r}, max_value={x_max!r})"
-                    )
-                lines.append(f"        {out_py}.add(_ft.with_mask(_m), name=_rn)")
-                lines.append("    else:")
-                lines.append(f"        {out_py}.add(_ft, name=_rn)")
-            else:
-                lines.append(f"{out_py} = {in_py}")
+                    lines.append("    _vs = _v[_tm] if np.any(_tm) else _v")
+                    if cmode == "peak":
+                        lines.append(f"    _pk = float(np.max(_vs))")
+                        lines.append(f"    _ok = ({y_min!r} is None or _pk >= {y_min!r}) and ({y_max!r} is None or _pk <= {y_max!r})")
+                    elif cmode == "trigger":
+                        lines.append(f"    _vm = np.ones(len(_vs), dtype=bool)")
+                        lines.append(f"    if {y_min!r} is not None: _vm &= _vs >= {y_min!r}")
+                        lines.append(f"    if {y_max!r} is not None: _vm &= _vs <= {y_max!r}")
+                        lines.append("    _ok = bool(np.any(_vm))")
+                    else:
+                        lines.append(f"    _ok = ({y_min!r} is None or bool(np.min(_vs) >= {y_min!r})) and ({y_max!r} is None or bool(np.max(_vs) <= {y_max!r}))")
+                    lines.append(f"    if {'not _ok' if invert else '_ok'}:")
+                    lines.append(f"        {out_py}[_rn] = _avg")
 
         elif btype == "waveform_view":
             fig_idx += 1
@@ -323,35 +649,98 @@ def _emit_tab_code(
             mchoice = p.get("model_choice", "gaussian")
             fmin, fmax = p.get("fit_min"), p.get("fit_max")
             fr_expr = repr((float(fmin), float(fmax))) if (fmin is not None and fmax is not None) else "None"
-            rn = p.get("run_name")
-            if in_kind == "features":
-                rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            num_peaks = int(p.get("num_peaks") or 4)
+            with_bg = bool(p.get("with_linear_bg", False))
+            use_err = bool(p.get("use_errors", True))
+            mfn = _model_fn_expr(mchoice, num_peaks, with_bg)
+
+            if mchoice == "custom":
+                lines.append(str(p.get("custom_code", "")).rstrip())
+
+            # Check whether this block produced a multi-run FitCollection
+            out_tab_var = tab.variables.get(blk.output_var)
+            is_batch_fit = bool(out_tab_var and out_tab_var.kind == "fit_collection")
+            emitted_out_kind = "fit_collection" if is_batch_fit else "fit"
+
+            if in_kind == "table":
+                xc = p.get("x_column") or "x"
+                yc = p.get("y_column") or "y"
+                ec = p.get("y_err_column") or f"{yc}_err"
+                lines.extend(
+                    [
+                        f"# [Fit Function ({mchoice})] {yc} vs {xc} from {in_py}",
+                        f"_x = {in_py}[{xc!r}].to_numpy(dtype=float)",
+                        f"_y = {in_py}[{yc!r}].to_numpy(dtype=float)",
+                        f"_sig = {in_py}[{ec!r}].to_numpy(dtype=float) if ({use_err!r} and {ec!r} in {in_py}.columns) else None",
+                        f"{out_py} = pl.fit_function(_x, _y, model_fn={mfn}, initial_guess={{{p.get('initial_guess', '')}}} or [1.0, 0.0], sigma=_sig, fit_range={fr_expr})",
+                        f"print({out_py}.summary_text())",
+                        f"{fig_var} = pl.plot_xy_fit(_x, _y, fit_result={out_py}, y_err=_sig, x_label={xc!r}, y_label={yc!r})",
+                        f"{fig_var}.show()",
+                    ]
+                )
+            elif in_kind == "features" and (p.get("features_target") or "histogram") == "histogram":
                 col = p.get("metric", "area_vs")
                 bins = int(p.get("bins") or 120)
-                lines.append(f"fit_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
-                if mchoice == "multi_gaussian":
-                    lines.append(f"{out_py} = pl.fit_multi_gaussian_peaks(fit_hist_{fig_idx}, num_peaks={int(p.get('num_peaks') or 4)}, fit_range={fr_expr})")
-                elif mchoice == "custom":
-                    lines.append(str(p.get("custom_code", "")).rstrip())
-                    lines.append(f"{out_py} = pl.fit_histogram(fit_hist_{fig_idx}, model_fn=custom_model, initial_guess={{{p.get('initial_guess', '')}}}, fit_range={fr_expr})")
+                if is_batch_fit:
+                    lines.append(f"# [Batch Fit Function ({mchoice})] {in_py} -> {out_py}")
+                    lines.append(f"_per_run_ranges = {dict(p.get('run_ranges') or {})!r}" if p.get("per_run_ranges") else "_per_run_ranges = {}")
+                    lines.append(f"{out_py} = {{}}")
+                    lines.append(f"_hists_{fig_idx} = {{}}")
+                    lines.append(f"for _rn, _ft in {in_py}.items():")
+                    lines.append(f"    _h = pl.compute_feature_histogram(_ft, {col!r}, bins={bins})")
+                    lines.append(f"    _hists_{fig_idx}[_rn] = _h")
+                    lines.append(f"    _rng = tuple(_per_run_ranges[_rn]) if _rn in _per_run_ranges else {fr_expr}")
+                    if mchoice == "gaussian":
+                        lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_linear_background=False, use_poisson_errors={use_err!r})")
+                    elif mchoice == "gaussian_linear":
+                        lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_linear_background=True, use_poisson_errors={use_err!r})")
+                    elif mchoice == "multi_gaussian":
+                        lines.append(f"    {out_py}[_rn] = pl.fit_multi_gaussian_peaks(_h, num_peaks={num_peaks}, fit_range=_rng, with_linear_background={with_bg!r}, use_poisson_errors={use_err!r})")
+                    else:
+                        lines.append(f"    {out_py}[_rn] = pl.fit_histogram(_h, model_fn={mfn}, initial_guess={{{p.get('initial_guess', '')}}}, fit_range=_rng, use_poisson_errors={use_err!r})")
+                    lines.append(f"{fig_var} = pl.plot_multi_run_histograms(_hists_{fig_idx}, normalize_area=False)")
+                    lines.append(f"for _rn, _fr in {out_py}.items():")
+                    lines.append(f"    {fig_var}.add_trace(go.Scatter(x=_fr.x_curve, y=_fr.y_curve, mode='lines', name=f'Fit {{_rn}}'))")
+                    lines.append(f"{fig_var}.show()")
                 else:
-                    lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background={(mchoice == 'gaussian_linear')!r})")
-                lines.append(f"print({out_py}.summary_text())")
-                lines.append(f"{fig_var} = pl.plot_histogram(fit_hist_{fig_idx}, fit_result={out_py})")
+                    rn_expr = f"{in_py}.names[0]"
+                    lines.append(f"fit_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
+                    if mchoice == "gaussian":
+                        lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background=False, use_poisson_errors={use_err!r})")
+                    elif mchoice == "gaussian_linear":
+                        lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background=True, use_poisson_errors={use_err!r})")
+                    elif mchoice == "multi_gaussian":
+                        lines.append(f"{out_py} = pl.fit_multi_gaussian_peaks(fit_hist_{fig_idx}, num_peaks={num_peaks}, fit_range={fr_expr}, with_linear_background={with_bg!r}, use_poisson_errors={use_err!r})")
+                    else:
+                        lines.append(f"{out_py} = pl.fit_histogram(fit_hist_{fig_idx}, model_fn={mfn}, initial_guess={{{p.get('initial_guess', '')}}}, fit_range={fr_expr}, use_poisson_errors={use_err!r})")
+                    lines.append(f"print({out_py}.summary_text())")
+                    lines.append(f"{fig_var} = pl.plot_histogram(fit_hist_{fig_idx}, fit_result={out_py})")
+                    lines.append(f"{fig_var}.show()")
+            elif in_kind == "features":
+                xc = p.get("x_column") or "peak_amplitude_v"
+                yc = p.get("y_column") or "area_vs"
+                lines.append(f"# [Fit Function 2D Scatter ({mchoice})] {yc} vs {xc}")
+                if is_batch_fit:
+                    lines.append(f"{out_py} = {{rn: pl.fit_function(ft.column({xc!r}, active_only=True), ft.column({yc!r}, active_only=True), model_fn={mfn}, initial_guess=[1.0, 0.0], fit_range={fr_expr}) for rn, ft in {in_py}.items()}}")
+                else:
+                    lines.append(f"_ft0 = {in_py}[{in_py}.names[0]]")
+                    lines.append(f"{out_py} = pl.fit_function(_ft0.column({xc!r}, active_only=True), _ft0.column({yc!r}, active_only=True), model_fn={mfn}, initial_guess=[1.0, 0.0], fit_range={fr_expr})")
+                    lines.append(f"{fig_var} = pl.plot_xy_fit(_ft0.column({xc!r}, active_only=True), _ft0.column({yc!r}, active_only=True), fit_result={out_py}, x_label={xc!r}, y_label={yc!r})")
+                    lines.append(f"{fig_var}.show()")
             else:
-                rn_expr = repr(rn) if rn else (f"next(iter({in_py}))" if in_kind == "average_waveforms" else f"{in_py}.names[0]")
-                avg_expr = f"{in_py}[{rn_expr}]" if in_kind == "average_waveforms" else f"pl.compute_average_waveform({in_py}[{rn_expr}])"
-                lines.append(f"fit_avg_{fig_idx} = {avg_expr}")
-                if mchoice == "double_exponential":
-                    lines.append(f"{out_py} = pl.fit_average_waveform(fit_avg_{fig_idx}, model_fn=pl.double_exponential_decay_model, initial_guess={{'amplitude_fast': 0.03, 'tau_fast': 15e-9, 'amplitude_slow': 0.01, 'tau_slow': 80e-9, 'offset': 0.0}}, fit_range={fr_expr})")
-                elif mchoice == "custom":
-                    lines.append(str(p.get("custom_code", "")).rstrip())
-                    lines.append(f"{out_py} = pl.fit_average_waveform(fit_avg_{fig_idx}, model_fn=custom_model, initial_guess={{{p.get('initial_guess', '')}}}, fit_range={fr_expr})")
+                # Average waveforms / runs
+                fr_s = f"({_ns_expr(fmin)}, {_ns_expr(fmax)})" if (fmin is not None and fmax is not None) else "None"
+                avg_src = in_py if in_kind == "average_waveforms" else f"pl.compute_multi_run_average_waveforms({in_py})"
+                if is_batch_fit:
+                    lines.append(f"_avgs_{fig_idx} = {avg_src}")
+                    lines.append(f"{out_py} = {{_rn: pl.fit_average_waveform(_avg, model_fn={mfn}, initial_guess={{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}}, fit_range={fr_s}, use_sem_errors={use_err!r}) for _rn, _avg in _avgs_{fig_idx}.items()}}")
                 else:
-                    lines.append(f"{out_py} = pl.fit_average_waveform(fit_avg_{fig_idx}, model_fn=pl.exponential_decay_model, initial_guess={{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}}, fit_range={fr_expr})")
-                lines.append(f"print({out_py}.summary_text())")
-                lines.append(f"{fig_var} = pl.plot_average_waveform(fit_avg_{fig_idx}, fit_result={out_py})")
-            lines.append(f"{fig_var}.show()")
+                    lines.append(f"_avgs_{fig_idx} = {avg_src}")
+                    lines.append(f"_avg0 = next(iter(_avgs_{fig_idx}.values()))")
+                    lines.append(f"{out_py} = pl.fit_average_waveform(_avg0, model_fn={mfn}, initial_guess={{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}}, fit_range={fr_s}, use_sem_errors={use_err!r})")
+                    lines.append(f"print({out_py}.summary_text())")
+                    lines.append(f"{fig_var} = pl.plot_average_waveform(_avg0, fit_result={out_py})")
+                    lines.append(f"{fig_var}.show()")
 
         elif btype == "single_cell_calibration":
             fig_idx += 1
@@ -408,13 +797,13 @@ def _emit_tab_code(
             lines.append(f"{fig_var} = pl.plot_histogram(ly_hist_{fig_idx}, fit_result=ly_fit_{fig_idx})")
             lines.append(f"{fig_var}.show()")
 
-        # Register produced variable in local + shared maps
-        if blk.output_var and blk.output_kind:
-            local_vars[blk.output_var] = (out_py, blk.output_kind)
+        if blk.output_var and emitted_out_kind:
+            local_vars[blk.output_var] = (out_py, emitted_out_kind)
             if blk.pin_output:
-                shared_var_map[blk.output_var] = (out_py, blk.output_kind)
+                shared_var_map[blk.output_var] = (out_py, emitted_out_kind)
 
-    return "\n".join(lines)
+    _flush_code()
+    return chunks
 
 
 def build_multi_tab_export(
@@ -439,39 +828,55 @@ def build_multi_tab_export(
             if rn in session.raw_runs and rn not in needed_runs:
                 needed_runs.append(rn)
 
-    setup_py = _emit_setup_code(execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=False)
-    setup_nb = _emit_setup_code(execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=True)
+    proc_dir = session.processed_dir if session.prefer_processed_cache else ""
+    setup_py = _emit_setup_code(
+        execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=False, processed_dir=proc_dir
+    )
+    setup_nb = _emit_setup_code(
+        execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=True, processed_dir=proc_dir
+    )
     data_code = _emit_data_pool_code(session, needed_runs)
 
     shared_var_map: dict[str, tuple[str, str]] = {}
-    tab_blocks: list[tuple[str, str]] = []
+    tab_chunks: list[tuple[str, list[tuple[str, str]]]] = []
     for tid in ordered_ids:
         tab = session.tabs[tid]
-        tab_blocks.append((tab.title, _emit_tab_code(session, tab, shared_var_map)))
+        tab_chunks.append((tab.title, _emit_tab_chunks(session, tab, shared_var_map)))
 
     py_sections = [
         f'"""{title}\n\n{description}\n"""',
         "# %% 1. Environment & Imports\n" + setup_py,
         "# %% 2. Load Shared Data Pool\n" + data_code,
     ]
-    for idx, (tab_title, code) in enumerate(tab_blocks, start=3):
-        py_sections.append(f"# %% {idx}. {tab_title}\n" + code)
+    for idx, (tab_title, chunks) in enumerate(tab_chunks, start=3):
+        parts: list[str] = [f"# %% {idx}. {tab_title}"]
+        for ckind, content in chunks:
+            if ckind == "markdown":
+                comment_lines = [f"# {ln}" if ln.strip() else "#" for ln in content.splitlines()]
+                parts.append("\n".join(["# %% [markdown]"] + comment_lines))
+            else:
+                parts.append(content)
+        py_sections.append("\n\n".join(parts))
     script_str = "\n\n".join(py_sections) + "\n"
 
     cells = [
         new_markdown_cell(
             f"# {title}\n\n{description}\n\n"
             + "**Exported analysis tabs (in order):**\n"
-            + "\n".join(f"{i}. `{t}`" for i, (t, _) in enumerate(tab_blocks, start=1))
+            + "\n".join(f"{i}. `{t}`" for i, (t, _) in enumerate(tab_chunks, start=1))
         ),
         new_markdown_cell("## 1. Environment Setup\nInstall `pulselab` automatically on Google Colab and configure `DATA_DIR`."),
         new_code_cell(setup_nb),
-        new_markdown_cell("## 2. Load Shared Data Pool\nLoads all oscilloscope runs referenced by the exported analysis tabs."),
+        new_markdown_cell("## 2. Load Shared Data Pool\nLoads all oscilloscope runs and physical run metadata referenced by the exported tabs."),
         new_code_cell(data_code),
     ]
-    for idx, (tab_title, code) in enumerate(tab_blocks, start=3):
+    for idx, (tab_title, chunks) in enumerate(tab_chunks, start=3):
         cells.append(new_markdown_cell(f"## {idx}. {tab_title}"))
-        cells.append(new_code_cell(code))
+        for ckind, content in chunks:
+            if ckind == "markdown":
+                cells.append(new_markdown_cell(content))
+            else:
+                cells.append(new_code_cell(content))
 
     notebook = new_notebook(
         cells=cells,

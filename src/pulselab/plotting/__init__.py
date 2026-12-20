@@ -7,6 +7,7 @@ from pulselab.plotting.distributions import (
     plot_multi_run_scatter,
     plot_separate_histograms,
     plot_single_cell_calibration,
+    plot_xy_fit,
 )
 from pulselab.plotting.waveforms import (
     plot_average_waveform,
@@ -26,4 +27,5 @@ __all__ = [
     "plot_separate_histograms",
     "plot_single_cell_calibration",
     "plot_waveforms_overlay",
+    "plot_xy_fit",
 ]
