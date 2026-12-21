@@ -11,8 +11,10 @@ Supports:
 
 from __future__ import annotations
 
+import fnmatch
 import math
 import re
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -23,6 +25,7 @@ from scipy.signal import find_peaks
 
 import pulselab as pl
 from pulselab.analysis.histograms import DEFAULT_FEATURE_UNITS
+from pulselab.codegen.naming import slugify_identifier
 from pulselab_studio.models import (
     AnalysisTab,
     BlockExecutionResult,
@@ -301,7 +304,7 @@ def selection_changes_hybrid_lines(tab: AnalysisTab, old_block_id: str | None, n
 
 def ensure_variable_table(session: StudioSession, var: TabVariable) -> TabVariable:
     """Populate tabular rows lazily for heavy variables so normal editing pays 0 ms."""
-    if var.table_built:
+    if var.table_built or var.is_preview or var.value is None:
         return var
     if var.kind == "runs":
         runs: pl.RunCollection = var.value
@@ -343,12 +346,78 @@ def ensure_variable_table(session: StudioSession, var: TabVariable) -> TabVariab
     return var
 
 
+_META_AXIS_LABELS: dict[str, str] = {
+    "temperature_c": "Temperature [°C]",
+    "temperature_k": "Temperature [K]",
+    "resistance_ohm": "Resistance [Ω]",
+    "voltage_v": "Bias Voltage [V]",
+    "energy_kev": "Energy [keV]",
+    "freq_mhz": "Frequency [MHz]",
+    "run_index": "Run Index",
+    "run_name": "Run",
+    "photoelectrons": "Photoelectrons [p.e.]",
+    "light_yield_pe_per_mev": "Light Yield [p.e./MeV]",
+    "eff_width_s": "Effective Width [s]",
+}
+
+
+def fmt_p_value(p_val: float | None) -> str:
+    """Format chi-square goodness-of-fit p-value compactly."""
+    if p_val is None or not math.isfinite(p_val):
+        return "—"
+    if 0.0 < p_val < 1e-4:
+        return f"{p_val:.2e}"
+    return f"{p_val:.4f}"
+
+
+def pretty_axis_label(col_name: str, column_labels: dict[str, str] | None = None) -> str:
+    """Resolve a human-readable plot axis title (never raw 'x') from metadata or standard units."""
+    if column_labels and col_name in column_labels and str(column_labels[col_name]).strip():
+        return str(column_labels[col_name]).strip()
+    if col_name in _META_AXIS_LABELS:
+        return _META_AXIS_LABELS[col_name]
+    if col_name in DEFAULT_FEATURE_UNITS:
+        unit = DEFAULT_FEATURE_UNITS[col_name]
+        base = col_name
+        for suf in ("_vs", "_v", "_s", "_c"):
+            if base.endswith(suf) and len(base) > len(suf):
+                base = base[: -len(suf)]
+                break
+        pretty = base.replace("_", " ").strip().title()
+        return f"{pretty} [{unit}]" if unit else pretty
+    if "__" in col_name:
+        parts = col_name.split("__", 1)
+        return f"{parts[0]} · {parts[1].replace('_', ' ')}"
+    return col_name.replace("_", " ").strip().title()
+
+
+def _fit_gof_tag(fr: pl.FitResult) -> str:
+    if fr.p_value is not None and math.isfinite(fr.p_value):
+        return f"p={fmt_p_value(fr.p_value)}"
+    if fr.reduced_chi2 is not None and math.isfinite(fr.reduced_chi2):
+        return f"χ²/ndf={fr.reduced_chi2:.2f}"
+    return fr.model_name
+
+
+def _df_to_table_rows(df: pd.DataFrame, max_rows: int = 200) -> tuple[list[str], list[list[Any]]]:
+    head = [str(c) for c in df.columns]
+    rows: list[list[Any]] = []
+    for _, r in df.head(max_rows).iterrows():
+        rows.append(
+            [
+                f"{v:.5g}" if isinstance(v, (float, np.floating)) and math.isfinite(v) else ("—" if pd.isna(v) else str(v))
+                for v in r.tolist()
+            ]
+        )
+    return head, rows
+
+
 def _fit_collection_table(fits: dict[str, pl.FitResult]) -> tuple[list[str], list[list[Any]]]:
     if not fits:
         return [], []
     first = next(iter(fits.values()))
     pnames = list(first.parameter_names)
-    head = ["Run"] + [f"{pn} (± err)" for pn in pnames] + ["R²", "χ²/ndf"]
+    head = ["Run"] + [f"{pn} (± err)" for pn in pnames] + ["p-value", "χ²/ndf"]
     rows: list[list[Any]] = []
     for rn, fr in fits.items():
         row = [rn]
@@ -356,7 +425,7 @@ def _fit_collection_table(fits: dict[str, pl.FitResult]) -> tuple[list[str], lis
             val = fr.parameters.get(pn, float("nan"))
             err = fr.uncertainties.get(pn, float("nan"))
             row.append(f"{val:.5g} ± {err:.3g}" if math.isfinite(err) else f"{val:.5g}")
-        row.append(f"{fr.r_squared:.5f}")
+        row.append(fmt_p_value(fr.p_value))
         row.append(f"{fr.reduced_chi2:.3f}" if fr.reduced_chi2 is not None else "—")
         rows.append(row)
     return head, rows
@@ -409,10 +478,10 @@ def build_tab_variable(
         head = ["Parameter", "Value", "± Uncertainty"]
         for pname in fit_res.parameter_names:
             rows.append([pname, f"{fit_res.parameters[pname]:.6g}", f"{fit_res.uncertainties[pname]:.3g}"])
-        rows.append(["R²", f"{fit_res.r_squared:.5f}", "—"])
+        rows.append(["p-value", fmt_p_value(fit_res.p_value), "—"])
         if fit_res.reduced_chi2 is not None:
             rows.append(["χ² / ndf", f"{fit_res.reduced_chi2:.3f}", f"({fit_res.chi2:.1f}/{fit_res.ndf})"])
-        summary = f"FitResult ({fit_res.model_name}, R²={fit_res.r_squared:.4f})"
+        summary = f"FitResult ({fit_res.model_name}, {_fit_gof_tag(fit_res)})"
 
     elif kind == "fit_collection":
         fits: dict[str, pl.FitResult] = value
@@ -1264,6 +1333,11 @@ def _build_picker_cached(
         blk.cache_picker_fig = None
         blk.cache_picker_bindings = []
         return None, []
+    if blk.block_type == "extract_features" and in_var.kind not in ("runs", "average_waveforms"):
+        blk.cache_picker_key = ("unsupported", in_var.kind)
+        blk.cache_picker_fig = None
+        blk.cache_picker_bindings = []
+        return None, []
 
     spec = get_range_spec_for_block(blk, in_kind=in_var.kind)
     spec_vals = (
@@ -1350,7 +1424,8 @@ def _build_picker_cached(
         if all_t and all_v:
             x_bounds = (min(all_t), max(all_t_hi))
             y_bounds = (min(all_v), max(all_v_hi))
-        picker_fig.update_layout(dragmode="select")
+        if blk.block_type == "visual_cut":
+            picker_fig.update_layout(dragmode="select")
 
     elif in_var.kind == "features":
         fc_in: pl.FeatureCollection = scoped_val
@@ -1468,6 +1543,8 @@ def collect_output_source_vars(
 
 def extract_var_parameter_records(var: TabVariable) -> list[dict[str, Any]]:
     """Extract normalized per-row records ``{'row_key', 'run_name', 'params': {k: (val, err)}}`` from any variable."""
+    if var.is_preview or var.value is None:
+        return []
     records: list[dict[str, Any]] = []
     if var.kind == "fit":
         fr: pl.FitResult = var.value
@@ -1475,7 +1552,8 @@ def extract_var_parameter_records(var: TabVariable) -> list[dict[str, Any]]:
         pmap: dict[str, tuple[float, float]] = {
             pn: (float(fr.parameters[pn]), float(fr.uncertainties.get(pn, np.nan))) for pn in fr.parameter_names
         }
-        pmap["r_squared"] = (float(fr.r_squared), float("nan"))
+        if fr.p_value is not None and math.isfinite(fr.p_value):
+            pmap["p_value"] = (float(fr.p_value), float("nan"))
         if fr.reduced_chi2 is not None:
             pmap["reduced_chi2"] = (float(fr.reduced_chi2), float("nan"))
         records.append({"row_key": rn, "run_name": rn, "params": pmap})
@@ -1486,7 +1564,8 @@ def extract_var_parameter_records(var: TabVariable) -> list[dict[str, Any]]:
             pmap = {
                 pn: (float(fr.parameters[pn]), float(fr.uncertainties.get(pn, np.nan))) for pn in fr.parameter_names
             }
-            pmap["r_squared"] = (float(fr.r_squared), float("nan"))
+            if fr.p_value is not None and math.isfinite(fr.p_value):
+                pmap["p_value"] = (float(fr.p_value), float("nan"))
             if fr.reduced_chi2 is not None:
                 pmap["reduced_chi2"] = (float(fr.reduced_chi2), float("nan"))
             records.append({"row_key": rn, "run_name": rn, "params": pmap})
@@ -1691,7 +1770,7 @@ def _execute_output_block(
             if mcol not in df_all.columns:
                 raise ValueError(f"Run metadata column '{mcol}' not found. Add/parse it in the Data tab.")
             x_vals = df_all[mcol].tolist()
-            x_label_auto = mcol.replace("_", " ").title()
+            x_label_auto = pretty_axis_label(mcol)
         elif x_source.startswith("param:"):
             spec = x_source.split(":", 1)[1]
             col_name = _resolve_series_col(spec, source_vars, df_all)
@@ -1715,6 +1794,7 @@ def _execute_output_block(
 
         fig = make_subplots(specs=[[{"secondary_y": True}]]) if (dual_y and y2_specs) else go.Figure()
         export_cols: dict[str, Any] = {"run_name": df_all["run_name"].tolist(), "x": x_vals}
+        col_labels: dict[str, str] = {}
 
         # Sort by numeric X if possible so lines connect monotonically!
         x_num = [_opt_float(v) for v in x_vals]
@@ -1734,6 +1814,7 @@ def _execute_output_block(
                 pretty = spec.replace("::", " · ")
                 labels.append(pretty)
                 export_cols[col] = y_raw
+                col_labels[col] = pretty
                 if err_raw is not None:
                     export_cols[err_col] = err_raw
 
@@ -1764,6 +1845,7 @@ def _execute_output_block(
         x_title = str(p.get("x_label") or "").strip() or x_label_auto
         y_title = str(p.get("y_label") or "").strip() or (", ".join(y1_labels[:2]))
         y2_title = str(p.get("y2_label") or "").strip() or (", ".join(y2_labels[:2]))
+        col_labels["x"] = x_title
 
         fig.update_layout(
             title=f"Trend — {y_title} vs {x_title}",
@@ -1801,7 +1883,11 @@ def _execute_output_block(
                 summary_text=op_desc,
                 table_head=head,
                 table_rows=rows,
-                metadata={"output_mode": "trend", "source_vars": [v.name for v in source_vars]},
+                metadata={
+                    "output_mode": "trend",
+                    "source_vars": [v.name for v in source_vars],
+                    "column_labels": col_labels,
+                },
             ),
             out_df,
             summary,
@@ -1939,17 +2025,38 @@ def _infer_compute_result(raw_result: Any) -> tuple[str, Any]:
     return "table", pd.DataFrame([{"value": raw_result}])
 
 
-def _build_metadata_dataframe(session: StudioSession, tab: AnalysisTab) -> pd.DataFrame:
-    """Build a clean DataFrame of active tab runs and all Run Metadata columns for Compute blocks."""
+def _build_metadata_dataframe(
+    session: StudioSession,
+    tab: AnalysisTab,
+    exclude_block_id: str | None = None,
+) -> tuple[pd.DataFrame, dict[str, dict[str, Any]]]:
+    """Build a clean DataFrame + dict of active tab runs and Run Metadata excluding one Compute block's own overlay."""
     runs = session.resolve_tab_input_runs(tab)
+    cols, meta_map = session.get_effective_metadata_excluding(
+        tab.tab_id if exclude_block_id else None, exclude_block_id
+    )
     rows: list[dict[str, Any]] = []
     for rn in runs.names:
-        entry = dict(session.run_metadata.get(rn, {}))
+        entry = dict(meta_map.get(rn, {}))
         row: dict[str, Any] = {"run_name": rn}
-        for col in session.run_metadata_columns:
+        for col in cols:
             row[col] = entry.get(col, np.nan)
         rows.append(row)
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), {rn: dict(v) for rn, v in meta_map.items()}
+
+
+def _meta_val_equal(a: Any, b: Any) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        fa, fb = float(a), float(b)
+        if math.isnan(fa) and math.isnan(fb):
+            return True
+        return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-15)
+    except (TypeError, ValueError):
+        return str(a) == str(b)
 
 
 def _execute_compute_block(
@@ -1962,15 +2069,17 @@ def _execute_compute_block(
     if not code:
         raise ValueError("Write a Python expression assigning `result = ...` inside Compute.")
 
-    meta_df = _build_metadata_dataframe(session, tab)
+    # Exclude this block's own previous synced overlay so renaming/editing columns NEVER leaks stale duplicates!
+    meta_df, clean_meta_map = _build_metadata_dataframe(session, tab, exclude_block_id=blk.block_id)
+    base_input_cols = set(meta_df.columns)
     inputs_map = {v.name: v.value for v in src_vars}
     ns: dict[str, Any] = {
         "np": np,
         "pd": pd,
         "pl": pl,
         "math": math,
-        "meta": meta_df,
-        "run_metadata": {rn: dict(v) for rn, v in session.run_metadata.items()},
+        "meta": meta_df.copy(),
+        "run_metadata": {rn: dict(v) for rn, v in clean_meta_map.items()},
         "inputs": inputs_map,
     }
     for vname, vval in inputs_map.items():
@@ -1993,41 +2102,44 @@ def _execute_compute_block(
 
     out_kind, out_val = _infer_compute_result(raw_res)
 
-    # Optional: sync newly computed numeric/string columns back into session.run_metadata!
+    # Atomic per-block metadata sync overlay:
+    # - ON: syncs ONLY new or changed columns (replacing any previous overlay from this block -> zero duplicates!)
+    # - OFF: removes ONLY this block's overlay (restoring base metadata & other blocks' overlays cleanly!)
     synced_cols: list[str] = []
     if bool(blk.params.get("sync_to_metadata", False)) and out_kind == "table" and isinstance(out_val, pd.DataFrame):
         if "run_name" in out_val.columns:
-            changed = False
+            diff_cols: list[str] = []
+            diff_map: dict[str, dict[str, Any]] = {}
             for col in out_val.columns:
-                if col == "run_name" or str(col).endswith("_err"):
+                col_s = str(col)
+                if col_s == "run_name" or col_s.endswith("_err"):
                     continue
-                if col not in session.run_metadata_columns:
-                    session.run_metadata_columns.append(str(col))
-                    changed = True
+                is_new_col = col_s not in base_input_cols
+                col_changed = is_new_col
+                col_vals: dict[str, Any] = {}
                 for _, row in out_val.iterrows():
                     rn = str(row["run_name"])
                     val = row[col]
                     if rn in session.raw_runs and pd.notna(val):
-                        entry = session.run_metadata.setdefault(rn, {})
                         cast_v = float(val) if isinstance(val, (int, float, np.number)) and not isinstance(val, bool) else val
-                        if entry.get(col) != cast_v:
-                            entry[str(col)] = cast_v
-                            changed = True
-                synced_cols.append(str(col))
-            if changed:
-                session.meta_version += 1
+                        col_vals[rn] = cast_v
+                        if not is_new_col and not _meta_val_equal(clean_meta_map.get(rn, {}).get(col_s), cast_v):
+                            col_changed = True
+                if col_changed:
+                    diff_cols.append(col_s)
+                    for rn, cv in col_vals.items():
+                        diff_map.setdefault(rn, {})[col_s] = cv
+            session.set_compute_metadata_overlay(tab.tab_id, blk.block_id, diff_cols, diff_map)
+            synced_cols = diff_cols
+        else:
+            session.clear_compute_metadata_overlay(tab.tab_id, blk.block_id)
+    else:
+        session.clear_compute_metadata_overlay(tab.tab_id, blk.block_id)
 
     head: list[str] = []
     rows: list[list[Any]] = []
     if out_kind == "table" and isinstance(out_val, pd.DataFrame):
-        head = [str(c) for c in out_val.columns]
-        for _, r in out_val.head(80).iterrows():
-            rows.append(
-                [
-                    f"{v:.5g}" if isinstance(v, (float, np.floating)) and math.isfinite(v) else ("—" if pd.isna(v) else str(v))
-                    for v in r.tolist()
-                ]
-            )
+        head, rows = _df_to_table_rows(out_val, max_rows=200)
         summary = f"Table ({len(out_val)} × {len(out_val.columns)})"
     else:
         summary = f"Computed {out_kind}"
@@ -2036,6 +2148,48 @@ def _execute_compute_block(
     in_desc = ", ".join(v.name for v in src_vars) if src_vars else "meta"
     op_desc = f"Computed `{blk.output_var}` [{out_kind}] from [{in_desc}]{sync_note}."
     return out_kind, out_val, summary, op_desc, head, rows
+
+
+def _match_split_run_names(all_names: list[str], p: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Return ``(matched_names, excluded_names)`` preserving original order."""
+    smode = str(p.get("select_mode") or "pattern")
+    invert = bool(p.get("invert", False))
+    if smode == "manual":
+        chosen_set = set(str(x) for x in (p.get("selected_names") or []))
+        matched = [n for n in all_names if n in chosen_set]
+    else:
+        raw_pat = str(p.get("pattern") or "").strip()
+        patterns = [tok.strip() for tok in raw_pat.split(",") if tok.strip()]
+        use_regex = bool(p.get("use_regex", False))
+        case_sens = bool(p.get("case_sensitive", False))
+        if not patterns:
+            matched = list(all_names)
+        else:
+            matched = []
+            for n in all_names:
+                hit = False
+                for pat in patterns:
+                    if use_regex:
+                        flags = 0 if case_sens else re.IGNORECASE
+                        if re.search(pat, n, flags=flags):
+                            hit = True
+                            break
+                    else:
+                        if case_sens:
+                            if fnmatch.fnmatchcase(n, pat):
+                                hit = True
+                                break
+                        else:
+                            if fnmatch.fnmatchcase(n.lower(), pat.lower()):
+                                hit = True
+                                break
+                if hit:
+                    matched.append(n)
+    matched_set = set(matched)
+    excluded = [n for n in all_names if n not in matched_set]
+    if invert:
+        return excluded, matched
+    return matched, excluded
 
 
 def _resolve_series_col(spec: str, source_vars: list[TabVariable], df_all: pd.DataFrame) -> str:
@@ -2112,17 +2266,31 @@ def _scope_input_value(in_var: TabVariable, blk: PipelineBlock) -> tuple[Any, st
 def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
     """Execute enabled cells in ``tab_id`` sequentially with per-block incremental caching."""
     tab = session.tabs[tab_id]
-    tab.block_results.clear()
-    tab.variables.clear()
-    tab.resolved_inputs.clear()
-    tab.resolved_scopes.clear()
-
-    session.shared_artifacts = {
-        k: v for k, v in session.shared_artifacts.items() if v.producer_tab_id != tab_id
-    }
 
     input_runs = session.resolve_tab_input_runs(tab)
     if len(input_runs) == 0:
+        if session.needs_data_reimport:
+            # Preserve restored `.pulselab` notebook-style previews until user re-imports data!
+            for blk in tab.blocks:
+                if blk.block_type == "section_note":
+                    blk.last_summary = str(blk.params.get("title") or "Section Note")
+                    blk.last_operation_desc = str(blk.params.get("text") or "")
+                    tab.resolved_scopes[blk.block_id] = ("NOTE", [])
+                elif not blk.enabled:
+                    blk.last_summary = "Disabled"
+                    blk.last_operation_desc = "Skipped (disabled)"
+                elif blk.block_id not in tab.block_results and not blk.last_summary:
+                    blk.last_summary = "Re-import data to run"
+                    blk.last_operation_desc = "Re-import underlying data in the Data tab to compute this cell."
+            return
+
+        tab.block_results.clear()
+        tab.variables.clear()
+        tab.resolved_inputs.clear()
+        tab.resolved_scopes.clear()
+        session.shared_artifacts = {
+            k: v for k, v in session.shared_artifacts.items() if v.producer_tab_id != tab_id
+        }
         tab.last_processed_runs = pl.RunCollection()
         tab.last_features = pl.FeatureCollection()
         tab._cached_raw_key = None
@@ -2141,6 +2309,15 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         figure=empty_figure("Load a folder or file in the Left 'Data' tab to begin.")
                     )
         return
+
+    tab.block_results.clear()
+    tab.variables.clear()
+    tab.resolved_inputs.clear()
+    tab.resolved_scopes.clear()
+
+    session.shared_artifacts = {
+        k: v for k, v in session.shared_artifacts.items() if v.producer_tab_id != tab_id
+    }
 
     raw_key = (session.raw_version, tuple(tab.selected_runs))
     if tab._cached_raw_key == raw_key and tab._cached_raw_var is not None:
@@ -2167,6 +2344,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
     for blk_idx, blk in enumerate(tab.blocks):
         blk.last_error = None
         if not blk.enabled:
+            if blk.block_type == "compute_fn":
+                session.clear_compute_metadata_overlay(tab_id, blk.block_id)
             blk.last_summary = "Disabled"
             blk.last_operation_desc = "Skipped (disabled)"
             continue
@@ -2193,13 +2372,19 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 tab.resolved_inputs[blk.block_id] = ", ".join(v.name for v in src_vars) if src_vars else "meta"
                 tab.resolved_scopes[blk.block_id] = ("COMPUTE", [])
 
+                excl_cols, excl_meta = session.get_effective_metadata_excluding(tab_id, blk.block_id)
+                meta_sig = (tuple(excl_cols), _canonical_key(excl_meta))
                 compute_key = (
                     btype,
                     tuple((v.name, v.version_id) for v in src_vars),
-                    session.meta_version if not p.get("sync_to_metadata") else (session.raw_version, tuple(sorted(session.run_metadata.keys()))),
+                    meta_sig,
                     _canonical_key(p),
                 )
-                if blk.cache_compute_key == compute_key and blk.cache_output_var is not None:
+                wants_sync = bool(p.get("sync_to_metadata", False))
+                has_overlay = (tab_id, blk.block_id) in session.compute_meta_overlays
+                if blk.cache_compute_key == compute_key and blk.cache_output_var is not None and (not wants_sync or has_overlay):
+                    if not wants_sync:
+                        session.clear_compute_metadata_overlay(tab_id, blk.block_id)
                     blk.last_summary = blk.cache_summary
                     blk.last_operation_desc = blk.cache_op_desc
                     cvar = blk.cache_output_var
@@ -2264,7 +2449,9 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 blk.last_summary = summary
                 blk.last_operation_desc = op_desc
                 produced_var = (
-                    _store_var(session, tab, blk, "table", out_df) if (out_df is not None and not out_df.empty) else None
+                    _store_var(session, tab, blk, "table", out_df, metadata=res.metadata)
+                    if (out_df is not None and not out_df.empty)
+                    else None
                 )
                 tab.block_results[blk.block_id] = res
                 blk.cache_compute_key = compute_key
@@ -2287,10 +2474,15 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
             if btype == "extract_features":
                 bl_blk_ref = tab.find_first_block("baseline_subtraction")
                 extra_dep = (
+                    in_var.kind,
                     (bl_blk_ref.params.get("window_start_ns"), bl_blk_ref.params.get("window_end_ns"))
                     if bl_blk_ref
-                    else None
+                    else None,
                 )
+            elif btype == "split_runs":
+                extra_dep = (in_var.kind, blk.output_var)
+            elif btype == "merge_runs":
+                extra_dep = (session.processed_dir if p.get("save_npz") else "", blk.output_var)
             elif btype == "visual_cut":
                 extra_dep = (latest_runs_ver if in_var.kind == "features" else 0, in_var.kind)
             elif btype == "waveform_view":
@@ -2367,9 +2559,12 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     if btype == "visual_cut":
                         xb_c, yb_c = _infer_visual_cut_param_bounds(session, blk, in_var, scoped_val)
                         p_meta["param_bounds"] = {"x": xb_c, "y": yb_c}
+                    prev_res = blk.cache_result
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         picker_figure=picker_fig,
                         picker_shape_bindings=picker_bindings,
+                        table_head=list(prev_res.table_head) if prev_res else [],
+                        table_rows=list(prev_res.table_rows) if prev_res else [],
                         metadata=p_meta,
                     )
                 elif blk.cache_result is not None:
@@ -2483,27 +2678,288 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     if bl_blk
                     else None
                 )
-                out_feats = pl.extract_features_for_runs(
-                    scoped_val,
-                    baseline_window_s=bl_win,
-                    peak_window_s=(_ns_to_s(ps), _ns_to_s(pe)),
-                    integration_gate_s=(_ns_to_s(gs), _ns_to_s(ge)),
-                    polarity=p.get("polarity") or "positive",
-                    integration_method=p.get("integration_method") or "trapezoid",
-                    impedance_ohm=_opt_float(p.get("impedance_ohm")),
-                    include_timing=bool(p.get("include_timing", False)),
-                )
-                latest_features = out_feats
-                first_cols = next(iter(out_feats.values())).feature_columns
-                blk.last_summary = f"Gate [{gs:.1f}, {ge:.1f}] ns ({len(first_cols)} cols)"
+                if in_var.kind == "runs":
+                    # Only pass upstream baseline_window_s if it overlaps the (possibly cropped) time axis
+                    eff_bl_win = bl_win
+                    if eff_bl_win is not None and len(scoped_val) > 0:
+                        b0, b1 = eff_bl_win
+                        for _ds_chk in scoped_val.values():
+                            t_a = _ds_chk.time_axis_s
+                            if len(t_a) == 0 or (b0 is not None and b0 > float(t_a[-1])) or (b1 is not None and b1 < float(t_a[0])):
+                                eff_bl_win = None
+                                break
+                    out_feats = pl.extract_features_for_runs(
+                        scoped_val,
+                        baseline_window_s=eff_bl_win,
+                        peak_window_s=(_ns_to_s(ps), _ns_to_s(pe)),
+                        integration_gate_s=(_ns_to_s(gs), _ns_to_s(ge)),
+                        polarity=p.get("polarity") or "positive",
+                        integration_method=p.get("integration_method") or "trapezoid",
+                        impedance_ohm=_opt_float(p.get("impedance_ohm")),
+                        include_timing=bool(p.get("include_timing", False)),
+                    )
+                    latest_features = out_feats
+                    first_cols = next(iter(out_feats.values())).feature_columns
+                    blk.last_summary = f"Gate [{gs:.1f}, {ge:.1f}] ns ({len(first_cols)} cols)"
+                    blk.last_operation_desc = (
+                        f"[{scope_label}] Extracted {', '.join(first_cols[:5])}{'…' if len(first_cols) > 5 else ''} "
+                        f"using peak [{ps:.1f}, {pe:.1f}] ns and gate [{gs:.1f}, {ge:.1f}] ns."
+                    )
+                    produced_var = _store_var(session, tab, blk, "features", out_feats)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        picker_figure=picker_fig, picker_shape_bindings=picker_bindings, metadata={"input_kind": "runs"}
+                    )
+                elif in_var.kind == "average_waveforms":
+                    df_avg = pl.extract_average_waveform_features(
+                        scoped_val,
+                        baseline_window_s=bl_win,
+                        peak_window_s=(_ns_to_s(ps), _ns_to_s(pe)),
+                        integration_gate_s=(_ns_to_s(gs), _ns_to_s(ge)),
+                        polarity=p.get("polarity") or "positive",
+                        integration_method=p.get("integration_method") or "trapezoid",
+                        impedance_ohm=_opt_float(p.get("impedance_ohm")) or 50.0,
+                        include_timing=bool(p.get("include_timing", False)),
+                    )
+                    thead, trows = _df_to_table_rows(df_avg)
+                    blk.last_summary = f"Avg features table ({len(df_avg)} runs)"
+                    blk.last_operation_desc = (
+                        f"[{scope_label}] Extracted scalar pulse features (± SEM) from {len(df_avg)} Average Waveform(s) "
+                        f"using peak [{ps:.1f}, {pe:.1f}] ns & gate [{gs:.1f}, {ge:.1f}] ns."
+                    )
+                    produced_var = _store_var(session, tab, blk, "table", df_avg)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        picker_figure=picker_fig,
+                        picker_shape_bindings=picker_bindings,
+                        table_head=thead,
+                        table_rows=trows,
+                        metadata={"input_kind": "average_waveforms"},
+                    )
+                elif in_var.kind == "features":
+                    fc_in: pl.FeatureCollection = scoped_val
+                    s_rows: list[dict[str, Any]] = []
+                    for rn, ft in fc_in.items():
+                        row_d: dict[str, Any] = {"run_name": rn, "num_active": ft.num_active}
+                        for col in ft.feature_columns:
+                            vals = ft.column(col, active_only=True)
+                            vals = vals[np.isfinite(vals)]
+                            if len(vals) > 0:
+                                m = float(np.mean(vals))
+                                sd = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+                                row_d[f"{col}_mean"] = m
+                                row_d[f"{col}_mean_err"] = sd / math.sqrt(len(vals)) if len(vals) > 1 else 0.0
+                                row_d[f"{col}_std"] = sd
+                                row_d[f"{col}_median"] = float(np.median(vals))
+                        s_rows.append(row_d)
+                    df_sum = pd.DataFrame(s_rows)
+                    thead, trows = _df_to_table_rows(df_sum)
+                    blk.last_summary = f"Summary stats ({len(df_sum)} runs)"
+                    blk.last_operation_desc = f"[{scope_label}] Extracted per-run mean ± SEM, std, and median from '{in_var.name}'."
+                    produced_var = _store_var(session, tab, blk, "table", df_sum)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        table_head=thead, table_rows=trows, metadata={"input_kind": "features"}
+                    )
+                else:  # fit_collection | fit
+                    fits_dict: dict[str, pl.FitResult] = (
+                        scoped_val if in_var.kind == "fit_collection" else {str(in_var.metadata.get("run_name") or in_var.name): scoped_val}
+                    )
+                    f_rows: list[dict[str, Any]] = []
+                    for rn, fr in fits_dict.items():
+                        rd: dict[str, Any] = {"run_name": rn}
+                        for pn in fr.parameter_names:
+                            rd[pn] = float(fr.parameters[pn])
+                            rd[f"{pn}_err"] = float(fr.uncertainties[pn])
+                        rd["p_value"] = float(fr.p_value) if fr.p_value is not None else np.nan
+                        rd["reduced_chi2"] = float(fr.reduced_chi2) if fr.reduced_chi2 is not None else np.nan
+                        rd["ndf"] = int(fr.ndf)
+                        f_rows.append(rd)
+                    df_fits = pd.DataFrame(f_rows)
+                    thead, trows = _df_to_table_rows(df_fits)
+                    blk.last_summary = f"Fit params table ({len(df_fits)} row(s))"
+                    blk.last_operation_desc = f"[{scope_label}] Extracted fit parameters (± err), p-value, and χ²/ndf from '{in_var.name}'."
+                    produced_var = _store_var(session, tab, blk, "table", df_fits)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        table_head=thead, table_rows=trows, metadata={"input_kind": in_var.kind}
+                    )
+
+            elif btype == "split_runs":
+                if in_var.kind == "runs":
+                    all_names = list(scoped_val.names)
+                elif in_var.kind == "features":
+                    all_names = list(scoped_val.names)
+                elif in_var.kind in ("average_waveforms", "fit_collection"):
+                    all_names = list(scoped_val.keys())
+                elif in_var.kind == "table":
+                    df_src: pd.DataFrame = scoped_val
+                    all_names = [str(v) for v in df_src["run_name"].tolist()] if "run_name" in df_src.columns else [f"row_{i}" for i in range(len(df_src))]
+                else:
+                    raise ValueError(f"Split Runs cannot split input of type '{in_var.kind}'.")
+
+                matched_names, excluded_names = _match_split_run_names(all_names, p)
+                if not matched_names:
+                    raise ValueError("Split Runs matched 0 runs — adjust pattern, selection, or invert toggle.")
+
+                def _slice_by_names(names_sel: list[str]) -> Any:
+                    if in_var.kind == "runs":
+                        return pl.RunCollection({rn: scoped_val[rn] for rn in names_sel if rn in scoped_val})
+                    if in_var.kind == "features":
+                        return pl.FeatureCollection({rn: scoped_val[rn] for rn in names_sel if rn in scoped_val})
+                    if in_var.kind in ("average_waveforms", "fit_collection"):
+                        return {rn: scoped_val[rn] for rn in names_sel if rn in scoped_val}
+                    df_in: pd.DataFrame = scoped_val
+                    if "run_name" in df_in.columns:
+                        return df_in[df_in["run_name"].astype(str).isin(set(names_sel))].reset_index(drop=True)
+                    keep_idx = [int(n.split("_", 1)[1]) for n in names_sel if n.startswith("row_")]
+                    return df_in.iloc[keep_idx].reset_index(drop=True)
+
+                out_matched = _slice_by_names(matched_names)
+                produced_var = _store_var(session, tab, blk, in_var.kind, out_matched, metadata=dict(in_var.metadata))
+                if in_var.kind == "runs" and produced_var is not None:
+                    latest_runs = out_matched
+                    latest_runs_ver = produced_var.version_id
+                elif in_var.kind == "features":
+                    latest_features = out_matched
+
+                excl_note = ""
+                if bool(p.get("emit_excluded", False)):
+                    raw_ex = str(p.get("excluded_var") or "").strip()
+                    excl_vname = slugify_identifier(raw_ex, default="") if raw_ex else f"{blk.output_var}_excluded"
+                    if excluded_names:
+                        out_excl = _slice_by_names(excluded_names)
+                        ev = build_tab_variable(
+                            name=excl_vname,
+                            kind=in_var.kind,
+                            value=out_excl,
+                            producer_tab_id=tab_id,
+                            producer_block_id=blk.block_id,
+                            pinned=blk.pin_output,
+                            version_id=session.next_var_version(),
+                            metadata=dict(in_var.metadata),
+                        )
+                        tab.variables[excl_vname] = ev
+                        if blk.pin_output:
+                            session.shared_artifacts[excl_vname] = ev
+                        extra_vars.append(ev)
+                        excl_note = f" | excluded ({len(excluded_names)}) → `{excl_vname}`"
+                    else:
+                        excl_note = " | 0 excluded"
+
+                mode_tag = "Manual" if p.get("select_mode") == "manual" else f"Pattern `{p.get('pattern') or '*'}`"
+                inv_tag = " (inverted)" if p.get("invert") else ""
+                blk.last_summary = f"Selected {len(matched_names)}/{len(all_names)} runs"
                 blk.last_operation_desc = (
-                    f"[{scope_label}] Extracted {', '.join(first_cols[:5])}{'…' if len(first_cols) > 5 else ''} "
-                    f"using peak [{ps:.1f}, {pe:.1f}] ns and gate [{gs:.1f}, {ge:.1f}] ns."
+                    f"{mode_tag}{inv_tag}: kept {len(matched_names)}/{len(all_names)} → `{blk.output_var}`{excl_note}."
                 )
-                produced_var = _store_var(session, tab, blk, "features", out_feats)
+                tab.resolved_scopes[blk.block_id] = (f"SPLIT ({len(matched_names)}/{len(all_names)})", matched_names)
                 tab.block_results[blk.block_id] = BlockExecutionResult(
-                    picker_figure=picker_fig, picker_shape_bindings=picker_bindings, metadata={"input_kind": "runs"}
+                    metadata={"input_kind": in_var.kind, "matched_names": matched_names, "excluded_names": excluded_names}
                 )
+
+            elif btype == "merge_runs":
+                in_runs_m: pl.RunCollection = scoped_val
+                all_in_names = list(in_runs_m.names)
+                chosen_src = [rn for rn in (p.get("source_runs") or []) if rn in in_runs_m]
+                if len(chosen_src) == 0:
+                    produced_var = _store_var(session, tab, blk, "runs", in_runs_m)
+                    if produced_var is not None:
+                        latest_runs = in_runs_m
+                        latest_runs_ver = produced_var.version_id
+                    blk.last_summary = "Select 2+ runs to merge"
+                    blk.last_operation_desc = "Pick 2 or more runs in Settings → Runs to merge, then click Apply Settings."
+                    tab.resolved_scopes[blk.block_id] = (f"BATCH ({len(all_in_names)} runs)", all_in_names)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": "runs", "source_runs": []})
+                else:
+                    if len(chosen_src) < 2:
+                        raise ValueError("Merge Runs requires at least 2 runs selected.")
+                    merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
+                    replace_orig = bool(p.get("replace_originals", False))
+                    save_npz = bool(p.get("save_npz", False))
+                    emit_standalone = bool(p.get("emit_standalone_var", False))
+
+                    merged_ds = pl.merge_datasets(
+                        [in_runs_m[rn] for rn in chosen_src],
+                        run_name=merged_name,
+                        active_only=True,
+                    )
+                    src_set = set(chosen_src)
+                    out_runs_m = pl.RunCollection()
+                    inserted_merged = False
+                    for rn, ds in in_runs_m.items():
+                        if replace_orig and rn in src_set:
+                            if not inserted_merged:
+                                out_runs_m.add(merged_ds, name=merged_name)
+                                inserted_merged = True
+                            continue
+                        if rn == merged_name:
+                            continue
+                        out_runs_m.add(ds, name=rn)
+                    if not inserted_merged:
+                        out_runs_m.add(merged_ds, name=merged_name)
+
+                    session.ensure_derived_run_metadata(merged_name, chosen_src)
+
+                    npz_note = ""
+                    saved_npz_str = ""
+                    if save_npz:
+                        safe_mname = merged_name.replace("/", "_")
+                        primary_dir = Path(session.processed_dir).expanduser()
+                        out_npz = primary_dir / f"{safe_mname}.npz"
+                        try:
+                            saved_p = pl.save_dataset_cache(merged_ds, out_npz)
+                        except OSError:
+                            fb_dir = Path.home() / ".cache" / "pulselab" / "npz" / "merged"
+                            saved_p = pl.save_dataset_cache(merged_ds, fb_dir / f"{safe_mname}.npz")
+                        saved_npz_str = str(saved_p)
+                        npz_note = f" | saved .npz → `{saved_p.name}`"
+
+                    produced_var = _store_var(session, tab, blk, "runs", out_runs_m)
+                    if produced_var is not None:
+                        latest_runs = out_runs_m
+                        latest_runs_ver = produced_var.version_id
+
+                    standalone_note = ""
+                    standalone_vname = ""
+                    if emit_standalone:
+                        raw_sv = str(p.get("standalone_var") or "").strip()
+                        standalone_vname = (
+                            slugify_identifier(raw_sv, default="")
+                            if raw_sv
+                            else slugify_identifier(merged_name, default="merged_run")
+                        )
+                        if standalone_vname == blk.output_var:
+                            standalone_vname = f"{standalone_vname}_single"
+                        solo_col = pl.RunCollection({merged_name: merged_ds})
+                        ev = build_tab_variable(
+                            name=standalone_vname,
+                            kind="runs",
+                            value=solo_col,
+                            producer_tab_id=tab_id,
+                            producer_block_id=blk.block_id,
+                            pinned=blk.pin_output,
+                            version_id=session.next_var_version(),
+                        )
+                        tab.variables[standalone_vname] = ev
+                        if blk.pin_output:
+                            session.shared_artifacts[standalone_vname] = ev
+                        extra_vars.append(ev)
+                        standalone_note = f" | exported var `{standalone_vname}`"
+
+                    rep_txt = "replaced originals" if replace_orig else "added to collection"
+                    blk.last_summary = f"Merged {len(chosen_src)} → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                    blk.last_operation_desc = (
+                        f"Merged {len(chosen_src)} runs ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
+                        f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
+                        f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                    )
+                    tab.resolved_scopes[blk.block_id] = (f"MERGE ({len(chosen_src)}→1)", out_runs_m.names)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        metadata={
+                            "input_kind": "runs",
+                            "merged_run_name": merged_name,
+                            "source_runs": chosen_src,
+                            "npz_path": saved_npz_str,
+                            "standalone_var": standalone_vname,
+                        }
+                    )
 
             elif btype == "visual_cut":
                 cmode = resolve_visual_cut_mode(in_var.kind, p.get("cut_mode"))
@@ -2808,7 +3264,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     height=380,
                     dragmode="select" if not bindings else "zoom",
                     selections=[],
-                    uirevision=f"{tab_id}:{blk.block_id}:{tab.selection_reset_seq}",
+                    uirevision=f"{tab_id}:{blk.block_id}:{in_var.version_id}:{t_unit}:{tab.selection_reset_seq}",
                 )
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     figure=fig,
@@ -2847,7 +3303,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     height=380,
                     margin={"l": 55, "r": 20, "t": 55, "b": 48},
                     selections=[],
-                    uirevision=f"{tab_id}:{blk.block_id}:{tab.selection_reset_seq}",
+                    uirevision=f"{tab_id}:{blk.block_id}:{in_var.version_id}:{col}:{dmode}:{tab.selection_reset_seq}",
                 )
                 blk.last_summary = f"{dmode}: {col}"
                 tab.block_results[blk.block_id] = BlockExecutionResult(
@@ -2876,7 +3332,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     height=380,
                     margin={"l": 60, "r": 20, "t": 55, "b": 48},
                     selections=[],
-                    uirevision=f"{tab_id}:{blk.block_id}:{tab.selection_reset_seq}",
+                    uirevision=f"{tab_id}:{blk.block_id}:{in_var.version_id}:{xc}:{yc}:{tab.selection_reset_seq}",
                 )
                 blk.last_summary = f"{yc} vs {xc}"
                 tab.block_results[blk.block_id] = BlockExecutionResult(
@@ -2936,16 +3392,19 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     y_arr = df_src[yc].to_numpy(dtype=np.float64)
                     sig_arr = df_src[ec].to_numpy(dtype=np.float64) if (ec and ec in df_src.columns) else None
                     fr_rng = (min(fmin_global, fmax_global), max(fmin_global, fmax_global)) if (fmin_global is not None and fmax_global is not None) else None
+                    col_labels = in_var.metadata.get("column_labels") if isinstance(in_var.metadata, dict) else None
+                    x_lbl = pretty_axis_label(xc, col_labels)
+                    y_lbl = pretty_axis_label(yc, col_labels)
                     fit_res = _fit_1d_arrays(x_arr, y_arr, sig_arr, p, fit_range=fr_rng)
                     fig = pl.plot_xy_fit(
-                        x_arr, y_arr, fit_result=fit_res, y_err=sig_arr, x_label=xc, y_label=yc, series_name=in_var.name
+                        x_arr, y_arr, fit_result=fit_res, y_err=sig_arr, x_label=x_lbl, y_label=y_lbl, series_name=in_var.name
                     )
                     line_lo, line_hi = fr_rng if fr_rng is not None else fit_res.fit_range
                     fit_bindings = _attach_fit_range_lines(
                         fig, blk, line_lo, line_hi, disp_scale=1.0, pending=tab.pending_edits.get(blk.block_id)
                     )
                     summary_txt = fit_res.summary_text()
-                    blk.last_summary = f"{model_choice} on {yc} vs {xc} (R²={fit_res.r_squared:.4f})"
+                    blk.last_summary = f"{model_choice} on {y_lbl} vs {x_lbl} ({_fit_gof_tag(fit_res)})"
                     produced_var = _store_var(session, tab, blk, "fit", fit_res, metadata={"run_name": f"{yc}_vs_{xc}"})
                     fit_table_head = produced_var.table_head if produced_var else []
                     fit_table_rows = produced_var.table_rows if produced_var else []
@@ -2954,6 +3413,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     fc_in: pl.FeatureCollection = scoped_val
                     xc = p.get("x_column") or "peak_amplitude_v"
                     yc = p.get("y_column") or "area_vs"
+                    x_lbl = pretty_axis_label(xc)
+                    y_lbl = pretty_axis_label(yc)
                     fits_map: dict[str, pl.FitResult] = {}
                     xy_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                     for rn, ft in fc_in.items():
@@ -2965,18 +3426,18 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     if len(fits_map) == 1:
                         rn0 = next(iter(fits_map))
                         fr0 = fits_map[rn0]
-                        fig = pl.plot_xy_fit(xy_map[rn0][0], xy_map[rn0][1], fit_result=fr0, x_label=xc, y_label=yc, series_name=rn0)
+                        fig = pl.plot_xy_fit(xy_map[rn0][0], xy_map[rn0][1], fit_result=fr0, x_label=x_lbl, y_label=y_lbl, series_name=rn0)
                         edit_rn = rn0 if per_run else ""
                         rng0 = _range_for_run(rn0) or fr0.fit_range
                         fit_bindings = _attach_fit_range_lines(fig, blk, rng0[0], rng0[1], per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id))
                         summary_txt = fr0.summary_text()
                         produced_var = _store_var(session, tab, blk, "fit", fr0, metadata={"run_name": rn0})
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
-                        blk.last_summary = f"{model_choice} ({rn0}, R²={fr0.r_squared:.4f})"
+                        blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
                     else:
                         insp = p.get("inspect_run") if p.get("inspect_run") in fits_map else next(iter(fits_map))
                         if display_mode == "single":
-                            fig = pl.plot_xy_fit(xy_map[insp][0], xy_map[insp][1], fit_result=fits_map[insp], x_label=xc, y_label=yc, series_name=insp)
+                            fig = pl.plot_xy_fit(xy_map[insp][0], xy_map[insp][1], fit_result=fits_map[insp], x_label=x_lbl, y_label=y_lbl, series_name=insp)
                         else:
                             fig = pl.plot_multi_run_scatter(fc_in, x_column=xc, y_column=yc)
                             for rn, fr in fits_map.items():
@@ -2993,11 +3454,30 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     fc_in = scoped_val
                     col = p.get("metric") or "area_vs"
                     n_bins = max(10, int(p.get("bins") or 120))
-                    hists_map = {rn: pl.compute_feature_histogram(fc_in[rn], col, bins=n_bins) for rn in fc_in.names}
+                    rebin_to_fit = bool(p.get("rebin_to_fit_range", True))
+                    hists_map: dict[str, pl.HistogramResult] = {}
                     fits_map = {}
-                    for rn, h in hists_map.items():
+                    for rn in fc_in.names:
+                        fr_run = _range_for_run(rn, is_time_ns=False)
+                        val_range: tuple[float, float] | None = None
+                        if rebin_to_fit and fr_run is not None:
+                            lo_f, hi_f = fr_run
+                            span_f = max(hi_f - lo_f, 1e-15)
+                            pad_f = 0.05 * span_f
+                            raw_col = fc_in[rn].column(col, active_only=True)
+                            fin_col = raw_col[np.isfinite(raw_col)]
+                            if len(fin_col) > 0:
+                                d_lo, d_hi = float(np.min(fin_col)), float(np.max(fin_col))
+                                val_range = (
+                                    min(lo_f, max(d_lo, lo_f - pad_f)),
+                                    max(hi_f, min(d_hi, hi_f + pad_f)),
+                                )
+                            else:
+                                val_range = (lo_f - pad_f, hi_f + pad_f)
+                        h = pl.compute_feature_histogram(fc_in[rn], col, bins=n_bins, value_range=val_range)
+                        hists_map[rn] = h
                         fits_map[rn] = _fit_1d_arrays(
-                            h.bin_centers, h.counts, h.uncertainties, p, fit_range=_range_for_run(rn, is_time_ns=False), histogram=h
+                            h.bin_centers, h.counts, h.uncertainties, p, fit_range=fr_run, histogram=h
                         )
 
                     if len(fits_map) == 1:
@@ -3010,7 +3490,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         summary_txt = fr0.summary_text()
                         produced_var = _store_var(session, tab, blk, "fit", fr0, metadata={"run_name": rn0, "metric": col})
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
-                        blk.last_summary = f"{model_choice} ({rn0}, R²={fr0.r_squared:.4f})"
+                        blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
                     else:
                         insp = p.get("inspect_run") if p.get("inspect_run") in fits_map else next(iter(fits_map))
                         if display_mode == "single":
@@ -3019,7 +3499,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             fig = pl.plot_multi_run_histograms(hists_map, normalize_area=False)
                             for rn, fr in fits_map.items():
                                 fig.add_trace(
-                                    go.Scatter(x=fr.x_curve, y=fr.y_curve, mode="lines", name=f"Fit {rn} (R²={fr.r_squared:.3f})", line={"width": 2.4, "dash": "dash"})
+                                    go.Scatter(x=fr.x_curve, y=fr.y_curve, mode="lines", name=f"Fit {rn} ({_fit_gof_tag(fr)})", line={"width": 2.4, "dash": "dash"})
                                 )
                         edit_rn = (p.get("active_edit_run") if p.get("active_edit_run") in fits_map else insp) if per_run else ""
                         rng_e = _range_for_run(edit_rn or insp) or fits_map[edit_rn or insp].fit_range
@@ -3053,7 +3533,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         summary_txt = fr0.summary_text()
                         produced_var = _store_var(session, tab, blk, "fit", fr0, metadata={"run_name": rn0})
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
-                        blk.last_summary = f"{model_choice} ({rn0}, R²={fr0.r_squared:.4f})"
+                        blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
                     else:
                         insp = p.get("inspect_run") if p.get("inspect_run") in fits_map else next(iter(fits_map))
                         if display_mode == "single":
@@ -3077,7 +3557,10 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     height=380,
                     margin={"l": 55, "r": 20, "t": 55, "b": 65},
                     selections=[],
-                    uirevision=f"{tab_id}:{blk.block_id}:{tab.selection_reset_seq}",
+                    uirevision=(
+                        f"{tab_id}:{blk.block_id}:{in_var.version_id}:{p.get('metric')}:{p.get('rebin_to_fit_range', True)}:"
+                        f"{fmin_global}:{fmax_global}:{tab.selection_reset_seq}"
+                    ),
                 )
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     figure=fig,
@@ -3171,11 +3654,18 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
             blk.cache_output_var = produced_var
             blk.cache_extra_vars = extra_vars
             blk.cache_scope = tab.resolved_scopes.get(blk.block_id)
-            blk.cache_result = None if blk.has_range_picker else tab.block_results.get(blk.block_id)
+            cur_res = tab.block_results.get(blk.block_id)
+            blk.cache_result = (
+                BlockExecutionResult(table_head=list(cur_res.table_head), table_rows=list(cur_res.table_rows), metadata=dict(cur_res.metadata))
+                if (blk.has_range_picker and cur_res is not None)
+                else cur_res
+            )
             blk.cache_summary = blk.last_summary
             blk.cache_op_desc = blk.last_operation_desc
 
         except Exception as exc:
+            if btype == "compute_fn":
+                session.clear_compute_metadata_overlay(tab_id, blk.block_id)
             blk.invalidate_cache()
             blk.last_error = str(exc)
             blk.last_summary = f"Error: {exc}"

@@ -1,6 +1,6 @@
 """Public exports for pulselab data models."""
 
-from pulselab.models.dataset import RunCollection, WaveformDataset
+from pulselab.models.dataset import RunCollection, WaveformDataset, merge_datasets
 from pulselab.models.features import FeatureCollection, PulseFeatures
 from pulselab.models.metadata import AcquisitionMetadata
 from pulselab.models.results import (
@@ -22,4 +22,5 @@ __all__ = [
     "RunCollection",
     "SingleCellCalibration",
     "WaveformDataset",
+    "merge_datasets",
 ]

@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import curve_fit
+from scipy.special import gammaincc
 
 from pulselab.analysis.histograms import detect_histogram_peaks
 from pulselab.models.results import AverageWaveform, FitResult, HistogramResult
@@ -255,9 +256,11 @@ def fit_function(
     if sigma_fit is not None:
         chi2: float | None = float(np.sum((residuals / sigma_fit) ** 2))
         reduced_chi2: float | None = chi2 / ndf
+        p_value: float | None = float(gammaincc(0.5 * ndf, 0.5 * chi2)) if (np.isfinite(chi2) and chi2 >= 0.0) else None
     else:
         chi2 = None
         reduced_chi2 = None
+        p_value = None
 
     ss_res = float(np.sum(residuals**2))
     ss_tot = float(np.sum((y_fit - np.mean(y_fit)) ** 2))
@@ -290,6 +293,7 @@ def fit_function(
         reduced_chi2=reduced_chi2,
         r_squared=r_squared,
         fit_range=resolved_range,
+        p_value=p_value,
         callable_model=model_fn,
     )
 
@@ -446,8 +450,30 @@ def fit_multi_gaussian_peaks(
 ) -> FitResult:
     """Fit multiple Gaussian peaks simultaneously (ideal for SiPM single-cell finger spectra)."""
     if peak_centers is None:
+        if fit_range is not None:
+            lo_r, hi_r = sorted((float(fit_range[0]), float(fit_range[1])))
+            in_rng = np.flatnonzero((histogram.bin_centers >= lo_r) & (histogram.bin_centers <= hi_r))
+            if len(in_rng) < 3:
+                raise ValueError("Fit range contains fewer than 3 histogram bins.")
+            i0, i1 = int(in_rng[0]), int(in_rng[-1]) + 1
+            search_hist = HistogramResult(
+                run_name=histogram.run_name,
+                variable_name=histogram.variable_name,
+                unit=histogram.unit,
+                bin_edges=histogram.bin_edges[i0 : i1 + 1],
+                bin_centers=histogram.bin_centers[i0:i1],
+                counts=histogram.counts[i0:i1],
+                uncertainties=histogram.uncertainties[i0:i1],
+                num_entries=int(np.sum(histogram.counts[i0:i1])),
+                underflow=histogram.underflow,
+                overflow=histogram.overflow,
+                is_density=histogram.is_density,
+            )
+        else:
+            search_hist = histogram
+
         detected = detect_histogram_peaks(
-            histogram,
+            search_hist,
             prominence=prominence,
             distance_bins=distance_bins,
             max_peaks=num_peaks,

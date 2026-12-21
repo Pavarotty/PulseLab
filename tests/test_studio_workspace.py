@@ -22,9 +22,14 @@ from pulselab_studio import (
     build_multi_tab_export,
     create_app,
     execute_tab_pipeline,
+    load_project_bytes,
+    load_project_file,
     parse_line_drag,
     parse_metadata_from_run_name,
     parse_plot_box_selection,
+    reimport_project_data,
+    save_project_file,
+    serialize_session_to_project_bytes,
 )
 from pulselab_studio.layout import (
     list_immediate_subfolders,
@@ -35,6 +40,7 @@ from pulselab_studio.layout import (
     render_settings_status_bar,
     render_top_tab_strip,
     render_variables_inspector,
+    sort_table_rows,
 )
 from pulselab_studio.pipeline import compute_settings_status
 
@@ -1126,4 +1132,658 @@ def test_compute_block_pt1000_temperature_sync_ly_derived_feature_and_export() -
     assert "# [Compute]" in script
     assert "pt1000_to_c" in script
     assert "run_metadata.setdefault" in script
+    nbformat.validate(nb)
+
+
+# ---------------------------------------------------------------------------
+# 7. Studio v3.2 Tests: Scrollable Tables/Metadata, Fit p-value & X-Axis Labels,
+#    Multi-Input Extract Features, Split Runs, Collapse, Placeholder, Sort, & Compute Sync
+# ---------------------------------------------------------------------------
+
+
+def test_v32_fit_pvalue_axis_labels_and_zero_scrollarea() -> None:
+    session = StudioSession(session_id="v32-fit-scroll")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    session.set_tab_runs(tab.tab_id, ["CTC_50.0V_1000Ohm", "CTC_51.0V_1050Ohm", "CTC_52.0V_1100Ohm"])
+    session.add_metadata_column("temperature_c")
+    session.set_run_metadata_value("CTC_50.0V_1000Ohm", "temperature_c", "0")
+    session.set_run_metadata_value("CTC_51.0V_1050Ohm", "temperature_c", "10")
+    session.set_run_metadata_value("CTC_52.0V_1100Ohm", "temperature_c", "20")
+
+    session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    fit_hist = session.add_block(
+        tab.tab_id,
+        "curve_fit",
+        input_var="feats",
+        output_var="fit_area",
+        params={"metric": "area_vs", "model_choice": "gaussian"},
+    )
+    out_trend = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="trend_t",
+        params={
+            "output_mode": "trend",
+            "source_vars": ["fit_area"],
+            "x_source": "meta:temperature_c",
+            "y_series": ["fit_area::mean"],
+        },
+    )
+    fit_trend = session.add_block(
+        tab.tab_id,
+        "curve_fit",
+        input_var="trend_t",
+        output_var="fit_lin",
+        params={"x_column": "x", "y_column": "mean", "model_choice": "linear", "use_errors": True},
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+
+    # 1. p-value is computed rigorously on weighted fits & replaces R² in Studio tables
+    fr_lin: pl.FitResult = tab.variables["fit_lin"].value
+    assert fr_lin.p_value is not None and 0.0 <= fr_lin.p_value <= 1.0
+    assert "p-value =" in fr_lin.summary_text()
+    assert "p-value" in tab.block_results[fit_hist.block_id].table_head
+    assert "R²" not in tab.block_results[fit_hist.block_id].table_head
+    assert any(row[0] == "p-value" for row in tab.block_results[fit_trend.block_id].table_rows)
+    assert not any(row[0] == "R²" for row in tab.block_results[fit_trend.block_id].table_rows)
+
+    # 2. Fit Function XY plot X-axis label is meaningful ("Temperature [°C]"), NEVER raw "x"!
+    trend_fit_fig = tab.block_results[fit_trend.block_id].figure
+    assert trend_fit_fig is not None
+    assert trend_fit_fig.layout.xaxis.title.text == "Temperature [°C]"
+    assert trend_fit_fig.layout.xaxis.title.text != "x"
+    assert out_trend.last_error is None
+
+    # 3. ZERO broken dmc.ScrollArea components anywhere across app, Data/Metadata, Canvas, or Variables!
+    app = create_app()
+    for comp in [
+        app.layout,
+        render_loaded_data_panel(session, tab),
+        render_center_canvas(tab),
+        render_variables_inspector(session, tab),
+    ]:
+        serialized = json.dumps(_to_json_tree(comp))
+        assert '"type": "ScrollArea"' not in serialized
+
+
+def test_v32_extract_features_multi_input_and_split_runs() -> None:
+    session = StudioSession(session_id="v32-ef-split")
+    rng = np.random.default_rng(55)
+    dt = 8e-10
+    t = -145.6e-9 + np.arange(350, dtype=np.float64) * dt
+    pulse = np.where(t >= 0.0, np.exp(-t / 35e-9) - np.exp(-t / 4e-9), 0.0)
+    pulse /= np.max(pulse)
+
+    for rn, amp in [
+        ("2026-12-17_CTC_PT802_50.1V_241Am", 0.25),
+        ("2026-12-17_CTC_PT802_50.1V_241Am_SC", 0.02),
+        ("2026-12-17_CTC_PT1003_52.9V_241Am", 0.18),
+        ("2026-12-17_CTC_PT1003_52.9V_241Am_SC", 0.025),
+    ]:
+        wfms = (amp * pulse[None, :] + rng.normal(0.0, 0.001, size=(25, len(t)))).astype(np.float32)
+        meta = pl.AcquisitionMetadata(dt, len(t), 25, float(t[0]), float(t[-1] + dt), 50.0)
+        session.raw_runs.add(pl.WaveformDataset(rn, t, wfms, meta), name=rn)
+    session.raw_version += 1
+    session.auto_parse_run_metadata()
+
+    tab = session.active_tab
+    # 1. Split Runs: separate SC runs from normal runs with emit_excluded=True!
+    split = session.add_block(
+        tab.tab_id,
+        "split_runs",
+        output_var="sc_runs",
+        params={"select_mode": "pattern", "pattern": "*_SC*", "emit_excluded": True, "excluded_var": "peak_runs"},
+    )
+    # 2. Average Waveforms on peak_runs -> Extract Features on AverageWaveforms!
+    avg = session.add_block(tab.tab_id, "compute_average_waveform", input_var="peak_runs", output_var="peak_avgs")
+    ef_avg = session.add_block(
+        tab.tab_id,
+        "extract_features",
+        input_var="peak_avgs",
+        output_var="avg_feats_tbl",
+        params={"peak_start_ns": -10.0, "peak_end_ns": 80.0, "gate_start_ns": -10.0, "gate_end_ns": 150.0, "include_timing": True},
+    )
+    ef_avg.show_inline_picker = True
+    # 3. Extract Features on runs -> Extract Features summary stats on FeatureCollection!
+    ef_runs = session.add_block(tab.tab_id, "extract_features", input_var="peak_runs", output_var="peak_feats")
+    ef_sum = session.add_block(tab.tab_id, "extract_features", input_var="peak_feats", output_var="feat_stats")
+    # 4. Batch Fit -> Extract Features parameter table on FitCollection!
+    fit_p = session.add_block(
+        tab.tab_id, "curve_fit", input_var="peak_feats", output_var="peak_fits", params={"metric": "area_vs", "model_choice": "gaussian"}
+    )
+    ef_fit = session.add_block(tab.tab_id, "extract_features", input_var="peak_fits", output_var="fit_params_tbl")
+
+    execute_tab_pipeline(session, tab.tab_id)
+
+    for b in (split, avg, ef_avg, ef_runs, ef_sum, fit_p, ef_fit):
+        assert b.last_error is None, f"{b.block_type} failed: {b.last_error}"
+
+    # Verify Split Runs outputs
+    assert sorted(tab.variables["sc_runs"].value.names) == [
+        "2026-12-17_CTC_PT1003_52.9V_241Am_SC",
+        "2026-12-17_CTC_PT802_50.1V_241Am_SC",
+    ]
+    assert sorted(tab.variables["peak_runs"].value.names) == [
+        "2026-12-17_CTC_PT1003_52.9V_241Am",
+        "2026-12-17_CTC_PT802_50.1V_241Am",
+    ]
+
+    # Verify Extract Features on AverageWaveforms produces table with SEM uncertainties + inline picker!
+    assert tab.variables["avg_feats_tbl"].kind == "table"
+    df_avg = tab.variables["avg_feats_tbl"].value
+    for col in ("peak_amplitude_v", "peak_amplitude_v_err", "area_vs", "area_vs_err", "charge_c", "rise_time_s", "fwhm_s"):
+        assert col in df_avg.columns
+    assert np.isclose(df_avg.loc[df_avg["run_name"].str.contains("PT802"), "peak_amplitude_v"].iloc[0], 0.25, rtol=0.05)
+    assert tab.block_results[ef_avg.block_id].picker_figure is not None
+    assert len(tab.block_results[ef_avg.block_id].table_rows) == 2
+
+    # Verify Extract Features on FeatureCollection & FitCollection produce clean tables!
+    assert tab.variables["feat_stats"].kind == "table"
+    assert "area_vs_mean" in tab.variables["feat_stats"].value.columns
+    assert tab.variables["fit_params_tbl"].kind == "table"
+    assert "p_value" in tab.variables["fit_params_tbl"].value.columns
+
+    # Manual Split Runs mode + invert
+    split_man = session.add_block(
+        tab.tab_id,
+        "split_runs",
+        input_var="peak_feats",
+        output_var="one_feat",
+        params={"select_mode": "manual", "selected_names": ["2026-12-17_CTC_PT802_50.1V_241Am"], "invert": True},
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert split_man.last_error is None
+    assert tab.variables["one_feat"].value.names == ["2026-12-17_CTC_PT1003_52.9V_241Am"]
+
+    # Export compiles & validates cleanly!
+    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Split & Multi-Input Extract")
+    compile(script, "<v32_split_ef_export>", "exec")
+    assert "pl.extract_average_waveform_features" in script
+    assert "# [Split Runs" in script
+    nbformat.validate(nb)
+
+
+def test_v32_collapsible_cells_note_placeholder_and_sortable_tables() -> None:
+    session = StudioSession(session_id="v32-ux-test")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+
+    # 1. Section / Note starts with empty text (placeholder ONLY in Settings, never pre-filled!)
+    note = session.add_block(tab.tab_id, "section_note")
+    assert note.params["text"] == ""
+    tab.selected_block_id = note.block_id
+    note_insp = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert '"placeholder": "Add notes, physical assumptions, or section headers here."' in note_insp
+
+    # 2. Collapsible cells: plots/notes collapse cleanly, picker-only cells do NOT duplicate chevron
+    bl = session.add_block(tab.tab_id, "baseline_subtraction")
+    wview = session.add_block(tab.tab_id, "waveform_view")
+    execute_tab_pipeline(session, tab.tab_id)
+
+    expanded_str = json.dumps(_to_json_tree(render_center_canvas(tab)), sort_keys=True)
+    assert f'"block_id": "{wview.block_id}", "type": "btn-card-collapse"' in expanded_str
+    assert f'"block_id": "{bl.block_id}", "type": "btn-card-collapse"' not in expanded_str
+    assert '"type": "canvas-graph"' in expanded_str
+
+    session.toggle_block_collapsed(tab.tab_id, wview.block_id)
+    assert wview.collapsed is True
+    collapsed_str = json.dumps(_to_json_tree(render_center_canvas(tab)), sort_keys=True)
+    assert '"type": "canvas-graph"' not in collapsed_str
+
+    # 3. Physics-aware numeric & natural sorting across ALL tables
+    sample_rows = [
+        ["2026-12-16_CTC_PT1001", "4.996e-08 ± 2.22e-11", "10.0"],
+        ["2026-12-17_CTC_PT802", "1.200e-07 ± 5.10e-11", "-60.27"],
+        ["2026-12-16_CTC_PT960", "—", "9.5"],
+        ["2026-12-16_CTC_PT961", "2.100e-08 ± 1.00e-11", "—"],
+    ]
+    # Sort col 1 ascending: 2.1e-8 < 4.996e-8 < 1.2e-7, missing "—" sinks to bottom!
+    s_asc = sort_table_rows(sample_rows, 1, sort_asc=True)
+    assert [r[0] for r in s_asc] == [
+        "2026-12-16_CTC_PT961",
+        "2026-12-16_CTC_PT1001",
+        "2026-12-17_CTC_PT802",
+        "2026-12-16_CTC_PT960",
+    ]
+    # Sort col 1 descending: 1.2e-7 > 4.996e-8 > 2.1e-8, missing "—" STILL sinks to bottom!
+    s_desc = sort_table_rows(sample_rows, 1, sort_asc=False)
+    assert [r[0] for r in s_desc] == [
+        "2026-12-17_CTC_PT802",
+        "2026-12-16_CTC_PT1001",
+        "2026-12-16_CTC_PT961",
+        "2026-12-16_CTC_PT960",
+    ]
+    # Sort col 2 ascending: -60.27 < 9.5 < 10.0 (numeric, NOT lexicographic!)
+    s_temp = sort_table_rows(sample_rows, 2, sort_asc=True)
+    assert [r[2] for r in s_temp] == ["-60.27", "9.5", "10.0", "—"]
+
+    # Sort col 0 naturally: PT960 < PT961 < PT1001
+    s_nat = sort_table_rows(sample_rows, 0, sort_asc=True)
+    assert [r[0] for r in s_nat] == [
+        "2026-12-16_CTC_PT960",
+        "2026-12-16_CTC_PT961",
+        "2026-12-16_CTC_PT1001",
+        "2026-12-17_CTC_PT802",
+    ]
+
+
+def test_v32_compute_unique_output_and_metadata_sync_edge_cases() -> None:
+    session = StudioSession(session_id="v32-compute-sync")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    orig_r = session.run_metadata["CTC_50.0V_1000Ohm"]["resistance_ohm"]
+
+    # 1. Compute 1 creates `temperature_c` with sync ON
+    c1 = session.add_block(
+        tab.tab_id,
+        "compute_fn",
+        output_var="temps",
+        params={
+            "sync_to_metadata": True,
+            "code": "df = meta.copy()\ndf['temperature_c'] = (df['resistance_ohm'] - 1000.0) / 3.85\nresult = df\n",
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert c1.last_error is None
+    assert "temperature_c" in session.run_metadata_columns
+    assert "temperature_c" in tab.variables["temps"].value.columns
+
+    # 2. Reproduces Screenshot 3: rename temperature_c -> temperature_d -> temperature_e
+    #    Old column names MUST vanish from BOTH output table AND run_metadata!
+    c1.params["code"] = "df = meta.copy()\ndf['temperature_d'] = (df['resistance_ohm'] - 1000.0) / 3.85\nresult = df\n"
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_d" in session.run_metadata_columns
+    assert "temperature_c" not in session.run_metadata_columns
+    assert "temperature_c" not in tab.variables["temps"].value.columns
+
+    c1.params["code"] = "df = meta.copy()\ndf['temperature_e'] = (df['resistance_ohm'] - 1000.0) / 3.85\nresult = df\n"
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_e" in session.run_metadata_columns
+    assert "temperature_c" not in session.run_metadata_columns
+    assert "temperature_d" not in session.run_metadata_columns
+    assert "temperature_d" not in tab.variables["temps"].value.columns
+
+    # 3. Toggle sync OFF -> removed from run_metadata, while Compute output table STILL holds temperature_e!
+    c1.params["sync_to_metadata"] = False
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_e" not in session.run_metadata_columns
+    assert "temperature_e" not in session.run_metadata.get("CTC_50.0V_1000Ohm", {})
+    assert "temperature_e" in tab.variables["temps"].value.columns
+
+    # 4. Toggle sync ON again + chained Compute 2 adding temperature_k
+    c1.params["sync_to_metadata"] = True
+    c2 = session.add_block(
+        tab.tab_id,
+        "compute_fn",
+        output_var="temps_k",
+        params={
+            "sync_to_metadata": True,
+            "code": "df = meta.copy()\ndf['temperature_k'] = df['temperature_e'] + 273.15\nresult = df\n",
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert c2.last_error is None
+    assert "temperature_e" in session.run_metadata_columns
+    assert "temperature_k" in session.run_metadata_columns
+
+    # 5. Disable Compute 2 -> removes ONLY temperature_k, preserves Compute 1's temperature_e; re-enable restores it!
+    session.toggle_block(tab.tab_id, c2.block_id)
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_e" in session.run_metadata_columns
+    assert "temperature_k" not in session.run_metadata_columns
+
+    session.toggle_block(tab.tab_id, c2.block_id)
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_k" in session.run_metadata_columns
+
+    # 6. Modifying an existing base column and turning sync OFF cleanly restores original base value!
+    c3 = session.add_block(
+        tab.tab_id,
+        "compute_fn",
+        output_var="r_shift",
+        params={
+            "sync_to_metadata": True,
+            "code": "df = meta.copy()\ndf['resistance_ohm'] = df['resistance_ohm'] + 10.0\nresult = df\n",
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert np.isclose(session.run_metadata["CTC_50.0V_1000Ohm"]["resistance_ohm"], orig_r + 10.0)
+    c3.params["sync_to_metadata"] = False
+    execute_tab_pipeline(session, tab.tab_id)
+    assert np.isclose(session.run_metadata["CTC_50.0V_1000Ohm"]["resistance_ohm"], orig_r)
+
+    # 7. Rename Compute output_var replaces variable uniquely (no duplicate in variables or shared_artifacts)
+    c1.pin_output = True
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temps" in session.shared_artifacts
+    assert session.rename_block_output_var(tab.tab_id, c1.block_id, "temps_renamed")
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temps" not in tab.variables and "temps" not in session.shared_artifacts
+    assert "temps_renamed" in tab.variables and "temps_renamed" in session.shared_artifacts
+
+    # 8. Delete Compute blocks -> removes all synced columns cleanly
+    session.remove_block(tab.tab_id, c2.block_id)
+    session.remove_block(tab.tab_id, c1.block_id)
+    execute_tab_pipeline(session, tab.tab_id)
+    assert "temperature_e" not in session.run_metadata_columns
+    assert "temperature_k" not in session.run_metadata_columns
+
+
+# ---------------------------------------------------------------------------
+# 8. Studio v3.3 Tests: .pulselab Project Save/Load + Previews, Per-Block Colab
+#    Export, Busy Indicator, Merge Runs Block, & Crop -> Fit Rebinning Bugfix
+# ---------------------------------------------------------------------------
+
+
+def test_v33_pulselab_project_save_load_previews_and_reimport(tmp_path: Path) -> None:
+    rng = np.random.default_rng(2026)
+    dt = 8e-10
+    t = -145.6e-9 + np.arange(350, dtype=np.float64) * dt
+    pulse = np.where(t >= 0.0, np.exp(-t / 35e-9) - np.exp(-t / 4e-9), 0.0)
+    pulse /= np.max(pulse)
+
+    data_dir = tmp_path / "runs"
+    data_dir.mkdir()
+    for rn, amp in [("2026-12-17_CTC_PT802_50.1V_241Am", 0.25), ("2026-12-17_CTC_PT1000_52.0V_241Am", 0.18)]:
+        wfms = (amp * pulse[None, :] + rng.normal(0.0, 0.001, size=(25, len(t)))).astype(np.float32)
+        _write_rs_pair(data_dir, rn, wfms)
+
+    session = StudioSession(session_id="proj-save-src")
+    session.processed_dir = str(tmp_path / "npz_cache")
+    session.load_folder(data_dir)
+    session.add_metadata_column("operator_note")
+    session.set_run_metadata_value("2026-12-17_CTC_PT802_50.1V_241Am", "operator_note", "cryo_ok")
+
+    tab1 = session.active_tab
+    session.rename_tab(tab1.tab_id, "Cleaning")
+    session.add_block(tab1.tab_id, "section_note", params={"title": "Prep", "text": "Baseline + features."})
+    session.add_block(tab1.tab_id, "baseline_subtraction", output_var="runs_bl")
+    session.add_block(tab1.tab_id, "extract_features", input_var="runs_bl", output_var="feats", pin_output=True)
+    hist1 = session.add_block(tab1.tab_id, "histogram_view", input_var="feats", params={"metric": "area_vs"})
+    execute_tab_pipeline(session, tab1.tab_id)
+
+    tab2 = session.create_tab(title="Fitting")
+    fit2 = session.add_block(tab2.tab_id, "curve_fit", input_var="feats", output_var="fit_area", params={"metric": "area_vs", "model_choice": "gaussian"})
+    execute_tab_pipeline(session, tab2.tab_id)
+    assert fit2.last_error is None
+
+    # 1. Save with previews & without previews -> compact gzipped .pulselab bytes!
+    proj_path = save_project_file(session, tmp_path / "my_work.pulselab", title="Thesis Save", include_previews=True)
+    assert proj_path.exists()
+    bytes_with = proj_path.read_bytes()
+    bytes_without = serialize_session_to_project_bytes(session, title="Thesis Save", include_previews=False)
+    assert bytes_with[:2] == b"\x1f\x8b"  # gzipped
+    assert len(bytes_with) < 120_000  # lightweight notebook previews!
+    assert len(bytes_without) < len(bytes_with)
+
+    # 2. Reopen into a fresh session -> structure, metadata, and previews restored intact!
+    restored = StudioSession(session_id="proj-reopened")
+    info = load_project_file(restored, proj_path)
+    assert info["title"] == "Thesis Save"
+    assert info["num_tabs"] == 2
+    assert info["has_previews"] is True
+    assert restored.needs_data_reimport is True
+    assert len(restored.raw_runs) == 0
+    assert restored.run_metadata["2026-12-17_CTC_PT802_50.1V_241Am"]["operator_note"] == "cryo_ok"
+
+    r_tab1 = restored.tabs[restored.tab_order[0]]
+    r_tab2 = restored.tabs[restored.tab_order[1]]
+    assert r_tab1.title == "Cleaning" and r_tab2.title == "Fitting"
+    assert r_tab1.block_results[hist1.block_id].figure is not None
+    assert r_tab1.block_results[hist1.block_id].is_preview is True
+    assert r_tab2.block_results[fit2.block_id].figure is not None
+    assert len(r_tab2.block_results[fit2.block_id].table_rows) == 2
+    assert "feats" in restored.shared_artifacts and restored.shared_artifacts["feats"].is_preview is True
+
+    # Calling execute_tab_pipeline before re-import MUST preserve saved previews!
+    execute_tab_pipeline(restored, r_tab2.tab_id)
+    assert r_tab2.block_results[fit2.block_id].figure is not None
+
+    # Canvas & Data panel MUST render clear re-import notification with zero duplicate IDs
+    canvas_tree = _to_json_tree(render_center_canvas(r_tab2, session=restored))
+    data_tree = _to_json_tree(render_loaded_data_panel(restored, r_tab2))
+    vars_tree = _to_json_tree(render_variables_inspector(restored, r_tab2))
+    assert "Re-import Original Data" in json.dumps(canvas_tree)
+    assert "Saved Project Preview" in json.dumps(canvas_tree)
+    assert "Re-import Original Data" in json.dumps(data_tree)
+    assert "fit_area" in json.dumps(vars_tree)
+
+    all_ids: list[str] = []
+    for tree in (canvas_tree, data_tree, vars_tree):
+        _collect_all_ids(tree, all_ids)
+    assert len(all_ids) == len(set(all_ids)), "Duplicate IDs in restored project preview UI"
+
+    # Exporting .ipynb / .py works immediately even before re-importing data!
+    script_pre, nb_pre = build_multi_tab_export(restored, restored.tab_order, title="Pre-Reimport Export")
+    compile(script_pre, "<pre_reimport_export>", "exec")
+    assert "2026-12-17_CTC_PT802_50.1V_241Am" in script_pre
+    nbformat.validate(nb_pre)
+
+    # 3. One-click Re-import Original Data restores live execution & preserves manual metadata!
+    ok, msg = reimport_project_data(restored)
+    assert ok is True, msg
+    assert restored.needs_data_reimport is False
+    assert len(restored.raw_runs) == 2
+    assert restored.run_metadata["2026-12-17_CTC_PT802_50.1V_241Am"]["operator_note"] == "cryo_ok"
+    assert r_tab2.block_results[fit2.block_id].is_preview is False
+    assert r_tab2.variables["fit_area"].is_preview is False
+
+    # 4. Startup --project flag loads cleanly in create_app
+    app_proj = create_app(default_project_path=str(proj_path))
+    assert app_proj.server.test_client().get("/").status_code == 200
+
+    # Also verify load_project_bytes works directly from raw bytes
+    restored2 = StudioSession(session_id="proj-bytes")
+    info2 = load_project_bytes(restored2, bytes_without, filename="blueprint.pulselab")
+    assert info2["include_previews"] is False and info2["has_previews"] is False
+
+
+def test_v33_per_block_colab_notebook_cells_and_busy_indicator() -> None:
+    session = StudioSession(session_id="per-block-nb")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    session.rename_tab(tab.tab_id, "Main Analysis")
+
+    session.add_block(tab.tab_id, "section_note", params={"title": "Step 1", "text": "Prepare data."})
+    session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    disabled_blk = session.add_block(tab.tab_id, "invert_polarity", output_var="runs_inv")
+    disabled_blk.enabled = False
+    session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    session.add_block(tab.tab_id, "histogram_view", input_var="feats", params={"metric": "area_vs"})
+    session.add_block(tab.tab_id, "curve_fit", input_var="feats", output_var="fit_a", params={"metric": "area_vs", "model_choice": "gaussian"})
+    execute_tab_pipeline(session, tab.tab_id)
+
+    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Compartmentalized NB")
+    compile(script, "<per_block_script>", "exec")
+    nbformat.validate(nb)
+
+    # Cells after the 5 preamble cells (title, env md, env code, data md, data code) + 1 tab md:
+    # 1 tab setup code cell + 1 note markdown cell + 4 separate block code cells = 6 tab cells!
+    tab_cells = nb.cells[6:]
+    assert len(tab_cells) == 6
+    assert tab_cells[0].cell_type == "code" and "raw_runs_main_analysis" in tab_cells[0].source
+    assert tab_cells[1].cell_type == "markdown" and "Step 1" in tab_cells[1].source
+    assert tab_cells[2].cell_type == "code" and "pl.subtract_baseline" in tab_cells[2].source and "extract_features" not in tab_cells[2].source
+    assert tab_cells[3].cell_type == "code" and "pl.extract_features_for_runs" in tab_cells[3].source and "plot_multi_run_histograms" not in tab_cells[3].source
+    assert tab_cells[4].cell_type == "code" and "pl.compute_multi_run_histograms" in tab_cells[4].source
+    assert tab_cells[5].cell_type == "code" and "pl.fit_gaussian_peak" in tab_cells[5].source
+    assert "invert_polarity" not in script
+
+    # Top-left non-intrusive busy indicator & Dash callback hook
+    app = create_app()
+    root_str = json.dumps(_to_json_tree(app.layout))
+    assert "studio-busy-indicator" in root_str
+    assert "btn-open-project-modal" in root_str
+    assert "_dash-update-component" in app.index_string
+    assert "pl-busy-spinner" in app.index_string
+
+
+def test_v33_merge_runs_block_collection_replace_npz_standalone_and_export(tmp_path: Path) -> None:
+    session = StudioSession(session_id="merge-runs-test")
+    session.processed_dir = str(tmp_path / "processed_npz")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+
+    n_50 = session.raw_runs["CTC_50.0V_1000Ohm"].num_acquisitions
+    n_51 = session.raw_runs["CTC_51.0V_1050Ohm"].num_acquisitions
+
+    # 1. Core pl.merge_datasets check
+    merged_core = pl.merge_datasets(
+        [session.raw_runs["CTC_50.0V_1000Ohm"], session.raw_runs["CTC_51.0V_1050Ohm"]],
+        run_name="core_merged",
+    )
+    assert merged_core.num_acquisitions == n_50 + n_51
+    assert merged_core.tags["merged_from"] == ["CTC_50.0V_1000Ohm", "CTC_51.0V_1050Ohm"]
+
+    # 2. Studio Merge Runs: adds merged run INTO the collection alongside original runs (default replace_originals=False)
+    mblk = session.add_block(
+        tab.tab_id,
+        "merge_runs",
+        output_var="runs_m",
+        params={
+            "source_runs": ["CTC_50.0V_1000Ohm", "CTC_51.0V_1050Ohm"],
+            "merged_run_name": "CTC_50.5V_1025Ohm_merged",
+            "replace_originals": False,
+            "save_npz": True,
+            "emit_standalone_var": True,
+            "standalone_var": "only_merged",
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert mblk.last_error is None
+
+    out_col = tab.variables["runs_m"].value
+    assert "CTC_50.5V_1025Ohm_merged" in out_col
+    assert "CTC_50.0V_1000Ohm" in out_col and "CTC_51.0V_1050Ohm" in out_col
+    assert "CTC_52.0V_1100Ohm" in out_col
+    assert out_col["CTC_50.5V_1025Ohm_merged"].num_acquisitions == n_50 + n_51
+
+    # Saved .npz cache file exists and reloads cleanly!
+    npz_file = tmp_path / "processed_npz" / "CTC_50.5V_1025Ohm_merged.npz"
+    assert npz_file.exists()
+    reloaded_npz = pl.load_waveforms(npz_file)
+    assert reloaded_npz.num_acquisitions == n_50 + n_51
+
+    # Optional standalone variable exists as a 1-run RunCollection!
+    assert "only_merged" in tab.variables
+    assert tab.variables["only_merged"].value.names == ["CTC_50.5V_1025Ohm_merged"]
+
+    # Auto-parsed metadata for merged run
+    assert np.isclose(session.run_metadata["CTC_50.5V_1025Ohm_merged"]["resistance_ohm"], 1025.0)
+    assert np.isclose(session.run_metadata["CTC_50.5V_1025Ohm_merged"]["voltage_v"], 50.5)
+
+    # 3. Toggle replace_originals=True -> original source runs replaced, unrelated runs kept!
+    mblk.params["replace_originals"] = True
+    mblk.params["emit_standalone_var"] = False
+    execute_tab_pipeline(session, tab.tab_id)
+    assert mblk.last_error is None
+    rep_col = tab.variables["runs_m"].value
+    assert "CTC_50.5V_1025Ohm_merged" in rep_col
+    assert "CTC_50.0V_1000Ohm" not in rep_col
+    assert "CTC_51.0V_1050Ohm" not in rep_col
+    assert "CTC_52.0V_1100Ohm" in rep_col
+    assert "SiPM_SPE_50.0V" in rep_col
+    assert "only_merged" not in tab.variables
+
+    # 4. Export compiles & validates cleanly
+    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Merge Runs Export")
+    compile(script, "<merge_runs_export>", "exec")
+    assert "pl.merge_datasets" in script
+    assert "pl.save_dataset_cache" in script
+    nbformat.validate(nb)
+
+
+def test_v33_crop_time_window_to_fit_function_rebin_and_multi_gaussian_bugfix() -> None:
+    """Reproduces Crop Time Window -> Waveform View -> Extract Features -> Fit Function
+    with narrow multi-Gaussian peaks + rare huge outliers so 99% of raw full range is zero.
+    """
+    rng = np.random.default_rng(314)
+    dt = 8e-10
+    n_samples = 1500
+    t = -200e-9 + np.arange(n_samples, dtype=np.float64) * dt
+
+    pulse_main = np.exp(-0.5 * ((t - 20e-9) / 4e-9) ** 2)
+    pulse_late = np.exp(-0.5 * ((t - 600e-9) / 20e-9) ** 2)
+
+    # 600 events: 3 crisp narrow peaks inside [-50, 100] ns + 5 huge outliers (100x larger!) + late pulses
+    n_events = 600
+    amps_3peaks = np.concatenate(
+        [
+            rng.normal(0.015, 0.0012, size=200),
+            rng.normal(0.030, 0.0012, size=200),
+            rng.normal(0.045, 0.0012, size=195),
+            rng.uniform(4.0, 5.0, size=5),  # rare saturated/cosmic outliers stretching raw range 100x!
+        ]
+    )
+    rng.shuffle(amps_3peaks)
+    wfms = (
+        amps_3peaks[:, None] * pulse_main[None, :]
+        + rng.normal(0.0, 0.0002, size=(n_events, n_samples))
+    ).astype(np.float32)
+    wfms[:40] += (2.5 * pulse_late[None, :]).astype(np.float32)
+
+    meta = pl.AcquisitionMetadata(dt, n_samples, n_events, float(t[0]), float(t[-1] + dt), 50.0)
+    session = StudioSession(session_id="crop-fit-bugfix")
+    session.raw_runs.add(pl.WaveformDataset("narrow_peaks", t, wfms, meta), name="narrow_peaks")
+    session.raw_version += 1
+
+    tab = session.active_tab
+    crop = session.add_block(tab.tab_id, "crop_time_window", output_var="runs_crop", params={"start_ns": -50.0, "end_ns": 100.0})
+    wview = session.add_block(tab.tab_id, "waveform_view")
+    execute_tab_pipeline(session, tab.tab_id)
+
+    # Adding Extract Features AFTER Crop Time Window clamps its initial windows to cropped runs!
+    ef = session.add_block(tab.tab_id, "extract_features", output_var="feats")
+    assert ef.params["gate_end_ns"] <= 100.0
+
+    # Fit Function with fit_min / fit_max around the 3 narrow peaks and rebin_to_fit_range=True!
+    fit = session.add_block(
+        tab.tab_id,
+        "curve_fit",
+        output_var="fit_3p",
+        params={
+            "metric": "area_vs",
+            "bins": 180,
+            "model_choice": "multi_gaussian",
+            "num_peaks": 3,
+            "rebin_to_fit_range": True,
+            "fit_min": 0.5e-10,
+            "fit_max": 5.5e-10,
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+
+    assert crop.last_error is None
+    assert wview.last_error is None
+    assert ef.last_error is None
+    assert fit.last_error is None, f"Narrow-peak multi-Gaussian fit failed: {fit.last_error}"
+
+    # Verify histogram bins were focused tightly on [0.5e-10, 5.5e-10] (NOT wasted on 5e-8 outliers!)
+    fig = tab.block_results[fit.block_id].figure
+    assert fig is not None
+    bin_x = np.asarray(fig.data[0].x, dtype=float)
+    bins_in_fit = int(np.sum((bin_x >= 0.5e-10) & (bin_x <= 5.5e-10)))
+    assert bins_in_fit >= 140  # >75% of the 180 bins focused inside fit_range!
+
+    # Verify all 3 narrow peaks were accurately resolved!
+    fr: pl.FitResult = tab.variables["fit_3p"].value
+    means = sorted(fr.parameters[f"mean_{k}"] for k in (1, 2, 3))
+    expected_unit_area = float(np.trapezoid(pulse_main[(t >= -50e-9) & (t <= 100e-9)], x=t[(t >= -50e-9) & (t <= 100e-9)]))
+    assert np.isclose(means[0], 0.015 * expected_unit_area, rtol=0.08)
+    assert np.isclose(means[1], 0.030 * expected_unit_area, rtol=0.08)
+    assert np.isclose(means[2], 0.045 * expected_unit_area, rtol=0.08)
+
+    # Verify changing Crop Time Window updates Fit Function's uirevision so Plotly rescales cleanly
+    uirev_before = fig.layout.uirevision
+    crop.params["start_ns"] = -20.0
+    crop.params["end_ns"] = 80.0
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.block_results[fit.block_id].figure.layout.uirevision != uirev_before
+
+    # Export emits focused value_range and compiles cleanly
+    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Crop Fit Export")
+    compile(script, "<crop_fit_export>", "exec")
+    assert "value_range=" in script
     nbformat.validate(nb)

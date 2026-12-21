@@ -63,6 +63,7 @@ class FitResult:
     reduced_chi2: float | None
     r_squared: float
     fit_range: tuple[float, float]
+    p_value: float | None = None
     callable_model: Callable[..., np.ndarray] | None = field(default=None, repr=False, compare=False)
 
     def evaluate(self, x: np.ndarray | float) -> np.ndarray:
@@ -81,7 +82,9 @@ class FitResult:
             lines.append(f"  {name} = {val:.6g} ± {err:.3g}")
         if self.reduced_chi2 is not None:
             lines.append(f"  chi2/ndf = {self.chi2:.2f} / {self.ndf} = {self.reduced_chi2:.3f}")
-        lines.append(f"  R^2 = {self.r_squared:.5f}")
+        if self.p_value is not None:
+            p_str = f"{self.p_value:.2e}" if (0.0 < self.p_value < 1e-4) else f"{self.p_value:.4f}"
+            lines.append(f"  p-value = {p_str}")
         return "\n".join(lines)
 
 

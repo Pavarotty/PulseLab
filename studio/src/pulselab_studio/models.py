@@ -305,14 +305,14 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "extract_features": {
         "category": "Features & Transforms",
         "label": "Extract Features",
-        "description": "Compute peak amplitude, peak time, integral area, charge, and optional timing.",
+        "description": "Extract pulse features from Waveforms or Average Waveforms, summary stats from Features, or parameter tables from Fits.",
         "produces_plot": False,
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
         "badge_code": "B",
-        "input_kinds": ("runs",),
-        "output_kind": "features",
+        "input_kinds": ("runs", "average_waveforms", "features", "fit_collection", "fit"),
+        "output_kind": "auto",
         "output_prefix": "features",
         "default_params": {
             "peak_start_ns": -10.0,
@@ -323,6 +323,50 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "integration_method": "trapezoid",
             "impedance_ohm": None,
             "include_timing": False,
+        },
+    },
+    "split_runs": {
+        "category": "Features & Transforms",
+        "label": "Split Runs",
+        "description": "Select a subset of runs manually or by name pattern (optionally saving excluded runs to a second variable).",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": False,
+        "default_scope": "batch",
+        "badge_code": "B",
+        "input_kinds": ("runs", "features", "average_waveforms", "fit_collection", "table"),
+        "output_kind": "auto",
+        "output_prefix": "subset",
+        "default_params": {
+            "select_mode": "pattern",  # "pattern" | "manual"
+            "pattern": "*_SC*",
+            "use_regex": False,
+            "case_sensitive": False,
+            "invert": False,
+            "selected_names": [],
+            "emit_excluded": False,
+            "excluded_var": "",
+        },
+    },
+    "merge_runs": {
+        "category": "Features & Transforms",
+        "label": "Merge Runs",
+        "description": "Merge 2 or more runs into one combined run added to the RunCollection (optionally replacing originals, saving .npz, or exporting as a variable).",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": False,
+        "default_scope": "batch",
+        "badge_code": "B",
+        "input_kinds": ("runs",),
+        "output_kind": "runs",
+        "output_prefix": "runs_merged",
+        "default_params": {
+            "source_runs": [],
+            "merged_run_name": "merged_run",
+            "replace_originals": False,
+            "save_npz": False,
+            "emit_standalone_var": False,
+            "standalone_var": "",
         },
     },
     "visual_cut": {
@@ -496,6 +540,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "initial_guess": "",
             "bounds_text": "",
             "use_errors": True,
+            "rebin_to_fit_range": True,
             "fit_min": None,
             "fit_max": None,
             "per_run_ranges": False,
@@ -568,7 +613,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "output_prefix": "",
         "default_params": {
             "title": "Section Title",
-            "text": "Add notes, physical assumptions, or section headers here.",
+            "text": "",
         },
     },
 }
@@ -609,6 +654,9 @@ class PipelineBlock:
     target_runs: list[str] = field(default_factory=list)
     picker_run: str = "__COMPARE_AVG__"  # "__COMPARE_AVG__" or a specific run name
     show_inline_picker: bool = False
+    collapsed: bool = False
+    sort_col: int | None = None
+    sort_asc: bool = True
     active_range_target: str = "gate"  # "peak"|"gate" for extract_features; "x"|"y" for visual_cut 2D
     last_error: str | None = None
     last_summary: str = ""
@@ -680,6 +728,7 @@ class TabVariable:
     table_head: list[str] = field(default_factory=list)
     table_rows: list[list[Any]] = field(default_factory=list)
     table_built: bool = False
+    is_preview: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -697,6 +746,7 @@ class BlockExecutionResult:
     # Each binding maps Plotly shape_index -> {"target_block_id", "axis", "start_key", "end_key", "bound_role", ...}
     shape_bindings: list[dict[str, Any]] = field(default_factory=list)
     picker_shape_bindings: list[dict[str, Any]] = field(default_factory=list)
+    is_preview: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -732,6 +782,10 @@ class AnalysisTab:
     blocks: list[PipelineBlock] = field(default_factory=list)
     selected_block_id: str | None = None
     selected_var_name: str = ""
+    var_sort_col: int | None = None
+    var_sort_asc: bool = True
+    overview_sort_col: int | None = None
+    overview_sort_asc: bool = True
     grid_columns: int = 2
 
     # Explicit per-card pending graphical edits (zero global layout jump)
@@ -776,14 +830,24 @@ class StudioSession:
     session_id: str
     raw_runs: pl.RunCollection = field(default_factory=pl.RunCollection)
     run_records: dict[str, RunLoadRecord] = field(default_factory=dict)
+    base_run_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
+    base_run_metadata_columns: list[str] = field(default_factory=list)
+    compute_meta_overlays: dict[tuple[str, str], tuple[list[str], dict[str, dict[str, Any]]]] = field(
+        default_factory=dict
+    )
     run_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     run_metadata_columns: list[str] = field(default_factory=list)
+    meta_sort_col: str = "run_name"
+    meta_sort_asc: bool = True
     loaded_folder: str | None = None
     processed_dir: str = field(default_factory=lambda: str(Path.home() / ".cache" / "pulselab" / "npz"))
     prefer_processed_cache: bool = True
     folder_layout: str = "auto"
     last_cache_hits: int = 0
     suggested_colab_data_dir: str = "/content/drive/MyDrive/PulseLabData"
+    restored_project_name: str | None = None
+    restored_project_title: str = "PulseLab Analysis"
+    needs_data_reimport: bool = False
 
     tabs: dict[str, AnalysisTab] = field(default_factory=dict)
     tab_order: list[str] = field(default_factory=list)
@@ -859,11 +923,92 @@ class StudioSession:
         return None
 
     # ------------------------------------------------------------------
-    # Run Metadata Management (Physical Scan Parameters: T, V, R, ...)
+    # Run Metadata Management (Base + Per-Compute-Block Overlay Provenance)
     # ------------------------------------------------------------------
 
+    def _ordered_overlay_keys(self) -> list[tuple[str, str]]:
+        ordered: list[tuple[str, str]] = []
+        valid_set: set[tuple[str, str]] = set()
+        for tid in self.tab_order:
+            tab = self.tabs.get(tid)
+            if tab is None:
+                continue
+            for blk in tab.blocks:
+                k = (tid, blk.block_id)
+                if k in self.compute_meta_overlays and blk.enabled and blk.block_type == "compute_fn":
+                    ordered.append(k)
+                    valid_set.add(k)
+        # Drop any orphaned overlays whose tab/block no longer exists
+        stale = [k for k in self.compute_meta_overlays if k not in valid_set]
+        for k in stale:
+            self.compute_meta_overlays.pop(k, None)
+        return ordered
+
+    def get_effective_metadata_excluding(
+        self, exclude_tab_id: str | None = None, exclude_block_id: str | None = None
+    ) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        """Return effective (columns, metadata_by_run) excluding one Compute block's own overlay."""
+        eff_cols = list(self.base_run_metadata_columns)
+        eff_meta: dict[str, dict[str, Any]] = {rn: dict(entry) for rn, entry in self.base_run_metadata.items()}
+        for k in self._ordered_overlay_keys():
+            if exclude_tab_id is not None and exclude_block_id is not None and k == (exclude_tab_id, exclude_block_id):
+                continue
+            ocols, omap = self.compute_meta_overlays[k]
+            for c in ocols:
+                if c not in eff_cols:
+                    eff_cols.append(c)
+            for rn, vals in omap.items():
+                if rn in self.raw_runs or rn in eff_meta or rn in self.run_records:
+                    eff_meta.setdefault(rn, {}).update(vals)
+        return eff_cols, eff_meta
+
+    def rebuild_effective_run_metadata(self, bump_version: bool = True) -> bool:
+        """Reconstruct ``run_metadata`` & ``run_metadata_columns`` cleanly from base + active Compute overlays."""
+        eff_cols, eff_meta = self.get_effective_metadata_excluding(None, None)
+        changed = (eff_cols != self.run_metadata_columns) or (eff_meta != self.run_metadata)
+        self.run_metadata_columns = eff_cols
+        self.run_metadata = eff_meta
+        if changed and bump_version:
+            self.meta_version += 1
+        return changed
+
+    def set_compute_metadata_overlay(
+        self,
+        tab_id: str,
+        block_id: str,
+        cols: list[str],
+        values_by_run: dict[str, dict[str, Any]],
+    ) -> bool:
+        """Atomically replace a Compute block's synced metadata overlay (zero duplicates on rename!)."""
+        key = (tab_id, block_id)
+        if not cols:
+            return self.clear_compute_metadata_overlay(tab_id, block_id)
+        clean_cols = list(dict.fromkeys(str(c) for c in cols))
+        clean_map = {rn: dict(v) for rn, v in values_by_run.items() if v}
+        prev = self.compute_meta_overlays.get(key)
+        if prev == (clean_cols, clean_map):
+            return self.rebuild_effective_run_metadata(bump_version=True)
+        self.compute_meta_overlays[key] = (clean_cols, clean_map)
+        return self.rebuild_effective_run_metadata(bump_version=True)
+
+    def clear_compute_metadata_overlay(self, tab_id: str, block_id: str) -> bool:
+        """Remove a Compute block's synced metadata overlay, restoring base / other overlays cleanly."""
+        key = (tab_id, block_id)
+        if key not in self.compute_meta_overlays:
+            return False
+        self.compute_meta_overlays.pop(key, None)
+        return self.rebuild_effective_run_metadata(bump_version=True)
+
+    def compute_synced_column_set(self) -> set[str]:
+        """Return metadata column names currently supplied by active Compute block overlays."""
+        synced: set[str] = set()
+        for k in self._ordered_overlay_keys():
+            ocols, _ = self.compute_meta_overlays[k]
+            synced.update(ocols)
+        return synced
+
     def auto_parse_run_metadata(self, run_names: list[str] | None = None) -> list[str]:
-        """Auto-extract numeric & categorical tags from loaded run names into ``run_metadata``."""
+        """Auto-extract numeric & categorical tags from loaded run names into base metadata."""
         targets = list(run_names) if run_names is not None else self.raw_runs.names
         added_cols: list[str] = []
         numeric_priority = ("resistance_ohm", "voltage_v", "temperature_c", "temperature_k", "energy_kev", "freq_mhz")
@@ -871,47 +1016,95 @@ class StudioSession:
             parsed = parse_metadata_from_run_name(rn)
             if not parsed:
                 continue
-            entry = self.run_metadata.setdefault(rn, {})
+            entry = self.base_run_metadata.setdefault(rn, {})
             ordered_keys = [k for k in numeric_priority if k in parsed] + [k for k in parsed if k not in numeric_priority]
             for col in ordered_keys:
                 val = parsed[col]
-                if col not in self.run_metadata_columns:
-                    self.run_metadata_columns.append(col)
+                if col not in self.base_run_metadata_columns:
+                    self.base_run_metadata_columns.append(col)
                     added_cols.append(col)
                 entry.setdefault(col, val)
         if targets:
-            self.meta_version += 1
+            changed = self.rebuild_effective_run_metadata(bump_version=True)
+            if not changed:
+                self.meta_version += 1
         return added_cols
 
     def add_metadata_column(self, col_name: str) -> str:
         clean = slugify_identifier(col_name, default="param")
-        if clean not in self.run_metadata_columns:
-            self.run_metadata_columns.append(clean)
+        if clean not in self.base_run_metadata_columns:
+            self.base_run_metadata_columns.append(clean)
             for rn in self.raw_runs.names:
-                self.run_metadata.setdefault(rn, {})
-            self.meta_version += 1
+                self.base_run_metadata.setdefault(rn, {})
+            self.rebuild_effective_run_metadata(bump_version=True)
         return clean
 
     def remove_metadata_column(self, col_name: str) -> None:
-        if col_name in self.run_metadata_columns:
-            self.run_metadata_columns = [c for c in self.run_metadata_columns if c != col_name]
-            for entry in self.run_metadata.values():
+        changed = False
+        if col_name in self.base_run_metadata_columns:
+            self.base_run_metadata_columns = [c for c in self.base_run_metadata_columns if c != col_name]
+            for entry in self.base_run_metadata.values():
                 entry.pop(col_name, None)
-            self.meta_version += 1
+            changed = True
+        for k, (ocols, omap) in list(self.compute_meta_overlays.items()):
+            if col_name in ocols:
+                new_cols = [c for c in ocols if c != col_name]
+                for entry in omap.values():
+                    entry.pop(col_name, None)
+                if new_cols:
+                    self.compute_meta_overlays[k] = (new_cols, omap)
+                else:
+                    self.compute_meta_overlays.pop(k, None)
+                changed = True
+        if changed:
+            self.rebuild_effective_run_metadata(bump_version=True)
 
     def set_run_metadata_value(self, run_name: str, col_name: str, raw_val: Any) -> None:
-        if col_name not in self.run_metadata_columns:
-            self.run_metadata_columns.append(col_name)
-        entry = self.run_metadata.setdefault(run_name, {})
+        if col_name not in self.base_run_metadata_columns:
+            self.base_run_metadata_columns.append(col_name)
+        entry = self.base_run_metadata.setdefault(run_name, {})
         if raw_val is None or str(raw_val).strip() == "":
             entry.pop(col_name, None)
+            new_v: Any = None
         else:
             text = str(raw_val).strip()
             try:
-                entry[col_name] = float(text)
+                new_v = float(text)
             except ValueError:
-                entry[col_name] = text
-        self.meta_version += 1
+                new_v = text
+            entry[col_name] = new_v
+        # If an overlay currently owns this exact (run, col), keep manual edit consistent
+        for ocols, omap in self.compute_meta_overlays.values():
+            if col_name in ocols and run_name in omap:
+                if new_v is None:
+                    omap[run_name].pop(col_name, None)
+                else:
+                    omap[run_name][col_name] = new_v
+        self.rebuild_effective_run_metadata(bump_version=True)
+
+    def ensure_derived_run_metadata(self, run_name: str, source_runs: list[str] | None = None) -> None:
+        """Populate metadata for a derived/merged run from its name and any identical source-run metadata."""
+        entry = self.base_run_metadata.setdefault(run_name, {})
+        parsed = parse_metadata_from_run_name(run_name)
+        changed = False
+        for col, val in parsed.items():
+            if col not in self.base_run_metadata_columns:
+                self.base_run_metadata_columns.append(col)
+                changed = True
+            if col not in entry:
+                entry[col] = val
+                changed = True
+        if source_runs:
+            for col in list(self.base_run_metadata_columns):
+                if col in entry:
+                    continue
+                vals = [self.run_metadata.get(rn, {}).get(col) for rn in source_runs]
+                non_null = [v for v in vals if v is not None]
+                if len(non_null) == len(source_runs) and all(v == non_null[0] for v in non_null[1:]):
+                    entry[col] = non_null[0]
+                    changed = True
+        if changed:
+            self.rebuild_effective_run_metadata(bump_version=True)
 
     # ------------------------------------------------------------------
     # Shared DataPool management
@@ -941,6 +1134,7 @@ class StudioSession:
         self.last_cache_hits = 1 if cache_hit else 0
         self.raw_runs.add(dataset, name=dataset.run_name)
         self.raw_version += 1
+        self.needs_data_reimport = False
         self.run_records[dataset.run_name] = RunLoadRecord(
             run_name=dataset.run_name,
             filename=path.name,
@@ -997,6 +1191,7 @@ class StudioSession:
             added.append(name)
         self.last_cache_hits = hits
         self.raw_version += 1
+        self.needs_data_reimport = False
         self.auto_parse_run_metadata(added)
         return added
 
@@ -1028,8 +1223,10 @@ class StudioSession:
             self.raw_runs.remove(run_name)
             self.raw_version += 1
         self.run_records.pop(run_name, None)
-        self.run_metadata.pop(run_name, None)
-        self.meta_version += 1
+        self.base_run_metadata.pop(run_name, None)
+        for _, omap in self.compute_meta_overlays.values():
+            omap.pop(run_name, None)
+        self.rebuild_effective_run_metadata(bump_version=True)
         for tab in self.tabs.values():
             if run_name in tab.selected_runs:
                 tab.selected_runs = [r for r in tab.selected_runs if r != run_name]
@@ -1038,10 +1235,15 @@ class StudioSession:
         self.raw_runs = pl.RunCollection()
         self.raw_version += 1
         self.run_records.clear()
+        self.base_run_metadata.clear()
+        self.base_run_metadata_columns.clear()
+        self.compute_meta_overlays.clear()
         self.run_metadata.clear()
         self.run_metadata_columns.clear()
         self.meta_version += 1
         self.loaded_folder = None
+        self.restored_project_name = None
+        self.needs_data_reimport = False
         self.shared_artifacts.clear()
         self._stats_cache.clear()
         self._preview_avg_cache.clear()
@@ -1163,8 +1365,14 @@ class StudioSession:
         self.shared_artifacts = {
             k: v for k, v in self.shared_artifacts.items() if v.producer_tab_id != tab_id
         }
+        removed_overlay = False
+        for k in [key for key in self.compute_meta_overlays if key[0] == tab_id]:
+            self.compute_meta_overlays.pop(k, None)
+            removed_overlay = True
         self.tabs.pop(tab_id)
         self.tab_order = [tid for tid in self.tab_order if tid != tab_id]
+        if removed_overlay:
+            self.rebuild_effective_run_metadata(bump_version=True)
         if not self.tab_order:
             self.create_tab(title="Analysis 1")
         elif self.active_tab_id == tab_id:
@@ -1224,8 +1432,9 @@ class StudioSession:
         if params:
             merged_params.update(params)
 
-        if len(self.raw_runs) > 0:
-            first_ds = next(iter(self.raw_runs.values()))
+        ref_runs = tab.last_processed_runs if len(tab.last_processed_runs) > 0 else self.raw_runs
+        if len(ref_runs) > 0:
+            first_ds = next(iter(ref_runs.values()))
             t_min_ns = round(float(first_ds.time_axis_s[0] * 1e9), 1)
             t_max_ns = round(float(first_ds.time_axis_s[-1] * 1e9), 1)
             if block_type == "baseline_subtraction" and not params:
@@ -1239,8 +1448,14 @@ class StudioSession:
             elif block_type == "extract_features" and not params:
                 merged_params["peak_start_ns"] = max(t_min_ns, min(t_max_ns, merged_params["peak_start_ns"]))
                 merged_params["peak_end_ns"] = max(merged_params["peak_start_ns"], min(t_max_ns, merged_params["peak_end_ns"]))
+                if merged_params["peak_start_ns"] >= merged_params["peak_end_ns"]:
+                    merged_params["peak_start_ns"] = t_min_ns
+                    merged_params["peak_end_ns"] = t_max_ns
                 merged_params["gate_start_ns"] = max(t_min_ns, min(t_max_ns, merged_params["gate_start_ns"]))
                 merged_params["gate_end_ns"] = max(merged_params["gate_start_ns"], min(t_max_ns, merged_params["gate_end_ns"]))
+                if merged_params["gate_start_ns"] >= merged_params["gate_end_ns"]:
+                    merged_params["gate_start_ns"] = t_min_ns
+                    merged_params["gate_end_ns"] = t_max_ns
             elif block_type == "light_yield" and not merged_params.get("calib_name"):
                 calibs = self.available_calibrations(tab_id)
                 if calibs:
@@ -1283,13 +1498,21 @@ class StudioSession:
         if removed and removed.output_var:
             tab.variables.pop(removed.output_var, None)
             tab.variables.pop(f"{removed.output_var}_runs", None)
-            if tab.selected_var_name in (removed.output_var, f"{removed.output_var}_runs"):
+            excl_n = str(removed.params.get("excluded_var") or "").strip() or f"{removed.output_var}_excluded"
+            tab.variables.pop(excl_n, None)
+            merged_raw = str(removed.params.get("standalone_var") or "").strip() or slugify_identifier(
+                str(removed.params.get("merged_run_name") or "merged_run"), default="merged_run"
+            )
+            if removed.block_type == "merge_runs":
+                tab.variables.pop(merged_raw, None)
+            if tab.selected_var_name in (removed.output_var, f"{removed.output_var}_runs", excl_n, merged_raw):
                 tab.selected_var_name = next(iter(tab.variables.keys()), "")
         self.shared_artifacts = {
             k: v
             for k, v in self.shared_artifacts.items()
             if not (v.producer_tab_id == tab_id and v.producer_block_id == block_id)
         }
+        self.clear_compute_metadata_overlay(tab_id, block_id)
         if tab.selected_block_id == block_id:
             tab.selected_block_id = tab.blocks[0].block_id if tab.blocks else None
 
@@ -1306,6 +1529,13 @@ class StudioSession:
         blk = self.tabs[tab_id].get_block(block_id)
         if blk is not None:
             blk.enabled = not blk.enabled
+            if not blk.enabled and blk.block_type == "compute_fn":
+                self.clear_compute_metadata_overlay(tab_id, block_id)
+
+    def toggle_block_collapsed(self, tab_id: str, block_id: str) -> None:
+        blk = self.tabs[tab_id].get_block(block_id)
+        if blk is not None:
+            blk.collapsed = not blk.collapsed
 
     def toggle_pin_block(self, tab_id: str, block_id: str) -> None:
         blk = self.tabs[tab_id].get_block(block_id)
@@ -1340,18 +1570,21 @@ class StudioSession:
             tab.variables[clean_new] = cached_var
             blk.cache_output_var = cached_var
 
-        # Migrate optional companion masked runs variable (`<old>_runs` -> `<new>_runs`)
-        old_runs = f"{old_name}_runs"
-        new_runs = f"{clean_new}_runs"
-        extra_var = tab.variables.pop(old_runs, None)
-        if extra_var is not None:
-            extra_var.name = new_runs
-            tab.variables[new_runs] = extra_var
-        for ev in blk.cache_extra_vars:
-            if ev.name == old_runs:
-                ev.name = new_runs
+        # Migrate optional companion variables (`<old>_runs` or `<old>_excluded`)
+        pairs: list[tuple[str, str]] = [(f"{old_name}_runs", f"{clean_new}_runs")]
+        if blk.block_type == "split_runs" and not str(blk.params.get("excluded_var") or "").strip():
+            pairs.append((f"{old_name}_excluded", f"{clean_new}_excluded"))
+        old_runs, new_runs = pairs[0]
+        for ok, nk in pairs:
+            extra_var = tab.variables.pop(ok, None)
+            if extra_var is not None:
+                extra_var.name = nk
+                tab.variables[nk] = extra_var
+            for ev in blk.cache_extra_vars:
+                if ev.name == ok:
+                    ev.name = nk
 
-        for old_k, new_k in ((old_name, clean_new), (old_runs, new_runs)):
+        for old_k, new_k in [(old_name, clean_new), *pairs]:
             if old_k in self.shared_artifacts and self.shared_artifacts[old_k].producer_block_id == block_id:
                 art = self.shared_artifacts.pop(old_k)
                 art.name = new_k
@@ -1360,8 +1593,11 @@ class StudioSession:
 
         if tab.selected_var_name == old_name:
             tab.selected_var_name = clean_new
-        elif tab.selected_var_name == old_runs:
-            tab.selected_var_name = new_runs
+        else:
+            for ok, nk in pairs:
+                if tab.selected_var_name == ok:
+                    tab.selected_var_name = nk
+                    break
 
         # Propagate explicit downstream references
         for other_tab in self.tabs.values():

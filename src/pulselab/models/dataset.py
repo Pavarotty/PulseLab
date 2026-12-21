@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -208,3 +208,85 @@ class RunCollection:
             for name, ds in self._runs.items()
         )
         return f"RunCollection([{summary}])"
+
+
+def merge_datasets(
+    datasets: Sequence[WaveformDataset] | RunCollection,
+    run_name: str = "merged_run",
+    *,
+    active_only: bool = True,
+) -> WaveformDataset:
+    """Concatenate 2 or more compatible WaveformDatasets into a single merged WaveformDataset.
+
+    All input datasets must share the same ``record_length`` and compatible ``time_axis_s``.
+    When ``active_only=True`` (default), only active acquisitions from each dataset are kept
+    so upstream event masks stay respected and saved ``.npz`` caches remain compact.
+    """
+    ds_list = list(datasets.values()) if isinstance(datasets, RunCollection) else list(datasets)
+    if len(ds_list) < 2:
+        raise ValueError(f"merge_datasets requires at least 2 datasets, got {len(ds_list)}.")
+
+    cleaned_name = str(run_name or "").strip() or "merged_run"
+    ref = ds_list[0]
+    ref_len = ref.record_length
+    ref_time = ref.time_axis_s
+
+    for ds in ds_list[1:]:
+        if ds.record_length != ref_len:
+            raise ValueError(
+                f"Cannot merge '{ds.run_name}' (record_length={ds.record_length}) with "
+                f"'{ref.run_name}' (record_length={ref_len}): record lengths must match."
+            )
+        if not np.allclose(ref_time, ds.time_axis_s, rtol=1e-4, atol=1e-12):
+            raise ValueError(
+                f"Cannot merge '{ds.run_name}' with '{ref.run_name}': time axes are not compatible."
+            )
+
+    if active_only:
+        chunks = [ds.active_voltages for ds in ds_list]
+        common_dtype = np.result_type(*(c.dtype for c in chunks))
+        merged_voltages = np.concatenate([c.astype(common_dtype, copy=False) for c in chunks], axis=0)
+        if merged_voltages.shape[0] == 0:
+            raise ValueError("Cannot merge datasets: 0 active acquisitions across selected runs.")
+        merged_mask = np.ones(merged_voltages.shape[0], dtype=bool)
+    else:
+        chunks = [ds.voltages for ds in ds_list]
+        common_dtype = np.result_type(*(c.dtype for c in chunks))
+        merged_voltages = np.concatenate([c.astype(common_dtype, copy=False) for c in chunks], axis=0)
+        masks = [
+            ds.active_mask if ds.active_mask is not None else np.ones(ds.num_acquisitions, dtype=bool)
+            for ds in ds_list
+        ]
+        merged_mask = np.concatenate(masks, axis=0)
+
+    seen_paths: list[Path] = []
+    for ds in ds_list:
+        for sp in ds.source_paths:
+            if sp not in seen_paths:
+                seen_paths.append(sp)
+
+    merged_tags: dict[str, Any] = {"merged_from": [ds.run_name for ds in ds_list]}
+    for k, v in ref.tags.items():
+        if k != "merged_from" and all(ds.tags.get(k) == v for ds in ds_list[1:]):
+            merged_tags[k] = v
+
+    merged_meta = replace(
+        ref.metadata,
+        num_acquisitions=int(merged_voltages.shape[0]),
+        record_length=int(ref_len),
+        time_start_s=float(ref_time[0]),
+        time_stop_s=float(ref_time[-1] + ref.metadata.sample_interval_s),
+        source_format="merged",
+    )
+
+    src_labels = ", ".join(ds.run_name for ds in ds_list)
+    return WaveformDataset(
+        run_name=cleaned_name,
+        time_axis_s=ref_time.copy(),
+        voltages=merged_voltages,
+        metadata=merged_meta,
+        source_paths=tuple(seen_paths),
+        active_mask=merged_mask,
+        tags=merged_tags,
+        processing_history=(f"merge_datasets([{src_labels}], active_only={active_only})",),
+    )

@@ -19,6 +19,13 @@ from pulselab_studio.pipeline import (
     parse_line_drag,
     parse_plot_box_selection,
 )
+from pulselab_studio.project_io import (
+    load_project_bytes,
+    load_project_file,
+    reimport_project_data,
+    save_project_file,
+    serialize_session_to_project_bytes,
+)
 
 __all__ = [
     "BLOCK_CATALOG",
@@ -33,8 +40,13 @@ __all__ = [
     "build_multi_tab_export",
     "create_app",
     "execute_tab_pipeline",
+    "load_project_bytes",
+    "load_project_file",
     "main",
     "parse_line_drag",
     "parse_metadata_from_run_name",
     "parse_plot_box_selection",
+    "reimport_project_data",
+    "save_project_file",
+    "serialize_session_to_project_bytes",
 ]

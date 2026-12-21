@@ -56,6 +56,7 @@ from pulselab.features import (
     compute_rise_time,
     compute_tail_to_total_ratio,
     compute_time_over_threshold,
+    extract_average_waveform_features,
     extract_features_for_runs,
     extract_standard_features,
 )
@@ -88,6 +89,7 @@ from pulselab.models import (
     RunCollection,
     SingleCellCalibration,
     WaveformDataset,
+    merge_datasets,
 )
 from pulselab.plotting import (
     plot_average_waveform,
@@ -174,6 +176,7 @@ __all__ = [
     "export_average_waveform_csv",
     "export_features_csv",
     "export_figure",
+    "extract_average_waveform_features",
     "extract_features_for_runs",
     "extract_standard_features",
     "filter_by_2d_box",
@@ -196,6 +199,7 @@ __all__ = [
     "load_multiple_runs",
     "load_waveforms",
     "make_multi_gaussian_model",
+    "merge_datasets",
     "plot_average_waveform",
     "plot_histogram",
     "plot_metric_scatter",

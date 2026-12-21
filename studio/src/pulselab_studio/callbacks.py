@@ -6,6 +6,7 @@ Loaded Data & Run Metadata actions, and targeted low-latency panel updates.
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,12 @@ from pulselab_studio.pipeline import (
     parse_line_drag,
     parse_plot_box_selection,
     selection_changes_hybrid_lines,
+)
+from pulselab_studio.project_io import (
+    load_project_bytes,
+    load_project_file,
+    reimport_project_data,
+    serialize_session_to_project_bytes,
 )
 
 
@@ -100,6 +107,147 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     )
     def toggle_export_modal(_n, is_open: bool):
         return not bool(is_open)
+
+    @app.callback(
+        Output("modal-project-io", "opened", allow_duplicate=True),
+        Input("btn-open-project-modal", "n_clicks"),
+        State("modal-project-io", "opened"),
+        prevent_initial_call=True,
+    )
+    def toggle_project_modal(_n, is_open: bool):
+        return not bool(is_open)
+
+    @app.callback(
+        Output("download-project", "data"),
+        Output("project-io-status", "children", allow_duplicate=True),
+        Input("btn-download-project", "n_clicks"),
+        State("input-project-filename", "value"),
+        State("switch-project-previews", "checked"),
+        State("input-proj-title", "value"),
+        State("session-id-store", "data"),
+        prevent_initial_call=True,
+    )
+    def download_project_cb(
+        _n,
+        filename_raw: str | None,
+        include_previews: bool,
+        proj_title: str | None,
+        session_id: str,
+    ):
+        session = store.get_or_create(session_id)
+        try:
+            stem = str(filename_raw or "pulselab_project").strip() or "pulselab_project"
+            fname = stem if stem.lower().endswith(".pulselab") else f"{stem}.pulselab"
+            data_bytes = serialize_session_to_project_bytes(
+                session,
+                title=proj_title or stem,
+                include_previews=bool(include_previews),
+            )
+            kb = len(data_bytes) / 1024.0
+            prev_note = "with interactive previews" if include_previews else "structure only (no previews)"
+            return (
+                dcc.send_bytes(data_bytes, fname),
+                _alert(f"Saved '{fname}' ({kb:.1f} KB, {prev_note}).", "teal"),
+            )
+        except Exception as exc:
+            return no_update, _alert(str(exc), "red", title="Project Save Error")
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("project-io-status", "children", allow_duplicate=True),
+        Output("modal-project-io", "opened", allow_duplicate=True),
+        Output("data-status-alert", "children", allow_duplicate=True),
+        Output("input-folder-path", "value", allow_duplicate=True),
+        Output("input-processed-dir", "value", allow_duplicate=True),
+        Output("select-folder-layout", "value", allow_duplicate=True),
+        Output("switch-prefer-cache", "checked", allow_duplicate=True),
+        Output("input-colab-data-dir", "value", allow_duplicate=True),
+        Output("input-proj-title", "value", allow_duplicate=True),
+        Input("upload-project-file", "contents"),
+        Input("btn-open-project-path", "n_clicks"),
+        State("upload-project-file", "filename"),
+        State("input-project-open-path", "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def open_project_cb(
+        upload_contents: str | None,
+        _n_open_path,
+        upload_filename: str | None,
+        local_path: str | None,
+        session_id: str,
+        rev: dict[str, Any],
+    ):
+        trig = ctx.triggered_id
+        session = store.get_or_create(session_id)
+        try:
+            if trig == "upload-project-file":
+                if not upload_contents:
+                    return (no_update,) * 10
+                _header, b64_payload = upload_contents.split(",", 1) if "," in upload_contents else ("", upload_contents)
+                raw_bytes = base64.b64decode(b64_payload)
+                info = load_project_bytes(session, raw_bytes, filename=upload_filename or "project.pulselab")
+            elif trig == "btn-open-project-path":
+                if not _has_real_click() or not local_path or not local_path.strip():
+                    return (
+                        no_update,
+                        _alert("Enter a local path to a .pulselab file first.", "yellow"),
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                        no_update,
+                    )
+                info = load_project_file(session, local_path.strip())
+            else:
+                return (no_update,) * 10
+
+            prev_txt = "with saved plot/table previews" if info["has_previews"] else "(structure only)"
+            notice = _alert(
+                f"Opened '{info['filename']}' ({info['num_tabs']} tab(s), {info['num_blocks']} block(s)) {prev_txt}. "
+                "Re-import the underlying data to edit settings or recompute.",
+                "orange",
+                title="Project Loaded — Data Re-import Required",
+            )
+            return (
+                _bump(rev),
+                notice,
+                False,
+                notice,
+                session.loaded_folder or no_update,
+                session.processed_dir or no_update,
+                session.folder_layout or "auto",
+                bool(session.prefer_processed_cache),
+                session.suggested_colab_data_dir or no_update,
+                info["title"] or no_update,
+            )
+        except Exception as exc:
+            err = _alert(str(exc), "red", title="Project Load Error")
+            return no_update, err, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("data-status-alert", "children", allow_duplicate=True),
+        Input({"type": "btn-reimport-project-data", "idx": ALL}, "n_clicks"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def reimport_project_data_cb(_clicks, session_id: str, rev: dict[str, Any]):
+        if not _has_real_click():
+            return no_update, no_update
+        session = store.get_or_create(session_id)
+        try:
+            ok, msg = reimport_project_data(session)
+            if ok:
+                return _bump(rev), _alert(msg, "teal", title="Data Re-imported")
+            return no_update, _alert(msg, "yellow", title="Data Not Found")
+        except Exception as exc:
+            return no_update, _alert(str(exc), "red", title="Re-import Error")
 
     # ------------------------------------------------------------------
     # 2. Shared Data Pool: Folder Nav, Scan, Load, Loaded Data Actions, Run Metadata
@@ -188,6 +336,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         session = store.get_or_create(session_id)
         max_acq_int = int(max_acq) if max_acq not in (None, "") else None
         try:
+            was_restored = session.needs_data_reimport
             local_dir, names = session.sync_and_load_gdrive(
                 source=source.strip(),
                 backend=backend or "auto",
@@ -195,7 +344,11 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 max_acquisitions=max_acq_int,
                 credentials_path=creds_path.strip() if creds_path and creds_path.strip() else None,
             )
-            execute_tab_pipeline(session, session.active_tab_id)
+            if was_restored:
+                for tid in session.tab_order:
+                    execute_tab_pipeline(session, tid)
+            else:
+                execute_tab_pipeline(session, session.active_tab_id)
             return (
                 _bump(rev),
                 _alert(f"Synced from Google Drive → {local_dir} and loaded {len(names)} run(s)!", "teal"),
@@ -292,6 +445,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         max_acq_int = int(max_acq) if max_acq not in (None, "") else None
         try:
             if trig == "btn-load-folder":
+                was_restored = session.needs_data_reimport
                 names = session.load_folder(
                     folder_path or ".",
                     pattern=pattern or "*",
@@ -300,7 +454,11 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     processed_dir=session.processed_dir,
                     prefer_processed_cache=session.prefer_processed_cache,
                 )
-                execute_tab_pipeline(session, session.active_tab_id)
+                if was_restored:
+                    for tid in session.tab_order:
+                        execute_tab_pipeline(session, tid)
+                else:
+                    execute_tab_pipeline(session, session.active_tab_id)
                 hits = session.last_cache_hits
                 hit_note = f" ({hits} from .npz cache, {len(names) - hits} raw)" if hits else ""
                 return (
@@ -311,13 +469,18 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if trig == "btn-load-single":
                 if not selected_file:
                     return no_update, _alert("Scan a folder and select a file first.", "yellow"), no_update
+                was_restored = session.needs_data_reimport
                 ds = session.load_file(
                     selected_file,
                     max_acquisitions=max_acq_int,
                     processed_dir=session.processed_dir,
                     prefer_processed_cache=session.prefer_processed_cache,
                 )
-                execute_tab_pipeline(session, session.active_tab_id)
+                if was_restored:
+                    for tid in session.tab_order:
+                        execute_tab_pipeline(session, tid)
+                else:
+                    execute_tab_pipeline(session, session.active_tab_id)
                 hit_note = " (from .npz cache)" if session.last_cache_hits else ""
                 return _bump(rev), _alert(f"Loaded '{ds.run_name}' ({ds.num_acquisitions} acq){hit_note}.", "teal"), no_update
             if isinstance(trig, dict):
@@ -350,6 +513,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input({"type": "btn-auto-parse-meta", "idx": ALL}, "n_clicks"),
         Input({"type": "btn-del-meta-col", "col": ALL}, "n_clicks"),
         Input({"type": "input-meta-val", "run_name": ALL, "col": ALL}, "value"),
+        Input({"type": "select-meta-sort", "idx": ALL}, "value"),
+        Input({"type": "btn-meta-sort-dir", "idx": ALL}, "n_clicks"),
         State({"type": "input-new-meta-col", "idx": ALL}, "value"),
         State("session-id-store", "data"),
         State("rev-store", "data"),
@@ -360,6 +525,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         _n_parse,
         _n_del,
         _meta_vals,
+        _sort_col_vals,
+        _sort_dir_clicks,
         new_col_vals: list[str] | None,
         session_id: str,
         rev: dict[str, Any],
@@ -369,6 +536,19 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         trig = ctx.triggered_id
         ttype = trig.get("type")
         session = store.get_or_create(session_id)
+
+        if ttype == "select-meta-sort":
+            val = str(ctx.triggered[0].get("value") or "run_name")
+            if val == session.meta_sort_col:
+                return no_update, no_update
+            session.meta_sort_col = val
+            return _bump(rev, targets=["data"]), no_update
+
+        if ttype == "btn-meta-sort-dir":
+            if not _has_real_click():
+                return no_update, no_update
+            session.meta_sort_asc = not session.meta_sort_asc
+            return _bump(rev, targets=["data"]), no_update
 
         if ttype == "btn-add-meta-col":
             if not _has_real_click():
@@ -521,6 +701,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input({"type": "btn-card-del", "block_id": ALL}, "n_clicks"),
         Input({"type": "btn-card-pin", "block_id": ALL}, "n_clicks"),
         Input({"type": "btn-card-picker", "block_id": ALL}, "n_clicks"),
+        Input({"type": "btn-card-collapse", "block_id": ALL}, "n_clicks"),
         Input({"type": "btn-clear-cut", "block_id": ALL}, "n_clicks"),
         Input("btn-run-pipeline", "n_clicks"),
         State("session-id-store", "data"),
@@ -538,6 +719,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         _c_del,
         _c_pin,
         _c_pick,
+        _c_coll,
         _clr_cut,
         _n_run,
         session_id: str,
@@ -573,9 +755,12 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     return _bump(rev, targets=["pipeline", "canvas", "inspector"]), "right-settings"
                 return _bump(rev, targets=["pipeline", "inspector", "borders"]), "right-settings"
             if ttype == "btn-pipe-toggle":
+                t_blk = tab.get_block(trig["block_id"])
+                is_comp = bool(t_blk and t_blk.block_type == "compute_fn")
                 session.toggle_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
+                tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if is_comp else ["pipeline", "canvas", "inspector", "vars"]
+                return _bump(rev, targets=tlist), no_update
             if ttype == "btn-pipe-up":
                 session.move_block(tab.tab_id, trig["block_id"], -1)
                 execute_tab_pipeline(session, tab.tab_id)
@@ -585,9 +770,15 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 execute_tab_pipeline(session, tab.tab_id)
                 return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"]), no_update
             if ttype in ("btn-pipe-del", "btn-card-del"):
+                d_blk = tab.get_block(trig["block_id"])
+                is_comp = bool(d_blk and d_blk.block_type == "compute_fn")
                 session.remove_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
-                return _bump(rev, targets=["tabs", "pipeline", "canvas", "inspector", "vars"]), no_update
+                tlist = ["data", "tabs", "pipeline", "canvas", "inspector", "vars"] if is_comp else ["tabs", "pipeline", "canvas", "inspector", "vars"]
+                return _bump(rev, targets=tlist), no_update
+            if ttype == "btn-card-collapse":
+                session.toggle_block_collapsed(tab.tab_id, trig["block_id"])
+                return _bump(rev, targets=["canvas"]), no_update
             if ttype == "btn-card-pin":
                 session.toggle_pin_block(tab.tab_id, trig["block_id"])
                 execute_tab_pipeline(session, tab.tab_id)
@@ -748,7 +939,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 val = bool(val)
             elif val is None and key in ("run_name", "calib_name", "x_column", "y_column", "y_err_column", "inspect_run", "active_edit_run"):
                 val = ""
-            elif val is None and key in ("source_vars", "y_series", "y2_series", "metrics"):
+            elif val is None and key in ("source_vars", "y_series", "y2_series", "metrics", "selected_names", "source_runs"):
                 val = []
             if blk.params.get(key) == val:
                 return no_update, no_update
@@ -774,7 +965,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
 
         execute_tab_pipeline(session, tab.tab_id)
         st, col, msg = compute_settings_status(tab, blk)
-        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if (blk.block_type == "compute_fn" and blk.params.get("sync_to_metadata")) else ["pipeline", "canvas", "inspector", "vars"]
+        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if blk.block_type in ("compute_fn", "merge_runs") else ["pipeline", "canvas", "inspector", "vars"]
         return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
 
     @app.callback(
@@ -969,7 +1160,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         blk.invalidate_cache()
         execute_tab_pipeline(session, tab.tab_id)
         st, col, msg = compute_settings_status(tab, blk)
-        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if (blk.block_type == "compute_fn" and blk.params.get("sync_to_metadata")) else ["pipeline", "canvas", "inspector", "vars"]
+        tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if blk.block_type in ("compute_fn", "merge_runs") else ["pipeline", "canvas", "inspector", "vars"]
         return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
 
     # ------------------------------------------------------------------
@@ -1077,9 +1268,53 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             return no_update
         session = store.get_or_create(session_id)
         tab = session.active_tab
-        if var_name:
+        if var_name and var_name != tab.selected_var_name:
             tab.selected_var_name = var_name
+            tab.var_sort_col = None
+            tab.var_sort_asc = True
         return render_variables_inspector(session, tab)
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Input({"type": "btn-sort-table", "scope": ALL, "col": ALL}, "n_clicks"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def sort_table_cb(_clicks, session_id: str, rev: dict[str, Any]):
+        """Instant zero-recompute column sort for EVERY canvas & Variables inspector table."""
+        if not _has_real_click() or not isinstance(ctx.triggered_id, dict):
+            return no_update
+        scope = str(ctx.triggered_id.get("scope") or "")
+        col = int(ctx.triggered_id.get("col", 0))
+        session = store.get_or_create(session_id)
+        tab = session.active_tab
+
+        if scope == "var_inspect":
+            if tab.var_sort_col == col:
+                tab.var_sort_asc = not tab.var_sort_asc
+            else:
+                tab.var_sort_col = col
+                tab.var_sort_asc = True
+            return _bump(rev, targets=["vars"])
+
+        if scope == "var_overview":
+            if tab.overview_sort_col == col:
+                tab.overview_sort_asc = not tab.overview_sort_asc
+            else:
+                tab.overview_sort_col = col
+                tab.overview_sort_asc = True
+            return _bump(rev, targets=["vars"])
+
+        blk = tab.get_block(scope)
+        if blk is None:
+            return no_update
+        if blk.sort_col == col:
+            blk.sort_asc = not blk.sort_asc
+        else:
+            blk.sort_col = col
+            blk.sort_asc = True
+        return _bump(rev, targets=["canvas"])
 
     # ------------------------------------------------------------------
     # 8. Fast Card Border Highlight (0 Plotly Redraws!) & Targeted Workbench Sync
@@ -1203,7 +1438,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             tab_runs_data,
             tab_runs_val,
             render_pipeline_list(session, tab) if upd_pipe else no_update,
-            render_center_canvas(tab) if upd_canvas else no_update,
+            render_center_canvas(tab, session=session) if upd_canvas else no_update,
             insp_ui,
             status_bar,
             var_opts,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 
 import numpy as np
@@ -12,6 +13,8 @@ from pulselab.features.charge import compute_charge, compute_integral_area
 from pulselab.features.timing import compute_fwhm, compute_rise_time, compute_time_over_threshold
 from pulselab.models.dataset import RunCollection, WaveformDataset
 from pulselab.models.features import FeatureCollection, PulseFeatures
+from pulselab.models.metadata import AcquisitionMetadata
+from pulselab.models.results import AverageWaveform
 from pulselab.processing.baseline import estimate_baseline
 
 
@@ -103,3 +106,123 @@ def extract_features_for_runs(
         features = extract_standard_features(dataset, **extractor_kwargs)
         collection.add(features, name=run_name)
     return collection
+
+
+def extract_average_waveform_features(
+    average_waveforms: AverageWaveform | Mapping[str, AverageWaveform],
+    baseline_window_s: tuple[float | None, float | None] | None = None,
+    peak_window_s: tuple[float | None, float | None] | None = None,
+    integration_gate_s: tuple[float | None, float | None] | None = None,
+    polarity: Literal["positive", "negative"] = "positive",
+    integration_method: Literal["trapezoid", "sum"] = "trapezoid",
+    impedance_ohm: float | None = 50.0,
+    include_timing: bool = False,
+) -> pd.DataFrame:
+    """Extract per-run scalar pulse features with SEM uncertainty propagation from AverageWaveform(s).
+
+    Returns a tidy DataFrame (1 row per run) with ``peak_amplitude_v``, ``peak_amplitude_v_err``,
+    ``peak_time_s``, ``area_vs``, ``area_vs_err``, optional ``charge_c`` / ``charge_c_err``,
+    optional ``baseline_v`` / ``baseline_std_v``, and optional ``rise_time_s`` / ``fwhm_s``.
+    """
+    if isinstance(average_waveforms, AverageWaveform):
+        items = [(average_waveforms.run_name or "avg", average_waveforms)]
+    else:
+        items = list(average_waveforms.items())
+
+    sign = 1.0 if polarity == "positive" else -1.0
+    trapezoid_fn = getattr(np, "trapezoid", None) or np.trapz
+    rows: list[dict[str, float | int | str]] = []
+
+    for run_name, avg in items:
+        t = np.asarray(avg.time_axis_s, dtype=np.float64)
+        v = np.asarray(avg.mean_voltage_v, dtype=np.float64)
+        sem = np.asarray(avg.sem_voltage_v, dtype=np.float64)
+        if len(t) == 0:
+            continue
+
+        row: dict[str, float | int | str] = {
+            "run_name": run_name,
+            "num_waveforms_averaged": int(avg.num_waveforms_averaged),
+        }
+
+        if baseline_window_s is not None:
+            bm = np.ones(len(t), dtype=bool)
+            if baseline_window_s[0] is not None:
+                bm &= t >= baseline_window_s[0]
+            if baseline_window_s[1] is not None:
+                bm &= t <= baseline_window_s[1]
+            if np.any(bm):
+                row["baseline_v"] = float(np.mean(v[bm]))
+                row["baseline_std_v"] = float(np.std(v[bm], ddof=1)) if int(np.sum(bm)) > 1 else 0.0
+
+        # Peak amplitude & peak time inside peak_window_s
+        pm = np.ones(len(t), dtype=bool)
+        if peak_window_s is not None:
+            if peak_window_s[0] is not None:
+                pm &= t >= peak_window_s[0]
+            if peak_window_s[1] is not None:
+                pm &= t <= peak_window_s[1]
+        if not np.any(pm):
+            pm = np.ones(len(t), dtype=bool)
+        p_indices = np.flatnonzero(pm)
+        signed_v = sign * v[p_indices]
+        local_peak = int(np.argmax(signed_v))
+        peak_idx = int(p_indices[local_peak])
+        row["peak_amplitude_v"] = float(signed_v[local_peak])
+        row["peak_amplitude_v_err"] = float(sem[peak_idx]) if peak_idx < len(sem) else float("nan")
+        row["peak_time_s"] = float(t[peak_idx])
+
+        # Integral area & SEM-propagated uncertainty over integration_gate_s
+        gm = np.ones(len(t), dtype=bool)
+        if integration_gate_s is not None:
+            if integration_gate_s[0] is not None:
+                gm &= t >= integration_gate_s[0]
+            if integration_gate_s[1] is not None:
+                gm &= t <= integration_gate_s[1]
+        if not np.any(gm):
+            gm = np.ones(len(t), dtype=bool)
+        t_g = t[gm]
+        v_g = sign * v[gm]
+        sem_g = sem[gm] if len(sem) == len(t) else np.zeros_like(v_g)
+
+        if len(t_g) >= 2:
+            if integration_method == "sum":
+                dt_g = float(np.median(np.diff(t_g)))
+                area = float(np.sum(v_g) * dt_g)
+                area_err = float(np.sqrt(np.sum((sem_g * dt_g) ** 2)))
+            else:
+                area = float(trapezoid_fn(v_g, x=t_g))
+                weights = np.zeros(len(t_g), dtype=np.float64)
+                weights[0] = 0.5 * (t_g[1] - t_g[0])
+                weights[-1] = 0.5 * (t_g[-1] - t_g[-2])
+                if len(t_g) > 2:
+                    weights[1:-1] = 0.5 * (t_g[2:] - t_g[:-2])
+                area_err = float(np.sqrt(np.sum((weights * sem_g) ** 2)))
+        else:
+            area, area_err = 0.0, 0.0
+
+        row["area_vs"] = area
+        row["area_vs_err"] = area_err
+
+        if impedance_ohm is not None and impedance_ohm > 0:
+            row["charge_c"] = float(area / impedance_ohm)
+            row["charge_c_err"] = float(area_err / impedance_ohm)
+
+        if include_timing and len(t) >= 3:
+            dt_est = float(np.median(np.diff(t)))
+            tmp_meta = AcquisitionMetadata(
+                sample_interval_s=dt_est,
+                record_length=len(t),
+                num_acquisitions=1,
+                time_start_s=float(t[0]),
+                time_stop_s=float(t[-1] + dt_est),
+                impedance_ohm=impedance_ohm,
+                vertical_unit=avg.vertical_unit,
+            )
+            tmp_ds = WaveformDataset(run_name=run_name, time_axis_s=t, voltages=v[np.newaxis, :].astype(np.float32), metadata=tmp_meta)
+            row["rise_time_s"] = float(compute_rise_time(tmp_ds, polarity=polarity)[0])
+            row["fwhm_s"] = float(compute_fwhm(tmp_ds, polarity=polarity)[0])
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)

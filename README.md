@@ -21,7 +21,10 @@
 ## Documentation
 
 - **[User & API Guide (`docs/API_GUIDE.md`)](docs/API_GUIDE.md)**: Human-friendly handbook with end-to-end physics recipes (including folder-level multi-run comparisons on Google Colab) and practical usage instructions for every public function and class in `pulselab`.
-- **Maintenance policy**: Whenever a new public symbol is added to `pulselab.__all__`, it must be documented in `docs/API_GUIDE.md` (enforced automatically by `tests/test_api_guide_coverage.py`).
+- **[PulseLab Studio Guide (`docs/STUDIO_GUIDE.md`)](docs/STUDIO_GUIDE.md)**: Human-first handbook for `pulselab-studio`, covering the 3-zone workbench, logical structures (Shared Data Pool, Run Metadata, typed variables, pinning, scopes, visual preview/apply), every addable block, worked end-to-end examples with outputs, and Colab/Python export.
+- **Maintenance policy**:
+  - Whenever a new public symbol is added to `pulselab.__all__`, it must be documented in `docs/API_GUIDE.md` (enforced automatically by `tests/test_api_guide_coverage.py`).
+  - Whenever a block category, addable block, block label, built-in Compute preset, or Fit Function model is added, renamed, or removed in `pulselab-studio`, `docs/STUDIO_GUIDE.md` must be updated accordingly (enforced automatically by `tests/test_studio_guide_coverage.py`).
 
 ## Quick Installation
 

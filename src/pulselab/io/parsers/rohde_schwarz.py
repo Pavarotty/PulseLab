@@ -53,6 +53,10 @@ def _parse_header_line(raw_line: str) -> tuple[str, str] | None:
         return None
     if line.endswith(":"):
         line = line[:-1]
+    if not line:
+        return None
+    if ":" not in line:
+        return line.strip(), ""
 
     if line.startswith("CPgReferenceCurveAttributes:"):
         parts = line.split(":", 2)

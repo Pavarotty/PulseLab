@@ -141,3 +141,17 @@ def test_discover_and_load_folder_skips_wfm_duplicates(tmp_path: Path) -> None:
     removed = runs.remove("run_50V")
     assert removed.run_name == "run_50V"
     assert "run_50V" not in runs
+
+
+def test_rohde_schwarz_header_with_empty_value_key_loads_cleanly(tmp_path: Path) -> None:
+    waveforms = np.ones((2, 20), dtype=np.float32) * 0.01
+    header_path, _ = _write_rs_pair(tmp_path, "empty_val_run", waveforms)
+    # Append empty-value header lines (single trailing colon) past line 25
+    with header_path.open("a", encoding="utf-8") as handle:
+        handle.write("Comment:\nLabel:\n:\n")
+
+    assert pl.discover_run_files(tmp_path) == [header_path]
+    runs = pl.load_folder(tmp_path)
+    assert runs.names == ["empty_val_run"]
+    assert runs["empty_val_run"].metadata.raw_metadata["Comment"] == ""
+    assert runs["empty_val_run"].metadata.raw_metadata["Label"] == ""

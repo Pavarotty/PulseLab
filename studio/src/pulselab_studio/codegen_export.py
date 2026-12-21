@@ -18,7 +18,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from pulselab.codegen.naming import slugify_identifier
 from pulselab_studio.models import AnalysisTab, StudioSession
-from pulselab_studio.pipeline import resolve_visual_cut_axes, resolve_visual_cut_mode
+from pulselab_studio.pipeline import pretty_axis_label, resolve_visual_cut_axes, resolve_visual_cut_mode
 
 
 def _ns_expr(val_ns: Any) -> str:
@@ -66,7 +66,9 @@ def _emit_setup_code(
     lines.extend(
         [
             "",
+            "import fnmatch",
             "import math",
+            "import re",
             "import numpy as np",
             "import pandas as pd",
             "import plotly.graph_objects as go",
@@ -153,29 +155,32 @@ def _emit_tab_chunks(
 ) -> list[tuple[str, str]]:
     """Emit ordered ``("code" | "markdown", content)`` chunks for a single AnalysisTab.
 
-    ``section_note`` blocks produce true ``("markdown", ...)`` chunks so `.ipynb` notebooks
-    contain native Markdown cells and `.py` scripts contain clean `# %%` section comments!
+    Every enabled Studio block is emitted as its own dedicated cell so exported `.ipynb`
+    notebooks and `# %%`-delimited `.py` scripts stay cleanly compartmentalized:
+    - Tab input setup gets an initial compact code cell
+    - ``section_note`` blocks become native Markdown cells
+    - Every other enabled block becomes its own independent code cell
     """
     slug = slugify_identifier(tab.title, default=tab.tab_id)
     local_vars: dict[str, tuple[str, str]] = {}  # logical_name -> (python_var_name, kind)
     chunks: list[tuple[str, str]] = []
 
     raw_py_var = f"raw_runs_{slug}"
-    cur_code: list[str] = [f"# Analysis Tab: {tab.title}"]
+    pool_runs = set(session.raw_runs.names) if len(session.raw_runs) > 0 else set(session.run_records.keys())
+    setup_lines: list[str] = [f"# Analysis Tab: {tab.title}"]
     if tab.selected_runs:
-        sel = ", ".join(f"{rn!r}: raw_runs_pool[{rn!r}]" for rn in tab.selected_runs if rn in session.raw_runs)
-        cur_code.append(f"{raw_py_var} = pl.RunCollection({{{sel}}})")
+        sel = ", ".join(f"{rn!r}: raw_runs_pool[{rn!r}]" for rn in tab.selected_runs if rn in pool_runs)
+        setup_lines.append(f"{raw_py_var} = pl.RunCollection({{{sel}}})")
     else:
-        cur_code.append(f"{raw_py_var} = raw_runs_pool")
+        setup_lines.append(f"{raw_py_var} = raw_runs_pool")
+    chunks.append(("code", "\n".join(setup_lines)))
     local_vars["raw_runs"] = (raw_py_var, "runs")
     latest_runs_py = raw_py_var
 
-    def _flush_code() -> None:
-        nonlocal cur_code
-        body = "\n".join(cur_code).strip()
+    def _emit_code_cell(cell_lines: list[str]) -> None:
+        body = "\n".join(cell_lines).strip()
         if body:
             chunks.append(("code", body))
-        cur_code = []
 
     def _resolve_py_input(blk) -> tuple[str, str]:
         if blk.input_var:
@@ -203,16 +208,14 @@ def _emit_tab_chunks(
 
         # Section / Note -> Native Markdown cell (.ipynb) / section comment (.py)
         if btype == "section_note":
-            _flush_code()
             ntitle = str(p.get("title") or "").strip()
             ntext = str(p.get("text") or "").strip()
             md = f"### {ntitle}\n\n{ntext}".strip() if ntitle else ntext
             chunks.append(("markdown", md or "### Note"))
             continue
 
-        lines = cur_code
+        lines: list[str] = []
         out_py = _py_out(blk.output_var, blk.pin_output) if blk.output_var else ""
-        lines.append("")
 
         # Compute block (flexible multi-input Python transform)
         if btype == "compute_fn":
@@ -254,6 +257,7 @@ def _emit_tab_chunks(
                     shared_var_map[blk.output_var] = (out_py, out_kind)
                 if out_kind == "runs":
                     latest_runs_py = out_py
+            _emit_code_cell(lines)
             continue
 
         # Output cell (consumes multiple variables)
@@ -280,7 +284,8 @@ def _emit_tab_chunks(
                             "    for _pn in _fr.parameter_names:",
                             f"        _row[{pref!r} + _pn] = _fr.parameters[_pn]",
                             f"        _row[{pref!r} + _pn + '_err'] = _fr.uncertainties[_pn]",
-                            f"    _row[{pref + 'r_squared'!r}] = _fr.r_squared",
+                            f"    _row[{pref + 'p_value'!r}] = _fr.p_value",
+                            f"    _row[{pref + 'reduced_chi2'!r}] = _fr.reduced_chi2",
                         ]
                     )
                 elif sv_kind == "fit":
@@ -379,6 +384,7 @@ def _emit_tab_chunks(
                 local_vars[blk.output_var] = (out_py, "table")
                 if blk.pin_output:
                     shared_var_map[blk.output_var] = (out_py, "table")
+            _emit_code_cell(lines)
             continue
 
         in_py, in_kind = _resolve_py_input(blk)
@@ -464,18 +470,177 @@ def _emit_tab_chunks(
                 if bl_blk
                 else "None"
             )
-            lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
-            lines.append(
-                f"{out_py} = pl.extract_features_for_runs(\n"
-                f"    {in_py},\n"
-                f"    baseline_window_s={bl_expr},\n"
-                f"    peak_window_s=({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))}),\n"
-                f"    integration_gate_s=({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))}),\n"
-                f"    polarity={p.get('polarity', 'positive')!r},\n"
-                f"    integration_method={p.get('integration_method', 'trapezoid')!r},\n"
-                f"    include_timing={bool(p.get('include_timing', False))!r},\n"
-                ")"
-            )
+            lines.append(f"# [{blk.label} ({in_kind})] {in_py} -> {out_py}")
+            if in_kind == "runs":
+                emitted_out_kind = "features"
+                lines.append(
+                    f"{out_py} = pl.extract_features_for_runs(\n"
+                    f"    {in_py},\n"
+                    f"    baseline_window_s={bl_expr},\n"
+                    f"    peak_window_s=({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))}),\n"
+                    f"    integration_gate_s=({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))}),\n"
+                    f"    polarity={p.get('polarity', 'positive')!r},\n"
+                    f"    integration_method={p.get('integration_method', 'trapezoid')!r},\n"
+                    f"    include_timing={bool(p.get('include_timing', False))!r},\n"
+                    ")"
+                )
+            elif in_kind == "average_waveforms":
+                emitted_out_kind = "table"
+                lines.append(
+                    f"{out_py} = pl.extract_average_waveform_features(\n"
+                    f"    {in_py},\n"
+                    f"    baseline_window_s={bl_expr},\n"
+                    f"    peak_window_s=({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))}),\n"
+                    f"    integration_gate_s=({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))}),\n"
+                    f"    polarity={p.get('polarity', 'positive')!r},\n"
+                    f"    integration_method={p.get('integration_method', 'trapezoid')!r},\n"
+                    f"    include_timing={bool(p.get('include_timing', False))!r},\n"
+                    ")"
+                )
+            elif in_kind == "features":
+                emitted_out_kind = "table"
+                lines.extend(
+                    [
+                        "_ef_rows = []",
+                        f"for _rn, _ft in {in_py}.items():",
+                        "    _rd = {'run_name': _rn, 'num_active': _ft.num_active}",
+                        "    for _c in _ft.feature_columns:",
+                        "        _vals = _ft.column(_c, active_only=True)",
+                        "        _vals = _vals[np.isfinite(_vals)]",
+                        "        if len(_vals) > 0:",
+                        "            _sd = float(np.std(_vals, ddof=1)) if len(_vals) > 1 else 0.0",
+                        "            _rd[f'{_c}_mean'] = float(np.mean(_vals))",
+                        "            _rd[f'{_c}_mean_err'] = _sd / math.sqrt(len(_vals)) if len(_vals) > 1 else 0.0",
+                        "            _rd[f'{_c}_std'] = _sd",
+                        "            _rd[f'{_c}_median'] = float(np.median(_vals))",
+                        "    _ef_rows.append(_rd)",
+                        f"{out_py} = pd.DataFrame(_ef_rows)",
+                    ]
+                )
+            else:  # fit_collection | fit
+                emitted_out_kind = "table"
+                src_dict = in_py if in_kind == "fit_collection" else f"{{'fit': {in_py}}}"
+                lines.extend(
+                    [
+                        "_ef_rows = []",
+                        f"for _rn, _fr in {src_dict}.items():",
+                        "    _rd = {'run_name': _rn}",
+                        "    for _pn in _fr.parameter_names:",
+                        "        _rd[_pn] = _fr.parameters[_pn]",
+                        "        _rd[f'{_pn}_err'] = _fr.uncertainties[_pn]",
+                        "    _rd['p_value'] = _fr.p_value",
+                        "    _rd['reduced_chi2'] = _fr.reduced_chi2",
+                        "    _ef_rows.append(_rd)",
+                        f"{out_py} = pd.DataFrame(_ef_rows)",
+                    ]
+                )
+
+        elif btype == "split_runs":
+            emitted_out_kind = in_kind
+            smode = str(p.get("select_mode") or "pattern")
+            inv = bool(p.get("invert", False))
+            lines.append(f"# [Split Runs ({smode}, invert={inv})] {in_py} -> {out_py}")
+            if in_kind in ("runs", "features"):
+                names_expr = f"list({in_py}.names)"
+            elif in_kind in ("average_waveforms", "fit_collection"):
+                names_expr = f"list({in_py}.keys())"
+            else:
+                names_expr = f"list({in_py}['run_name'].astype(str))"
+            lines.append(f"_all_names = {names_expr}")
+            if smode == "manual":
+                lines.append(f"_sel_set = set({list(p.get('selected_names') or [])!r})")
+                lines.append("_matched = [n for n in _all_names if n in _sel_set]")
+            else:
+                pats = [tok.strip() for tok in str(p.get("pattern") or "").split(",") if tok.strip()]
+                use_re = bool(p.get("use_regex", False))
+                cs = bool(p.get("case_sensitive", False))
+                if not pats:
+                    lines.append("_matched = list(_all_names)")
+                elif use_re:
+                    flags_expr = "0" if cs else "re.IGNORECASE"
+                    lines.append(f"_matched = [n for n in _all_names if any(re.search(pat, n, flags={flags_expr}) for pat in {pats!r})]")
+                elif cs:
+                    lines.append(f"_matched = [n for n in _all_names if any(fnmatch.fnmatchcase(n, pat) for pat in {pats!r})]")
+                else:
+                    lines.append(f"_matched = [n for n in _all_names if any(fnmatch.fnmatchcase(n.lower(), pat.lower()) for pat in {pats!r})]")
+            lines.append("_excluded = [n for n in _all_names if n not in set(_matched)]")
+            if inv:
+                lines.append("_matched, _excluded = _excluded, _matched")
+
+            def _emit_slice_expr(names_var: str) -> str:
+                if in_kind == "runs":
+                    return f"pl.RunCollection({{rn: {in_py}[rn] for rn in {names_var} if rn in {in_py}}})"
+                if in_kind == "features":
+                    return f"pl.FeatureCollection({{rn: {in_py}[rn] for rn in {names_var} if rn in {in_py}}})"
+                if in_kind in ("average_waveforms", "fit_collection"):
+                    return f"{{rn: {in_py}[rn] for rn in {names_var} if rn in {in_py}}}"
+                return f"{in_py}[{in_py}['run_name'].astype(str).isin(set({names_var}))].reset_index(drop=True)"
+
+            lines.append(f"{out_py} = {_emit_slice_expr('_matched')}")
+            if in_kind == "runs":
+                latest_runs_py = out_py
+            if bool(p.get("emit_excluded", False)):
+                raw_ex = str(p.get("excluded_var") or "").strip()
+                excl_logical = slugify_identifier(raw_ex, default="") if raw_ex else f"{blk.output_var}_excluded"
+                excl_py = _py_out(excl_logical, blk.pin_output)
+                lines.append(f"{excl_py} = {_emit_slice_expr('_excluded')}")
+                local_vars[excl_logical] = (excl_py, in_kind)
+                if blk.pin_output:
+                    shared_var_map[excl_logical] = (excl_py, in_kind)
+
+        elif btype == "merge_runs":
+            src_runs = list(p.get("source_runs") or [])
+            merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
+            replace_orig = bool(p.get("replace_originals", False))
+            save_npz = bool(p.get("save_npz", False))
+            emit_standalone = bool(p.get("emit_standalone_var", False))
+            lines.append(f"# [Merge Runs] {src_runs!r} -> {merged_name!r} in {out_py}")
+            if len(src_runs) < 2:
+                lines.append(f"{out_py} = {in_py}  # Select 2+ runs in Merge Runs to concatenate")
+            else:
+                lines.extend(
+                    [
+                        f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
+                        f"_merged_ds = pl.merge_datasets([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True)",
+                        "_merge_set = set(_merge_src)",
+                        f"{out_py} = pl.RunCollection()",
+                        "_inserted = False",
+                        f"for _rn, _ds in {in_py}.items():",
+                        f"    if {replace_orig!r} and _rn in _merge_set:",
+                        "        if not _inserted:",
+                        f"            {out_py}.add(_merged_ds, name={merged_name!r})",
+                        "            _inserted = True",
+                        "        continue",
+                        f"    if _rn == {merged_name!r}:",
+                        "        continue",
+                        f"    {out_py}.add(_ds, name=_rn)",
+                        "if not _inserted:",
+                        f"    {out_py}.add(_merged_ds, name={merged_name!r})",
+                    ]
+                )
+                if save_npz:
+                    safe_mname = merged_name.replace("/", "_")
+                    lines.extend(
+                        [
+                            "if PROCESSED_DIR is not None:",
+                            f"    pl.save_dataset_cache(_merged_ds, PROCESSED_DIR / {safe_mname + '.npz'!r})",
+                        ]
+                    )
+                if emit_standalone:
+                    raw_sv = str(p.get("standalone_var") or "").strip()
+                    sv_logical = (
+                        slugify_identifier(raw_sv, default="")
+                        if raw_sv
+                        else slugify_identifier(merged_name, default="merged_run")
+                    )
+                    if sv_logical == blk.output_var:
+                        sv_logical = f"{sv_logical}_single"
+                    sv_py = _py_out(sv_logical, blk.pin_output)
+                    lines.append(f"{sv_py} = pl.RunCollection({{{merged_name!r}: _merged_ds}})")
+                    local_vars[sv_logical] = (sv_py, "runs")
+                    if blk.pin_output:
+                        shared_var_map[sv_logical] = (sv_py, "runs")
+            latest_runs_py = out_py
 
         elif btype == "visual_cut":
             cmode = resolve_visual_cut_mode(in_kind, p.get("cut_mode"))
@@ -592,6 +757,7 @@ def _emit_tab_chunks(
             fig_var = f"fig_{slug}_{fig_idx}"
             t_unit = p.get("time_unit", "ns")
             rn = p.get("run_name")
+            lines.append(f"# [{blk.label}] {in_py}")
             if in_kind == "average_waveforms":
                 vmode = p.get("view_mode", "multi_average")
                 rn_expr = repr(rn) if rn else f"next(iter({in_py}))"
@@ -617,6 +783,7 @@ def _emit_tab_chunks(
             log_y = bool(p.get("log_y", False))
             rn = p.get("run_name")
             rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            lines.append(f"# [{blk.label} ({dmode})] {col} from {in_py}")
             if dmode == "multi_hist":
                 lines.append(f"hists_{slug}_{fig_idx} = pl.compute_multi_run_histograms({in_py}, {col!r}, bins={bins})")
                 lines.append(f"{fig_var} = pl.plot_multi_run_histograms(hists_{slug}_{fig_idx}, normalize_area={bool(p.get('normalize_area', True))!r}, log_y={log_y!r})")
@@ -637,6 +804,7 @@ def _emit_tab_chunks(
             yc = p.get("y_column", "area_vs")
             rn = p.get("run_name")
             rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            lines.append(f"# [{blk.label} ({smode})] {yc} vs {xc} from {in_py}")
             if smode == "multi_scatter":
                 lines.append(f"{fig_var} = pl.plot_multi_run_scatter({in_py}, x_column={xc!r}, y_column={yc!r})")
             else:
@@ -666,30 +834,40 @@ def _emit_tab_chunks(
                 xc = p.get("x_column") or "x"
                 yc = p.get("y_column") or "y"
                 ec = p.get("y_err_column") or f"{yc}_err"
+                in_logical = tab.resolved_inputs.get(blk.block_id, blk.input_var)
+                in_var_meta = (tab.variables.get(in_logical) or session.shared_artifacts.get(in_logical))
+                col_labels = in_var_meta.metadata.get("column_labels") if (in_var_meta and isinstance(in_var_meta.metadata, dict)) else None
+                x_lbl = pretty_axis_label(xc, col_labels)
+                y_lbl = pretty_axis_label(yc, col_labels)
                 lines.extend(
                     [
-                        f"# [Fit Function ({mchoice})] {yc} vs {xc} from {in_py}",
+                        f"# [Fit Function ({mchoice})] {y_lbl} vs {x_lbl} from {in_py}",
                         f"_x = {in_py}[{xc!r}].to_numpy(dtype=float)",
                         f"_y = {in_py}[{yc!r}].to_numpy(dtype=float)",
                         f"_sig = {in_py}[{ec!r}].to_numpy(dtype=float) if ({use_err!r} and {ec!r} in {in_py}.columns) else None",
                         f"{out_py} = pl.fit_function(_x, _y, model_fn={mfn}, initial_guess={{{p.get('initial_guess', '')}}} or [1.0, 0.0], sigma=_sig, fit_range={fr_expr})",
                         f"print({out_py}.summary_text())",
-                        f"{fig_var} = pl.plot_xy_fit(_x, _y, fit_result={out_py}, y_err=_sig, x_label={xc!r}, y_label={yc!r})",
+                        f"{fig_var} = pl.plot_xy_fit(_x, _y, fit_result={out_py}, y_err=_sig, x_label={x_lbl!r}, y_label={y_lbl!r})",
                         f"{fig_var}.show()",
                     ]
                 )
             elif in_kind == "features" and (p.get("features_target") or "histogram") == "histogram":
                 col = p.get("metric", "area_vs")
                 bins = int(p.get("bins") or 120)
+                rebin_fit = bool(p.get("rebin_to_fit_range", True))
                 if is_batch_fit:
                     lines.append(f"# [Batch Fit Function ({mchoice})] {in_py} -> {out_py}")
                     lines.append(f"_per_run_ranges = {dict(p.get('run_ranges') or {})!r}" if p.get("per_run_ranges") else "_per_run_ranges = {}")
                     lines.append(f"{out_py} = {{}}")
                     lines.append(f"_hists_{fig_idx} = {{}}")
                     lines.append(f"for _rn, _ft in {in_py}.items():")
-                    lines.append(f"    _h = pl.compute_feature_histogram(_ft, {col!r}, bins={bins})")
-                    lines.append(f"    _hists_{fig_idx}[_rn] = _h")
                     lines.append(f"    _rng = tuple(_per_run_ranges[_rn]) if _rn in _per_run_ranges else {fr_expr}")
+                    if rebin_fit:
+                        lines.append("    _vrng = (_rng[0] - 0.05 * (_rng[1] - _rng[0]), _rng[1] + 0.05 * (_rng[1] - _rng[0])) if _rng is not None else None")
+                        lines.append(f"    _h = pl.compute_feature_histogram(_ft, {col!r}, bins={bins}, value_range=_vrng)")
+                    else:
+                        lines.append(f"    _h = pl.compute_feature_histogram(_ft, {col!r}, bins={bins})")
+                    lines.append(f"    _hists_{fig_idx}[_rn] = _h")
                     if mchoice == "gaussian":
                         lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_linear_background=False, use_poisson_errors={use_err!r})")
                     elif mchoice == "gaussian_linear":
@@ -704,7 +882,14 @@ def _emit_tab_chunks(
                     lines.append(f"{fig_var}.show()")
                 else:
                     rn_expr = f"{in_py}.names[0]"
-                    lines.append(f"fit_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
+                    lines.append(f"# [Fit Function ({mchoice})] {col} from {in_py} -> {out_py}")
+                    if rebin_fit and fmin is not None and fmax is not None:
+                        lo_e, hi_e = sorted((float(fmin), float(fmax)))
+                        pad_e = 0.05 * max(hi_e - lo_e, 1e-15)
+                        vr_expr = repr((lo_e - pad_e, hi_e + pad_e))
+                        lines.append(f"fit_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins}, value_range={vr_expr})")
+                    else:
+                        lines.append(f"fit_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
                     if mchoice == "gaussian":
                         lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background=False, use_poisson_errors={use_err!r})")
                     elif mchoice == "gaussian_linear":
@@ -750,6 +935,7 @@ def _emit_tab_chunks(
             mode = p.get("mode", "peaks_linear")
             rn = p.get("run_name")
             rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            lines.append(f"# [{blk.label} ({mode})] {in_py} -> {out_py}")
             if mode == "average_waveform_integral":
                 lines.append(f"{out_py} = pl.calibrate_single_cell_from_area(dataset={in_py}[{rn_expr}], method='average_waveform_integral')")
             else:
@@ -802,7 +988,8 @@ def _emit_tab_chunks(
             if blk.pin_output:
                 shared_var_map[blk.output_var] = (out_py, emitted_out_kind)
 
-    _flush_code()
+        _emit_code_cell(lines)
+
     return chunks
 
 
@@ -819,13 +1006,15 @@ def build_multi_tab_export(
 ) -> tuple[str, nbformat.NotebookNode]:
     """Generate clean standalone Python script and Colab .ipynb for chosen tabs in exact top-bar order."""
     ordered_ids = [tid for tid in session.tab_order if tid in set(selected_tab_ids)]
+    pool_names = session.raw_runs.names if len(session.raw_runs) > 0 else list(session.run_records.keys())
+    pool_set = set(pool_names)
 
     needed_runs: list[str] = []
     for tid in ordered_ids:
         tab = session.tabs[tid]
-        tab_runs = tab.selected_runs if tab.selected_runs else session.raw_runs.names
+        tab_runs = tab.selected_runs if tab.selected_runs else pool_names
         for rn in tab_runs:
-            if rn in session.raw_runs and rn not in needed_runs:
+            if rn in pool_set and rn not in needed_runs:
                 needed_runs.append(rn)
 
     proc_dir = session.processed_dir if session.prefer_processed_cache else ""
@@ -849,13 +1038,16 @@ def build_multi_tab_export(
         "# %% 2. Load Shared Data Pool\n" + data_code,
     ]
     for idx, (tab_title, chunks) in enumerate(tab_chunks, start=3):
-        parts: list[str] = [f"# %% {idx}. {tab_title}"]
+        parts: list[str] = []
+        code_idx = 0
         for ckind, content in chunks:
             if ckind == "markdown":
                 comment_lines = [f"# {ln}" if ln.strip() else "#" for ln in content.splitlines()]
                 parts.append("\n".join(["# %% [markdown]"] + comment_lines))
             else:
-                parts.append(content)
+                code_idx += 1
+                header = f"# %% {idx}. {tab_title}" if code_idx == 1 else f"# %% {idx}.{code_idx - 1} {tab_title}"
+                parts.append(f"{header}\n{content}")
         py_sections.append("\n\n".join(parts))
     script_str = "\n\n".join(py_sections) + "\n"
 

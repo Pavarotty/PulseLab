@@ -398,7 +398,7 @@ Frozen dataclass holding a 1D histogram with Poisson errors.
 
 ### `FitResult`
 Frozen dataclass returned by every fitting function.
-- **Fields**: `model_name`, `parameter_names`, `parameters` (dict), `uncertainties` (dict), `covariance` (2D array), `x_fit`, `y_fit`, `y_predicted`, `residuals`, `x_curve`, `y_curve`, `chi2`, `ndf`, `reduced_chi2`, `r_squared`, `fit_range`.
+- **Fields**: `model_name`, `parameter_names`, `parameters` (dict), `uncertainties` (dict), `covariance` (2D array), `x_fit`, `y_fit`, `y_predicted`, `residuals`, `x_curve`, `y_curve`, `chi2`, `ndf`, `reduced_chi2`, `p_value` (chi-square goodness-of-fit upper-tail probability when uncertainties are supplied), `r_squared`, `fit_range`.
 - **Methods**: `.evaluate(x)` to evaluate the fitted function at new points, `.summary_text()` for a formatted report.
 
 ### `SingleCellCalibration`
@@ -410,6 +410,24 @@ Frozen dataclass representing the 1-photoelectron (1-cell) response of a SiPM or
 Frozen dataclass containing photoelectron counts and crystal light yield with full error propagation.
 - **Fields**: `run_name`, `total_signal_value`, `total_signal_uncertainty`, `signal_unit`, `single_cell_calibration`, `photoelectrons`, `photoelectrons_uncertainty`, `energy_kev`, `light_yield_pe_per_mev`, `light_yield_uncertainty_pe_per_mev`, `photon_detection_efficiency`, `photons_per_mev`, `photons_per_mev_uncertainty`.
 - **Method**: `.summary_text()`.
+
+### Dataset Helper Functions
+
+#### `merge_datasets`
+Concatenates 2 or more compatible `WaveformDataset` objects (or a `RunCollection`) into a single combined `WaveformDataset` — ideal for combining repeated measurements taken under identical conditions to boost statistics.
+
+```python
+merged = pl.merge_datasets(
+    [runs["run_part1"], runs["run_part2"]],
+    run_name="CTC_50.1V_merged",
+    active_only=True,
+)
+```
+- **Parameters**:
+  - `datasets`: sequence of `WaveformDataset` objects or a `RunCollection` (at least 2 datasets with matching `record_length` and compatible `time_axis_s`).
+  - `run_name`: label assigned to the merged dataset.
+  - `active_only`: `True` (default) concatenates only currently active acquisitions so upstream masks stay respected and `.npz` caches remain compact; `False` preserves all rows and concatenates masks.
+- **Returns**: `WaveformDataset` (with combined `source_paths`, updated `num_acquisitions`, and `tags["merged_from"]`).
 
 ---
 
@@ -594,6 +612,23 @@ feature_collection = pl.extract_features_for_runs(
 )
 ```
 - **Returns**: `FeatureCollection`.
+
+#### `extract_average_waveform_features`
+Extracts per-run scalar pulse features **with SEM-propagated uncertainties** directly from an `AverageWaveform` or a `dict[str, AverageWaveform]`. Useful when you want low-noise pulse amplitudes, peak times, areas, charges, or timing quantities across runs for downstream calculations and trend fits.
+
+```python
+avg_table = pl.extract_average_waveform_features(
+    avgs,
+    baseline_window_s=(-140e-9, -20e-9),
+    peak_window_s=(-10e-9, 80e-9),
+    integration_gate_s=(-10e-9, 200e-9),
+    polarity="positive",
+    integration_method="trapezoid",
+    impedance_ohm=50.0,
+    include_timing=True,
+)
+```
+- **Returns**: `pandas.DataFrame` with one row per run (`run_name`, `num_waveforms_averaged`, `peak_amplitude_v`, `peak_amplitude_v_err`, `peak_time_s`, `area_vs`, `area_vs_err`, `charge_c`, `charge_c_err`, optional `baseline_v`, `baseline_std_v`, `rise_time_s`, `fwhm_s`).
 
 ---
 
