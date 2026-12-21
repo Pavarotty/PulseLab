@@ -47,24 +47,32 @@ Because every Studio block maps 1-to-1 to standard `pulselab` functions:
 
 ## 2. Launching Studio & Tour of the 3-Zone Workbench
 
-Start Studio locally from your terminal inside the project's virtual environment:
+Start Studio locally from your terminal inside the project's virtual environment (or run `./install.sh` / `.\install.ps1` once to create shortcuts automatically):
 
 ```bash
 # Option A: activate the virtual environment first
-source .venv/bin/activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pulselab-studio --port 8050
 
 # Option B: invoke the venv launcher directly without activating
 .venv/bin/pulselab-studio --port 8050
+
+# Dedicated frameless browser window (Chrome / Edge / Chromium; falls back to default browser)
+pulselab-studio --app
+
+# Native OS desktop window (requires the optional [desktop] extra / pywebview)
+pulselab-studio --desktop
 ```
 
-> *Tip:* If you want to run `pulselab-studio` from any terminal without activating `.venv`, symlink `.venv/bin/pulselab-studio` into `~/.local/bin/pulselab-studio` (or install `studio/` into your user environment).
+> *Tip:* Running `./install.sh --studio` (or `--desktop`) on Linux creates the `~/.local/bin/pulselab-studio` symlink and application menu entries automatically; on Windows, `.\install.ps1 -Mode studio` (or `desktop`) adds Desktop shortcuts.
 
 Useful launch flags:
+- `--app`: opens Studio in a dedicated frameless browser window (`--app=<url>`) with zero extra WebView dependencies.
+- `--desktop`: opens Studio in a native OS window via `pywebview` (install with `pip install "pulselab-studio[desktop]"`).
 - `--data-dir /path/to/your/runs`: pre-fills the folder browser in the **Data** tab on startup.
 - `--project /path/to/work.pulselab`: immediately reopens a saved `.pulselab` project on startup.
-- `--host 127.0.0.1` / `--port 8050`: bind address and port.
-- `--debug`: enables Dash hot-reloading during development.
+- `--host 127.0.0.1` / `--port 8050`: bind address and port (use `--port 0` to pick any free port; `--app` and `--desktop` automatically fall back to a free port if `8050` is busy).
+- `--debug`: enables Dash hot-reloading during development (standard server mode only).
 
 Then open `http://127.0.0.1:8050` in your browser. Studio opens on a clean, empty workspace divided into a top bar and three collapsible vertical zones:
 

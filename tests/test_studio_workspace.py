@@ -1787,3 +1787,68 @@ def test_v33_crop_time_window_to_fit_function_rebin_and_multi_gaussian_bugfix() 
     compile(script, "<crop_fit_export>", "exec")
     assert "value_range=" in script
     nbformat.validate(nb)
+
+
+def test_studio_app_and_desktop_launch_helpers(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import builtins
+    import socket
+
+    from pulselab_studio import app as studio_app
+
+    parser = studio_app.build_arg_parser()
+    args_default = parser.parse_args([])
+    assert args_default.app is False and args_default.desktop is False
+
+    args_app = parser.parse_args(["--app", "--port", "0"])
+    assert args_app.app is True and args_app.desktop is False and args_app.port == 0
+
+    args_desk = parser.parse_args(["--desktop", "--project", "work.pulselab"])
+    assert args_desk.desktop is True and args_desk.app is False and args_desk.project == "work.pulselab"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--app", "--desktop"])
+
+    # Wildcard hosts resolve to loopback URL
+    assert studio_app._build_server_url("0.0.0.0", 8050) == "http://127.0.0.1:8050"
+    assert studio_app._resolve_port("127.0.0.1", 0) > 0
+
+    # Busy port triggers automatic free-port fallback when allowed
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = int(blocker.getsockname()[1])
+        fallback_port = studio_app._resolve_port("127.0.0.1", busy_port, allow_fallback=True)
+        assert fallback_port != busy_port and fallback_port > 0
+
+    # --app uses Chromium binary when available
+    launched: list[list[str]] = []
+    monkeypatch.setattr(studio_app, "_find_chromium_binary", lambda: "/usr/bin/chromium")
+    monkeypatch.setattr(
+        studio_app.subprocess,
+        "Popen",
+        lambda cmd, **_kwargs: launched.append(list(cmd)),
+    )
+    assert studio_app._open_webapp_window("http://127.0.0.1:8050") == "app"
+    assert launched == [["/usr/bin/chromium", "--app=http://127.0.0.1:8050", "--new-window"]]
+
+    # --app falls back to default browser when no Chromium binary is found
+    opened_urls: list[str] = []
+    monkeypatch.setattr(studio_app, "_find_chromium_binary", lambda: None)
+    monkeypatch.setattr(studio_app.webbrowser, "open", lambda url, new=1: opened_urls.append(url) or True)
+    assert studio_app._open_webapp_window("http://127.0.0.1:8050") == "browser"
+    assert opened_urls == ["http://127.0.0.1:8050"]
+
+    # --desktop gives a helpful message and exits cleanly when pywebview is not installed
+    monkeypatch.undo()
+    real_import = builtins.__import__
+
+    def _no_webview(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "webview":
+            raise ImportError("No module named 'webview'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_webview)
+    with pytest.raises(SystemExit) as exc_info:
+        studio_app._run_desktop_mode(create_app(), "127.0.0.1", 0)
+    assert exc_info.value.code == 1
+    assert "pulselab-studio[desktop]" in capsys.readouterr().err

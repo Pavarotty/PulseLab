@@ -1,50 +1,215 @@
 # PulseLab
 
-**PulseLab** is a modular scientific Python library for oscilloscope waveform analysis, multi-run comparisons, arbitrary function fitting, and SiPM / crystal light-yield characterization, paired with a strictly decoupled visual application (`pulselab-studio`).
+**PulseLab** is a modular scientific Python library for oscilloscope waveform analysis, multi-run comparisons, arbitrary function fitting, and SiPM / crystal light-yield characterization, paired with a strictly decoupled visual workbench (**PulseLab Studio**, `pulselab-studio`).
 
-## Architecture & Decoupling
+> **New here?** Choose the version you need in the table below — you can install just the lightweight Python library (`pulselab`), or add the visual workbench (`pulselab-studio`) in **Browser / App mode** or **Native Desktop Window mode**.
 
-- **`pulselab` (root package, `src/pulselab/`)**: 100% standalone scientific backend. Zero UI dependencies (`numpy`, `scipy`, `pandas`, `plotly`, `nbformat`). Installs cleanly in Google Colab directly from GitHub.
-- **`pulselab-studio` (`studio/`)**: Separate graphical package (Plotly Dash) acting solely as an interactive visual wrapper and live code generator on top of `pulselab`.
+---
 
-## Key Features (v1 Core)
+## Which Version Should I Install?
 
-- **Extensible Oscilloscope I/O (`pulselab.io`)**: Adapter + Factory registry (`ParserRegistry`) with built-in **Rohde & Schwarz** `.csv` + `.Wfm.csv` loader, metadata inspector, and fast `.npz` caching.
-- **Atomic & Composable Pipeline (`pulselab.processing`, `pulselab.features`)**: Baseline estimation/subtraction, filtering, window cropping/alignment, peak amplitudes, integrated areas, charges ($Q = \text{Area}/R$), timing metrics (rise time, FWHM, ToT), and multi-run `RunCollection` / `FeatureCollection`.
-- **Arbitrary Function Fitting (`pulselab.analysis.fitting`)**: Fit any user-defined Python callable `f(x, *params)` with automatic parameter name discovery, bounds, weighted errors, $\chi^2/\text{ndf}$, $R^2$, plus built-in Gaussian, multi-Gaussian, linear, and single/double exponential models.
-- **Single-Cell Calibration & Crystal Light Yield (`pulselab.analysis.light_yield`)**:
-  - Single-cell calibration via **consecutive peak differences / linear finger fit** (`calibrate_single_cell_from_peaks`) or **direct single-cell area / average waveform integral** (`calibrate_single_cell_from_area`);
-  - Photoelectron conversion ($N_{\text{p.e.}} = \text{Area}_{\text{tot}} / A_{\text{cell}}$) and crystal light yield ($\text{p.e./MeV}$ and optional PDE-corrected $\text{ph/MeV}$) with full uncertainty propagation.
-- **Interactive Plotly Visuals (`pulselab.plotting`)**: Separate histograms, multi-run overlaid histograms and average waveforms, cross-metric scatter/density plots (e.g., Area vs Amplitude), persistence maps, and single-cell calibration diagnostics.
-- **Code Generation & Colab Export (`pulselab.codegen`)**: Readable variable names (no hashes/UUIDs), `.py` script generation, Colab-ready `.ipynb` export with automatic Markdown sections per plot, and controlled execution (`CodeRunner`).
+| Edition | Best for | Extra deps | Works on |
+| :--- | :--- | :--- | :--- |
+| **Core only (`pulselab`)** | Python scripts, Jupyter, Google Colab | None (NumPy, SciPy, Pandas, Plotly, nbformat) | Linux, Windows, macOS, Colab |
+| **Core + Studio (Web/App)** | Visual analysis in browser **or** dedicated frameless window (`--app`, zero extra WebView deps) | Dash, dash-mantine-components | Linux, Windows, macOS |
+| **Core + Studio (Desktop)** | Visual analysis in a native OS window (`--desktop`) + Web/App mode | + `pywebview` | Linux, Windows, macOS |
+| **Everything (`all`)** | Full suite + Google Drive URL/OAuth + static figure/parquet export | + `gdown`, Drive API, `kaleido`, `pyarrow` | Linux, Windows, macOS |
 
-## Documentation
+---
 
-- **[User & API Guide (`docs/API_GUIDE.md`)](docs/API_GUIDE.md)**: Human-friendly handbook with end-to-end physics recipes (including folder-level multi-run comparisons on Google Colab) and practical usage instructions for every public function and class in `pulselab`.
-- **[PulseLab Studio Guide (`docs/STUDIO_GUIDE.md`)](docs/STUDIO_GUIDE.md)**: Human-first handbook for `pulselab-studio`, covering the 3-zone workbench, logical structures (Shared Data Pool, Run Metadata, typed variables, pinning, scopes, visual preview/apply), every addable block, worked end-to-end examples with outputs, and Colab/Python export.
-- **Maintenance policy**:
-  - Whenever a new public symbol is added to `pulselab.__all__`, it must be documented in `docs/API_GUIDE.md` (enforced automatically by `tests/test_api_guide_coverage.py`).
-  - Whenever a block category, addable block, block label, built-in Compute preset, or Fit Function model is added, renamed, or removed in `pulselab-studio`, `docs/STUDIO_GUIDE.md` must be updated accordingly (enforced automatically by `tests/test_studio_guide_coverage.py`).
+## Easy Installation (Recommended)
 
-## Quick Installation
+Requires **Python 3.10+** (and `git` when installing directly from GitHub).
 
-### Local / GitHub Codespaces
+### Linux (and macOS) — [`install.sh`](install.sh)
+
+Clone the repository and run the installer (it asks interactively which edition to install, creates `.venv`, and adds a `~/.local/bin/pulselab-studio` symlink + Linux application menu shortcuts):
+
 ```bash
-pip install -e ".[dev]"
-pip install -e "./studio"
-pytest
-
-# Launch the interactive local GUI (PulseLab Studio)
-pulselab-studio --port 8050
+git clone https://github.com/Pavarotty/PulseLab.git
+cd PulseLab
+./install.sh
 ```
 
-### Google Colab (core library only)
+Or skip the prompt by passing a mode directly:
+
+```bash
+./install.sh --core      # Python library only (no GUI)
+./install.sh --studio    # Core + Studio (Browser & --app window)
+./install.sh --desktop   # Core + Studio + Native desktop window (pywebview)
+./install.sh --all       # Everything (adds [export,gdrive] + [desktop])
+```
+
+<details>
+<summary>Standalone install without cloning (one-liner)</summary>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Pavarotty/PulseLab/main/install.sh | bash -s -- --studio
+# Replace --studio with --core, --desktop, or --all
+# Add --no-shortcut to skip menu entries, or --venv /path/to/venv for a custom location.
+```
+</details>
+
+---
+
+### Windows (PowerShell) — [`install.ps1`](install.ps1)
+
+Clone the repository and run the installer in PowerShell (it creates `.venv` and adds Desktop shortcuts for Studio App and, if installed, Studio Desktop):
+
+```powershell
+git clone https://github.com/Pavarotty/PulseLab.git
+cd PulseLab
+.\install.ps1
+```
+
+Or pass a mode directly:
+
+```powershell
+.\install.ps1 -Mode core      # Python library only (no GUI)
+.\install.ps1 -Mode studio    # Core + Studio (Browser & --app window)
+.\install.ps1 -Mode desktop   # Core + Studio + Native desktop window (pywebview)
+.\install.ps1 -Mode all       # Everything (adds [export,gdrive] + [desktop])
+```
+
+<details>
+<summary>Standalone install without cloning (or if execution policy blocks scripts)</summary>
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Mode studio
+
+# Or directly from GitHub (installs into %LOCALAPPDATA%\PulseLab\.venv):
+irm https://raw.githubusercontent.com/Pavarotty/PulseLab/main/install.ps1 | iex
+```
+</details>
+
+---
+
+### Manual Installation (`pip`)
+
+If you prefer managing your own virtual environment:
+
+#### Google Colab (Core only)
 ```python
 !pip install -q git+https://github.com/Pavarotty/PulseLab.git
 import pulselab as pl
 ```
 
-## Quick Example
+#### Core only (from GitHub)
+```bash
+pip install git+https://github.com/Pavarotty/PulseLab.git
+# Optional extras: [export] (kaleido, pyarrow), [gdrive] (gdown, Google Drive API), [dev] (pytest, ruff)
+pip install "pulselab[export,gdrive] @ git+https://github.com/Pavarotty/PulseLab.git"
+```
+
+#### Core + Studio (from GitHub)
+```bash
+# Browser + dedicated --app window
+pip install "git+https://github.com/Pavarotty/PulseLab.git" \
+            "pulselab-studio @ git+https://github.com/Pavarotty/PulseLab.git#subdirectory=studio"
+
+# With native --desktop window (pywebview)
+pip install "git+https://github.com/Pavarotty/PulseLab.git" \
+            "pulselab-studio[desktop] @ git+https://github.com/Pavarotty/PulseLab.git#subdirectory=studio"
+```
+
+#### Developer setup (local clone)
+```bash
+pip install -e ".[dev]"
+pip install -e "./studio[desktop]"   # omit [desktop] if you don't need pywebview
+pytest
+```
+
+---
+
+## Launching PulseLab Studio
+
+After installing Studio (activate `.venv` first, or invoke `.venv/bin/pulselab-studio` / `.venv\Scripts\pulselab-studio.exe`):
+
+```bash
+# 1. Standard browser server mode
+pulselab-studio --port 8050
+
+# 2. Dedicated frameless browser window (Chrome / Edge / Chromium; falls back to default browser)
+pulselab-studio --app
+
+# 3. Native OS desktop window (requires the [desktop] extra / pywebview)
+pulselab-studio --desktop
+```
+
+Useful optional flags:
+- `--data-dir /path/to/runs`: pre-fills the **Data** folder browser on startup.
+- `--project /path/to/work.pulselab`: reopens a saved `.pulselab` project immediately on startup.
+- `--port 0`: automatically picks any free local port.
+- `--host 127.0.0.1`: bind address (default `127.0.0.1`).
+- `--debug`: enables Dash hot-reloading (standard server mode only).
+
+> **Note on Windows / Linux desktop shortcuts:** Running `install.sh` or `install.ps1` with Studio mode automatically creates shortcuts (**PulseLab Studio (App)** and, when installed, **PulseLab Studio (Desktop)**) so colleagues can launch Studio with a click.
+
+---
+
+## Updating
+
+If you cloned the repository, pull the latest changes and re-run the installer with your chosen mode:
+
+```bash
+# Linux / macOS
+git pull
+./install.sh --studio     # or --core / --desktop / --all
+```
+
+```powershell
+# Windows
+git pull
+.\install.ps1 -Mode studio   # or core / desktop / all
+```
+
+If you installed directly from GitHub without cloning, simply re-run the same `pip install --upgrade ...` or standalone installer command above.
+
+---
+
+## Key Features
+
+### `pulselab` Core Library (`src/pulselab/`)
+Zero UI dependencies — works identically in local scripts, Jupyter, and Google Colab:
+- **Extensible Oscilloscope I/O (`pulselab.io`)**: `ParserRegistry` with built-in **Rohde & Schwarz** `.csv` + `.Wfm.csv` loader, metadata-only inspection, flexible folder layouts, Google Drive sync (`rclone` / `gdown` / API), and fast binary `.npz` caching.
+- **Composable Processing & Features (`pulselab.processing`, `pulselab.features`)**: baseline estimation/subtraction, moving-average / Butterworth low-pass / Savitzky-Golay filtering, time alignment, window cropping, peak amplitudes, areas, charges ($Q = \text{Area}/R$), timing metrics (rise time, FWHM, ToT), and dataset merging (`merge_datasets`).
+- **Arbitrary Function Fitting (`pulselab.analysis.fitting`)**: fit any Python callable `f(x, *params)` with automatic parameter names, bounds, weighted errors, $\chi^2/\text{ndf}$, `p_value`, and $R^2$, plus built-in linear, Gaussian, Gaussian + linear background, multi-Gaussian, and single/double exponential models.
+- **Single-Cell Calibration & Crystal Light Yield (`pulselab.analysis.light_yield`)**: finger-spectrum peak calibration, direct single-cell area / average waveform integral calibration, photoelectron conversion, and PDE-corrected light yield with uncertainty propagation.
+- **Interactive Plotly Visuals (`pulselab.plotting`)**: overlaid waveforms, average waveforms, persistence maps, separate/multi-run histograms, 2D scatter/density plots, calibration diagnostics, and XY trend fits.
+- **Code Generation (`pulselab.codegen`)**: clean, readable `.py` scripts, Colab-ready `.ipynb` notebooks, and controlled execution (`CodeRunner`).
+
+### `pulselab-studio` Visual Workbench (`studio/`)
+Strictly decoupled Plotly Dash GUI built on top of `pulselab`:
+- **3-Zone Multi-Tab Workbench**: Shared Data Pool, automatic filename metadata parsing, 19 plug-and-play blocks across 5 categories, inline visual range/cut pickers, and sortable variable inspection tables.
+- **Dedicated Launch Modes**: standard browser server, frameless `--app` window, and native `--desktop` window (`pywebview`).
+- **Save & Reopen Projects (`.pulselab`)**: compact gzipped project files preserving tabs, blocks, metadata, and lightweight interactive plot/table previews without embedding raw waveforms.
+- **Multi-Tab & Live Export**: pin variables across tabs, merge runs (`Merge Runs`), run custom Python (`Compute` with Run Metadata sync), and export clean **one-cell-per-block** Google Colab `.ipynb` notebooks, `.py` scripts, or `.csv` feature tables.
+- **Responsive UX**: non-intrusive top-left activity spinner during heavy imports or computations and per-block incremental caching.
+
+---
+
+## Documentation
+
+- **[User & API Guide (`docs/API_GUIDE.md`)](docs/API_GUIDE.md)**: Human-first handbook with end-to-end physics recipes (including multi-run folder comparisons on Google Colab) and usage instructions for every public symbol in `pulselab`.
+- **[PulseLab Studio Guide (`docs/STUDIO_GUIDE.md`)](docs/STUDIO_GUIDE.md)**: Complete guide to the Studio workbench, logical structures, all 19 addable blocks, worked examples with outputs, `.pulselab` project files, and Colab export.
+- **Maintenance policy**:
+  - Every public symbol in `pulselab.__all__` must be documented in `docs/API_GUIDE.md` (enforced by `tests/test_api_guide_coverage.py`).
+  - Every category, block, label, Compute preset, Fit model, and Output mode in `pulselab-studio` must be documented in `docs/STUDIO_GUIDE.md` (enforced by `tests/test_studio_guide_coverage.py`).
+
+## Repository Layout
+
+```text
+PulseLab/
+├── src/pulselab/         # Standalone scientific backend (zero UI deps)
+├── studio/               # PulseLab Studio (Plotly Dash visual wrapper)
+├── docs/                 # API_GUIDE.md & STUDIO_GUIDE.md
+├── tests/                # Unit, integration & documentation-coverage tests
+├── install.sh            # Linux / macOS installer (--core | --studio | --desktop | --all)
+├── install.ps1           # Windows PowerShell installer (-Mode core|studio|desktop|all)
+└── pyproject.toml        # Core package metadata & optional extras
+```
+
+## Quick Python Example
 
 ```python
 import pulselab as pl
