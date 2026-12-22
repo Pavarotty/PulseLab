@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,10 @@ ParserRegistry.register(PulseLabNpzParser)
 def inspect_metadata(path: str | Path, format_name: str = "auto") -> AcquisitionMetadata:
     """Read acquisition metadata quickly without loading the full waveform matrix."""
     file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Waveform file not found: '{file_path}'")
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Expected a waveform file, but '{file_path}' is not a file.")
     parser = (
         ParserRegistry.detect_parser(file_path)
         if format_name == "auto"
@@ -75,6 +80,10 @@ def load_waveforms(
 ) -> WaveformDataset:
     """Load an oscilloscope waveform file into a standardized WaveformDataset."""
     file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Waveform file not found: '{file_path}'")
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Expected a waveform file, but '{file_path}' is not a file.")
     parser = (
         ParserRegistry.detect_parser(file_path)
         if format_name == "auto"
@@ -252,6 +261,7 @@ def load_folder(
 
     is_nested = effective_layout != "flat" and any(p.parent != root for p in files)
     sources: dict[str, Path] = {}
+    raw_sources: dict[str, Path] = {}
     for file_path in files:
         run_name = _infer_clean_run_name(root, file_path, recursive=is_nested)
         unique_name = run_name
@@ -261,6 +271,7 @@ def load_folder(
             suffix += 1
         cached = _find_cached_npz(unique_name, file_path, proc_root)
         sources[unique_name] = cached if cached is not None else file_path
+        raw_sources[unique_name] = file_path
 
     # Always auto-detect format per source when a .npz cache hit replaces a raw CSV
     collection = RunCollection()
@@ -273,5 +284,10 @@ def load_folder(
             max_acquisitions=max_acquisitions,
             dtype=dtype,
         )
+        raw_path = raw_sources[run_name]
+        if raw_path != source_path:
+            new_raw_meta = dict(dataset.metadata.raw_metadata)
+            new_raw_meta["raw_source_path"] = str(raw_path)
+            dataset = replace(dataset, metadata=replace(dataset.metadata, raw_metadata=new_raw_meta))
         collection.add(dataset, name=run_name)
     return collection

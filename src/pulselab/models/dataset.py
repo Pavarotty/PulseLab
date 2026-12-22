@@ -216,15 +216,17 @@ def merge_datasets(
     *,
     active_only: bool = True,
 ) -> WaveformDataset:
-    """Concatenate 2 or more compatible WaveformDatasets into a single merged WaveformDataset.
+    """Combine one or more compatible WaveformDatasets into a single WaveformDataset.
 
     All input datasets must share the same ``record_length`` and compatible ``time_axis_s``.
-    When ``active_only=True`` (default), only active acquisitions from each dataset are kept
-    so upstream event masks stay respected and saved ``.npz`` caches remain compact.
+    Passing a single dataset cleanly duplicates/renames it (applying the active mask when
+    ``active_only=True``). When ``active_only=True`` (default), only active acquisitions from
+    each dataset are kept so upstream event masks stay respected and saved ``.npz`` caches
+    remain compact.
     """
     ds_list = list(datasets.values()) if isinstance(datasets, RunCollection) else list(datasets)
-    if len(ds_list) < 2:
-        raise ValueError(f"merge_datasets requires at least 2 datasets, got {len(ds_list)}.")
+    if not ds_list:
+        raise ValueError("No datasets provided to merge_datasets.")
 
     cleaned_name = str(run_name or "").strip() or "merged_run"
     ref = ds_list[0]
@@ -276,7 +278,7 @@ def merge_datasets(
         record_length=int(ref_len),
         time_start_s=float(ref_time[0]),
         time_stop_s=float(ref_time[-1] + ref.metadata.sample_interval_s),
-        source_format="merged",
+        source_format="merged" if len(ds_list) > 1 else ref.metadata.source_format,
     )
 
     src_labels = ", ".join(ds.run_name for ds in ds_list)

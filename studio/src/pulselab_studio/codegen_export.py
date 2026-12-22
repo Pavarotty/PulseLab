@@ -62,7 +62,6 @@ def _emit_setup_code(
                     '    drive.mount("/content/drive")',
                 ]
             )
-    proc_line = f"PROCESSED_DIR = Path({processed_dir!r})" if processed_dir else "PROCESSED_DIR = None"
     lines.extend(
         [
             "",
@@ -76,27 +75,31 @@ def _emit_setup_code(
             "import pulselab as pl",
             "",
             f"DATA_DIR = Path({data_dir!r})",
-            proc_line,
         ]
     )
+    if processed_dir:
+        lines.append(f"PROCESSED_DIR = Path({processed_dir!r})")
     return "\n".join(lines)
 
 
-def _emit_data_pool_code(session: StudioSession, needed_runs: list[str]) -> str:
+def _emit_data_pool_code(
+    session: StudioSession,
+    needed_runs: list[str],
+    processed_dir: str = "",
+) -> str:
     if not needed_runs:
         lines = ["# No runs loaded in the shared Data Pool yet.", "raw_runs_pool = pl.RunCollection()", "run_metadata = {}"]
         return "\n".join(lines)
 
-    use_cache_helper = bool(session.processed_dir and session.prefer_processed_cache)
+    use_cache_helper = bool(processed_dir)
     lines = ["# Load shared Data Pool runs"]
     if use_cache_helper:
         lines.extend(
             [
                 "def _load_run(raw_rel: str, run_name: str, max_acquisitions=None):",
-                "    if PROCESSED_DIR is not None:",
-                '        cached = PROCESSED_DIR / f"{run_name}.npz"',
-                "        if cached.exists():",
-                "            return pl.load_waveforms(cached, run_name=run_name, max_acquisitions=max_acquisitions)",
+                '    cached = PROCESSED_DIR / f"{run_name}.npz"',
+                "    if cached.exists():",
+                "        return pl.load_waveforms(cached, run_name=run_name, max_acquisitions=max_acquisitions)",
                 "    return pl.load_waveforms(DATA_DIR / raw_rel, run_name=run_name, max_acquisitions=max_acquisitions)",
                 "",
             ]
@@ -152,6 +155,7 @@ def _emit_tab_chunks(
     session: StudioSession,
     tab: AnalysisTab,
     shared_var_map: dict[str, tuple[str, str]],
+    has_processed_dir: bool = False,
 ) -> list[tuple[str, str]]:
     """Emit ordered ``("code" | "markdown", content)`` chunks for a single AnalysisTab.
 
@@ -595,8 +599,8 @@ def _emit_tab_chunks(
             save_npz = bool(p.get("save_npz", False))
             emit_standalone = bool(p.get("emit_standalone_var", False))
             lines.append(f"# [Merge Runs] {src_runs!r} -> {merged_name!r} in {out_py}")
-            if len(src_runs) < 2:
-                lines.append(f"{out_py} = {in_py}  # Select 2+ runs in Merge Runs to concatenate")
+            if not src_runs:
+                lines.append(f"{out_py} = {in_py}  # Select runs in Merge Runs")
             else:
                 lines.extend(
                     [
@@ -618,14 +622,9 @@ def _emit_tab_chunks(
                         f"    {out_py}.add(_merged_ds, name={merged_name!r})",
                     ]
                 )
-                if save_npz:
+                if save_npz and has_processed_dir:
                     safe_mname = merged_name.replace("/", "_")
-                    lines.extend(
-                        [
-                            "if PROCESSED_DIR is not None:",
-                            f"    pl.save_dataset_cache(_merged_ds, PROCESSED_DIR / {safe_mname + '.npz'!r})",
-                        ]
-                    )
+                    lines.append(f"pl.save_dataset_cache(_merged_ds, PROCESSED_DIR / {safe_mname + '.npz'!r})")
                 if emit_standalone:
                     raw_sv = str(p.get("standalone_var") or "").strip()
                     sv_logical = (
@@ -1003,6 +1002,7 @@ def build_multi_tab_export(
     github_repo_url: str = "https://github.com/Pavarotty/PulseLab.git",
     auto_install: bool = True,
     mount_drive: bool = True,
+    processed_dir: str | None = None,
 ) -> tuple[str, nbformat.NotebookNode]:
     """Generate clean standalone Python script and Colab .ipynb for chosen tabs in exact top-bar order."""
     ordered_ids = [tid for tid in session.tab_order if tid in set(selected_tab_ids)]
@@ -1017,20 +1017,27 @@ def build_multi_tab_export(
             if rn in pool_set and rn not in needed_runs:
                 needed_runs.append(rn)
 
-    proc_dir = session.processed_dir if session.prefer_processed_cache else ""
+    # In Colab + Drive mode, NEVER leak the local Linux processed_dir unless explicitly specified.
+    if processed_dir is not None:
+        proc_dir = str(processed_dir).strip()
+    elif execution_mode == "colab_drive":
+        proc_dir = ""
+    else:
+        proc_dir = str(session.processed_dir or "").strip() if session.prefer_processed_cache else ""
+
     setup_py = _emit_setup_code(
         execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=False, processed_dir=proc_dir
     )
     setup_nb = _emit_setup_code(
         execution_mode, data_dir, github_repo_url, auto_install, mount_drive, for_notebook=True, processed_dir=proc_dir
     )
-    data_code = _emit_data_pool_code(session, needed_runs)
+    data_code = _emit_data_pool_code(session, needed_runs, processed_dir=proc_dir)
 
     shared_var_map: dict[str, tuple[str, str]] = {}
     tab_chunks: list[tuple[str, list[tuple[str, str]]]] = []
     for tid in ordered_ids:
         tab = session.tabs[tid]
-        tab_chunks.append((tab.title, _emit_tab_chunks(session, tab, shared_var_map)))
+        tab_chunks.append((tab.title, _emit_tab_chunks(session, tab, shared_var_map, has_processed_dir=bool(proc_dir))))
 
     py_sections = [
         f'"""{title}\n\n{description}\n"""',

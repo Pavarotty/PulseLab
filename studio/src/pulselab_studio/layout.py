@@ -33,12 +33,19 @@ from pulselab_studio.pipeline import (
     FIT_MODEL_OPTIONS,
     available_output_param_options,
     collect_output_source_vars,
-    compute_settings_status,
     empty_figure,
     ensure_variable_table,
     pretty_axis_label,
     resolve_visual_cut_axes,
     resolve_visual_cut_mode,
+)
+from pulselab_studio.theme import (
+    STUDIO_THEMES,
+    apply_theme_to_figure,
+    build_mantine_theme,
+    build_theme_css_vars,
+    resolve_theme,
+    theme_select_options,
 )
 
 # ---------------------------------------------------------------------------
@@ -165,7 +172,7 @@ def render_sortable_table(
                         "whiteSpace": "nowrap",
                     },
                 ),
-                style={"backgroundColor": "#f1f3f5" if is_active else "#f8f9fa", "position": "sticky", "top": 0, "zIndex": 2},
+                style={"backgroundColor": "var(--pl-bg-subtle-hover)" if is_active else "var(--pl-bg-subtle)", "position": "sticky", "top": 0, "zIndex": 2},
             )
         )
     body_trs = [
@@ -178,7 +185,7 @@ def render_sortable_table(
         style={
             "maxHeight": max_height,
             "overflow": "auto",
-            "border": "1px solid #dee2e6",
+            "border": "1px solid var(--pl-border)",
             "borderRadius": "4px",
             "marginTop": "6px",
         },
@@ -247,20 +254,33 @@ def _scope_badge(tab: AnalysisTab, blk: PipelineBlock) -> dmc.Badge:
 
 def render_settings_status_bar(state: str, color: str, message: str) -> dmc.Paper:
     """Compact permanent foolproof indicator bar below 'Apply Settings'."""
-    bg_map = {"teal": "teal.0", "orange": "orange.0", "red": "red.0", "gray": "gray.0"}
-    txt_map = {"teal": "teal.9", "orange": "orange.9", "red": "red.9", "gray": "dimmed"}
+    bg_map = {
+        "teal": "var(--mantine-color-teal-light)",
+        "orange": "var(--mantine-color-orange-light)",
+        "red": "var(--mantine-color-red-light)",
+        "gray": "var(--pl-bg-subtle)",
+    }
+    txt_map = {
+        "teal": "var(--mantine-color-teal-light-color)",
+        "orange": "var(--mantine-color-orange-light-color)",
+        "red": "var(--mantine-color-red-light-color)",
+        "gray": "var(--pl-text-muted)",
+    }
     dot_map = {"teal": "●", "orange": "●", "red": "▲", "gray": "○"}
+    txt_color = txt_map.get(color, "var(--pl-text-muted)")
     return dmc.Paper(
         withBorder=True,
         radius="sm",
         px="xs",
         py=4,
-        bg=bg_map.get(color, "gray.0"),
-        style={"borderColor": f"var(--mantine-color-{color}-4)" if color != "gray" else "#dee2e6"},
+        style={
+            "backgroundColor": bg_map.get(color, "var(--pl-bg-subtle)"),
+            "borderColor": f"var(--mantine-color-{color}-6)" if color != "gray" else "var(--pl-border)",
+        },
         children=dmc.Group(
             [
-                dmc.Text(dot_map.get(color, "●"), size="xs", fw=700, c=txt_map.get(color, "dimmed")),
-                dmc.Text(message, size="xs", fw=600, c=txt_map.get(color, "dimmed"), lineClamp=2, style={"flex": 1}),
+                dmc.Text(dot_map.get(color, "●"), size="xs", fw=700, style={"color": txt_color}),
+                dmc.Text(message, size="xs", fw=600, lineClamp=2, style={"flex": 1, "color": txt_color}),
             ],
             gap=6,
             wrap="nowrap",
@@ -345,13 +365,15 @@ def render_loaded_data_panel(session: StudioSession, tab: AnalysisTab) -> dmc.St
                 withBorder=True,
                 p="xs",
                 radius="sm",
-                bg="orange.0",
-                style={"borderColor": "var(--mantine-color-orange-4)"},
+                style={
+                    "backgroundColor": "var(--mantine-color-orange-light)",
+                    "borderColor": "var(--mantine-color-orange-6)",
+                },
                 children=dmc.Stack(
                     [
                         dmc.Group(
                             [
-                                dmc.Text("Saved Project Data", size="xs", fw=700, c="orange.9"),
+                                dmc.Text("Saved Project Data", size="xs", fw=700, style={"color": "var(--mantine-color-orange-light-color)"}),
                                 dmc.Badge(f"{len(exp_names)} expected", size="xs", color="orange", variant="light"),
                             ],
                             justify="space-between",
@@ -360,7 +382,7 @@ def render_loaded_data_panel(session: StudioSession, tab: AnalysisTab) -> dmc.St
                             f"Project '{session.restored_project_name or 'project.pulselab'}' is showing saved previews. "
                             "Re-import the original data to edit parameters or recompute.",
                             size="xs",
-                            c="orange.9",
+                            style={"color": "var(--mantine-color-orange-light-color)"},
                         ),
                         dmc.Text(f"Folder: {folder_txt}", size="10px", c="dimmed", lineClamp=2),
                         dmc.Text(f"Runs: {preview_list or 'none'}", size="10px", c="dimmed", lineClamp=2),
@@ -379,7 +401,7 @@ def render_loaded_data_panel(session: StudioSession, tab: AnalysisTab) -> dmc.St
             withBorder=True,
             p="xs",
             radius="sm",
-            bg="gray.0",
+            style={"backgroundColor": "var(--pl-bg-subtle)"},
             children=dmc.Stack(
                 [
                     dmc.Group(
@@ -504,7 +526,7 @@ def render_loaded_data_panel(session: StudioSession, tab: AnalysisTab) -> dmc.St
                     withBorder=True,
                     p=6,
                     radius="xs",
-                    bg="gray.0",
+                    style={"backgroundColor": "var(--pl-bg-subtle)"},
                     children=dmc.Stack(
                         [
                             html.Div(
@@ -714,6 +736,7 @@ def render_pipeline_list(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
         item_children: list[Any] = [
             dmc.Group(
                 [
+                    html.Span("⋮⋮", className="pl-pipe-grip", title="Drag to reorder"),
                     dmc.Button(
                         f"{idx + 1}. {blk.label}",
                         id={"type": "btn-pipe-select", "block_id": blk.block_id},
@@ -845,7 +868,18 @@ def render_pipeline_list(session: StudioSession, tab: AnalysisTab) -> dmc.Stack:
             )
 
         rows.append(
-            dmc.Paper(withBorder=True, p="xs", radius="sm", style=border_style, children=dmc.Stack(item_children, gap=2))
+            html.Div(
+                className="pl-pipe-item",
+                draggable="true",
+                **{"data-block-id": blk.block_id, "data-block-idx": str(idx)},
+                children=dmc.Paper(
+                    withBorder=True,
+                    p="xs",
+                    radius="sm",
+                    style=border_style,
+                    children=dmc.Stack(item_children, gap=2),
+                ),
+            )
         )
     return dmc.Stack(rows, gap="xs")
 
@@ -901,20 +935,25 @@ def _render_note_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
     ]
     if body_txt and not blk.collapsed:
         children.append(
-            dcc.Markdown(body_txt, style={"fontSize": "13px", "marginTop": "4px", "marginBottom": "0px", "color": "#495057"})
+            dcc.Markdown(
+                body_txt,
+                className="pl-md-note",
+                style={"fontSize": "13px", "marginTop": "4px", "marginBottom": "0px", "color": "var(--pl-text-muted)"},
+            )
         )
     return dmc.Paper(
         id={"type": "cell-card", "block_id": blk.block_id},
         withBorder=True,
         p="xs",
         radius="md",
-        bg="gray.0",
-        style=border_style,
+        style={**border_style, "backgroundColor": "var(--pl-bg-subtle)"},
         children=children,
     )
 
 
-def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Paper:
+def _render_operation_card(
+    idx: int, blk: PipelineBlock, tab: AnalysisTab, active_theme: dict[str, Any]
+) -> dmc.Paper:
     is_sel = blk.block_id == tab.selected_block_id
     border_style = {"borderColor": "#228be6", "borderWidth": "2px"} if is_sel else {}
     in_name = tab.resolved_inputs.get(blk.block_id, blk.input_var or "auto")
@@ -1026,11 +1065,12 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
     ]
 
     if can_show_picker and blk.show_inline_picker:
-        picker_fig = (
+        raw_picker_fig = (
             res.picker_figure
             if (res and res.picker_figure is not None)
             else empty_figure("Load data in the Data tab to pick range visually.", height=250)
         )
+        picker_fig = apply_theme_to_figure(raw_picker_fig, active_theme)
         picker_opts = [{"value": "__COMPARE_AVG__", "label": f"Compare All ({len(scoped_run_names)} runs)"}] + [
             {"value": rn, "label": rn} for rn in scoped_run_names
         ]
@@ -1098,13 +1138,14 @@ def _render_operation_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dm
         withBorder=True,
         p="xs",
         radius="md",
-        bg="gray.0" if not blk.last_error else "red.0",
-        style=border_style,
+        style={**border_style, "backgroundColor": "var(--pl-bg-error)" if blk.last_error else "var(--pl-bg-subtle)"},
         children=body,
     )
 
 
-def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Paper:
+def _render_plot_card(
+    idx: int, blk: PipelineBlock, tab: AnalysisTab, active_theme: dict[str, Any]
+) -> dmc.Paper:
     is_sel = blk.block_id == tab.selected_block_id
     border_style = {"borderColor": "#228be6", "borderWidth": "2px"} if is_sel else {}
     in_name = tab.resolved_inputs.get(blk.block_id, blk.input_var or "auto")
@@ -1161,7 +1202,8 @@ def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
     if not blk.collapsed:
         is_table_only = blk.block_type == "output_view" and (blk.params.get("output_mode") or "table") == "table" and not (res and res.error)
         if not is_table_only:
-            fig = res.figure if (res and res.figure is not None) else empty_figure("Load data in the Data tab to render plot.")
+            raw_fig = res.figure if (res and res.figure is not None) else empty_figure("Load data in the Data tab to render plot.")
+            fig = apply_theme_to_figure(raw_fig, active_theme)
             can_drag_shapes = blk.block_type in ("waveform_view", "curve_fit")
             children.append(
                 dcc.Graph(
@@ -1217,6 +1259,11 @@ def _render_plot_card(idx: int, blk: PipelineBlock, tab: AnalysisTab) -> dmc.Pap
 
 
 def render_center_canvas(tab: AnalysisTab, session: StudioSession | None = None) -> Any:
+    active_theme = (
+        session.active_theme
+        if (session is not None and isinstance(session.active_theme, dict) and session.active_theme)
+        else resolve_theme()
+    )
     banner_nodes: list[Any] = []
     if session is not None and session.needs_data_reimport:
         n_exp = len(session.run_records)
@@ -1288,10 +1335,10 @@ def render_center_canvas(tab: AnalysisTab, session: StudioSession | None = None)
             _flush_plots()
             flow_elements.append(_render_note_card(idx, blk, tab))
         elif blk.produces_plot:
-            plot_buffer.append(_render_plot_card(idx, blk, tab))
+            plot_buffer.append(_render_plot_card(idx, blk, tab, active_theme))
         else:
             _flush_plots()
-            flow_elements.append(_render_operation_card(idx, blk, tab))
+            flow_elements.append(_render_operation_card(idx, blk, tab, active_theme))
     _flush_plots()
 
     return dmc.Stack(flow_elements, gap="sm")
@@ -1760,8 +1807,8 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
             [
                 dmc.MultiSelect(
                     id={"type": "param-instant", "key": "source_runs"},
-                    label="Runs to merge (pick 2 or more)",
-                    placeholder="Select 2+ runs from input collection",
+                    label="Runs to merge",
+                    placeholder="Select runs from input collection",
                     value=[r for r in (p.get("source_runs") or []) if r in avail_run_names],
                     data=avail_run_names,
                     size="xs",
@@ -2475,9 +2522,14 @@ def render_variables_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.
 def build_layout(
     default_data_dir: str | None = None,
     initial_session_id: str | None = None,
+    initial_theme: dict[str, Any] | None = None,
 ) -> dmc.MantineProvider:
     initial_dir = default_data_dir or str(Path.cwd())
     initial_session = initial_session_id or str(uuid.uuid4())
+    active_theme = initial_theme if isinstance(initial_theme, dict) and initial_theme else resolve_theme()
+    theme_name = str(active_theme.get("name") or "soft_dark")
+    if theme_name not in STUDIO_THEMES:
+        theme_name = "soft_dark"
     initial_remotes = pl.list_rclone_remotes()
     initial_subfolders = list_immediate_subfolders(initial_dir)
 
@@ -2539,6 +2591,14 @@ def build_layout(
                             size="xs",
                             data=[{"value": "1", "label": "1 Col"}, {"value": "2", "label": "2 Col"}],
                         ),
+                        dmc.Select(
+                            id="select-studio-theme",
+                            value=theme_name,
+                            data=theme_select_options(),
+                            allowDeselect=False,
+                            size="xs",
+                            style={"width": "108px"},
+                        ),
                         dmc.Button("Right ☰", id="btn-toggle-right", size="compact-xs", variant="subtle"),
                     ],
                     gap="xs",
@@ -2555,9 +2615,15 @@ def build_layout(
 
     left_navbar = dmc.AppShellNavbar(
         p="xs",
-        children=html.Div(
-            style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
-            children=dmc.Tabs(
+        children=[
+            html.Div(
+                id="pl-resize-left",
+                className="pl-resize-handle",
+                title="Drag to resize sidebar (double-click to reset)",
+            ),
+            html.Div(
+                style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
+                children=dmc.Tabs(
                 id="left-sidebar-tabs",
                 value="left-data",
                 children=[
@@ -2690,10 +2756,11 @@ def build_layout(
                                                                                 "overflow": "auto",
                                                                                 "fontSize": "11px",
                                                                                 "lineHeight": "1.35",
-                                                                                "backgroundColor": "#f8f9fa",
+                                                                                "backgroundColor": "var(--pl-bg-code)",
                                                                                 "padding": "8px",
                                                                                 "borderRadius": "4px",
-                                                                                "border": "1px solid #dee2e6",
+                                                                                "border": "1px solid var(--pl-border)",
+                                                                                "color": "var(--pl-text)",
                                                                                 "margin": 0,
                                                                                 "whiteSpace": "pre",
                                                                             },
@@ -2811,13 +2878,20 @@ def build_layout(
                 ],
             ),
         ),
+        ],
     )
 
     right_aside = dmc.AppShellAside(
         p="xs",
-        children=html.Div(
-            style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
-            children=dmc.Tabs(
+        children=[
+            html.Div(
+                id="pl-resize-right",
+                className="pl-resize-handle",
+                title="Drag to resize sidebar (double-click to reset)",
+            ),
+            html.Div(
+                style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
+                children=dmc.Tabs(
                 id="right-sidebar-tabs",
                 value="right-settings",
                 children=[
@@ -2863,6 +2937,7 @@ def build_layout(
                 ],
             ),
         ),
+        ],
     )
 
     export_modal = dmc.Modal(
@@ -2903,6 +2978,13 @@ def build_layout(
                                 ],
                             ),
                             dmc.TextInput(id="input-colab-data-dir", label="DATA_DIR path", value="/content/drive/MyDrive/PulseLabData", size="xs"),
+                            dmc.TextInput(
+                                id="input-export-processed-dir",
+                                label="PROCESSED_DIR path (optional .npz cache)",
+                                placeholder="Leave empty to load raw CSVs from DATA_DIR",
+                                value="",
+                                size="xs",
+                            ),
                             dmc.TextInput(id="input-github-url", label="GitHub repo URL", value="https://github.com/Pavarotty/PulseLab.git", size="xs"),
                             dmc.Group(
                                 [
@@ -3003,6 +3085,25 @@ def build_layout(
                                             color="teal",
                                             fullWidth=True,
                                         ),
+                                        dmc.Divider(label="or save directly to local path", labelPosition="center"),
+                                        dmc.Group(
+                                            [
+                                                dmc.TextInput(
+                                                    id="input-project-save-path",
+                                                    placeholder=str(Path(initial_dir) / "pulselab_project.pulselab"),
+                                                    size="xs",
+                                                    style={"flex": 1},
+                                                ),
+                                                dmc.Button(
+                                                    "Save",
+                                                    id="btn-save-project-path",
+                                                    size="xs",
+                                                    variant="light",
+                                                    color="teal",
+                                                ),
+                                            ],
+                                            gap=4,
+                                        ),
                                     ],
                                     gap="xs",
                                 ),
@@ -3029,13 +3130,13 @@ def build_layout(
                                             children=html.Div(
                                                 "Drag & drop a .pulselab file here, or click to browse",
                                                 style={
-                                                    "border": "1px dashed #228be6",
+                                                    "border": "1px dashed var(--mantine-color-blue-5)",
                                                     "borderRadius": "6px",
                                                     "padding": "18px 10px",
                                                     "textAlign": "center",
                                                     "fontSize": "12px",
-                                                    "color": "#1971c2",
-                                                    "backgroundColor": "#f8f9fa",
+                                                    "color": "var(--mantine-color-blue-4)",
+                                                    "backgroundColor": "var(--pl-bg-subtle)",
                                                     "cursor": "pointer",
                                                 },
                                             ),
@@ -3072,29 +3173,37 @@ def build_layout(
     )
 
     return dmc.MantineProvider(
-        theme={"primaryColor": "blue"},
-        children=[
-            dcc.Store(id="session-id-store", data=initial_session),
-            dcc.Store(id="rev-store", data={"rev": 0, "targets": "all"}),
-            dcc.Store(id="sidebar-ui-store", data={"left_open": True, "right_open": True}),
-            dcc.Download(id="download-ipynb"),
-            dcc.Download(id="download-py"),
-            dcc.Download(id="download-csv"),
-            dcc.Download(id="download-project"),
-            project_modal,
-            export_modal,
-            dmc.AppShell(
-                id="studio-appshell",
-                header={"height": 54},
-                navbar={"width": 320, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
-                aside={"width": 355, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
-                padding="sm",
-                children=[
-                    header,
-                    left_navbar,
-                    dmc.AppShellMain(html.Div(id="center-canvas-grid")),
-                    right_aside,
-                ],
-            ),
-        ],
+        id="studio-mantine-provider",
+        forceColorScheme=str(active_theme.get("color_scheme") or "dark"),
+        theme=build_mantine_theme(active_theme),
+        children=html.Div(
+            id="studio-theme-root",
+            style=build_theme_css_vars(active_theme),
+            children=[
+                dcc.Store(id="session-id-store", data=initial_session),
+                dcc.Store(id="rev-store", data={"rev": 0, "targets": "all"}),
+                dcc.Store(id="sidebar-ui-store", data={"left_open": True, "right_open": True}),
+                dcc.Store(id="sidebar-width-store", data={"left_width": 320, "right_width": 355}),
+                dcc.Store(id="pipeline-reorder-store", data=None),
+                dcc.Download(id="download-ipynb"),
+                dcc.Download(id="download-py"),
+                dcc.Download(id="download-csv"),
+                dcc.Download(id="download-project"),
+                project_modal,
+                export_modal,
+                dmc.AppShell(
+                    id="studio-appshell",
+                    header={"height": 54},
+                    navbar={"width": 320, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
+                    aside={"width": 355, "breakpoint": "sm", "collapsed": {"desktop": False, "mobile": False}},
+                    padding="sm",
+                    children=[
+                        header,
+                        left_navbar,
+                        dmc.AppShellMain(html.Div(id="center-canvas-grid", style={"paddingBottom": "45vh"})),
+                        right_aside,
+                    ],
+                ),
+            ],
+        ),
     )

@@ -42,7 +42,14 @@ from pulselab_studio.project_io import (
     load_project_bytes,
     load_project_file,
     reimport_project_data,
+    save_project_file,
     serialize_session_to_project_bytes,
+)
+from pulselab_studio.theme import (
+    apply_theme_to_figure,
+    build_mantine_theme,
+    build_theme_css_vars,
+    resolve_theme,
 )
 
 
@@ -85,18 +92,21 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("sidebar-ui-store", "data"),
         Input("btn-toggle-left", "n_clicks"),
         Input("btn-toggle-right", "n_clicks"),
+        Input("sidebar-width-store", "data"),
         State("sidebar-ui-store", "data"),
         prevent_initial_call=True,
     )
-    def toggle_sidebars(_nl, _nr, ui_state: dict[str, Any]):
+    def toggle_sidebars(_nl, _nr, width_state: dict[str, Any] | None, ui_state: dict[str, Any]):
         left_open = bool((ui_state or {}).get("left_open", True))
         right_open = bool((ui_state or {}).get("right_open", True))
         if ctx.triggered_id == "btn-toggle-left":
             left_open = not left_open
         elif ctx.triggered_id == "btn-toggle-right":
             right_open = not right_open
-        navbar_cfg = {"width": 320, "breakpoint": "sm", "collapsed": {"desktop": not left_open, "mobile": not left_open}}
-        aside_cfg = {"width": 355, "breakpoint": "sm", "collapsed": {"desktop": not right_open, "mobile": not right_open}}
+        left_w = max(220, min(600, int((width_state or {}).get("left_width") or 320)))
+        right_w = max(240, min(640, int((width_state or {}).get("right_width") or 355)))
+        navbar_cfg = {"width": left_w, "breakpoint": "sm", "collapsed": {"desktop": not left_open, "mobile": not left_open}}
+        aside_cfg = {"width": right_w, "breakpoint": "sm", "collapsed": {"desktop": not right_open, "mobile": not right_open}}
         return navbar_cfg, aside_cfg, {"left_open": left_open, "right_open": right_open}
 
     @app.callback(
@@ -107,6 +117,29 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     )
     def toggle_export_modal(_n, is_open: bool):
         return not bool(is_open)
+
+    @app.callback(
+        Output("studio-mantine-provider", "forceColorScheme"),
+        Output("studio-mantine-provider", "theme"),
+        Output("studio-theme-root", "style"),
+        Output("rev-store", "data", allow_duplicate=True),
+        Input("select-studio-theme", "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def switch_theme_cb(theme_choice: str | None, session_id: str, rev: dict[str, Any]):
+        if not theme_choice:
+            return no_update, no_update, no_update, no_update
+        session = store.get_or_create(session_id)
+        new_theme = resolve_theme(theme_choice)
+        session.active_theme = new_theme
+        return (
+            str(new_theme.get("color_scheme") or "dark"),
+            build_mantine_theme(new_theme),
+            build_theme_css_vars(new_theme),
+            _bump(rev, targets=["canvas"]),
+        )
 
     @app.callback(
         Output("modal-project-io", "opened", allow_duplicate=True),
@@ -121,32 +154,55 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("download-project", "data"),
         Output("project-io-status", "children", allow_duplicate=True),
         Input("btn-download-project", "n_clicks"),
+        Input("btn-save-project-path", "n_clicks"),
         State("input-project-filename", "value"),
+        State("input-project-save-path", "value"),
         State("switch-project-previews", "checked"),
         State("input-proj-title", "value"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
     def download_project_cb(
-        _n,
+        _n_dl,
+        _n_path,
         filename_raw: str | None,
+        save_path_raw: str | None,
         include_previews: bool,
         proj_title: str | None,
         session_id: str,
     ):
+        if not _has_real_click():
+            return no_update, no_update
         session = store.get_or_create(session_id)
+        trig = ctx.triggered_id
         try:
             stem = str(filename_raw or "pulselab_project").strip() or "pulselab_project"
             fname = stem if stem.lower().endswith(".pulselab") else f"{stem}.pulselab"
+            prev_note = "with interactive previews" if include_previews else "structure only (no previews)"
+
+            if trig == "btn-save-project-path":
+                if not save_path_raw or not save_path_raw.strip():
+                    base_dir = Path(session.loaded_folder).expanduser() if session.loaded_folder else Path.cwd()
+                    target_path = base_dir / fname
+                else:
+                    target_path = Path(save_path_raw.strip()).expanduser()
+                saved = save_project_file(
+                    session,
+                    target_path,
+                    title=proj_title or stem,
+                    include_previews=bool(include_previews),
+                )
+                kb = saved.stat().st_size / 1024.0
+                return no_update, _alert(f"Saved directly to '{saved}' ({kb:.1f} KB, {prev_note}).", "teal")
+
             data_bytes = serialize_session_to_project_bytes(
                 session,
                 title=proj_title or stem,
                 include_previews=bool(include_previews),
             )
             kb = len(data_bytes) / 1024.0
-            prev_note = "with interactive previews" if include_previews else "structure only (no previews)"
             return (
-                dcc.send_bytes(data_bytes, fname),
+                dcc.send_bytes(data_bytes, fname, type="application/octet-stream"),
                 _alert(f"Saved '{fname}' ({kb:.1f} KB, {prev_note}).", "teal"),
             )
         except Exception as exc:
@@ -1340,9 +1396,21 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             is_sel = bid == sel_id
             if blk and blk.block_type == "section_note":
                 styles.append(
-                    {"borderColor": "#228be6", "borderWidth": "2px", "borderLeft": "4px solid #228be6"}
+                    {
+                        "borderColor": "#228be6",
+                        "borderWidth": "2px",
+                        "borderLeft": "4px solid #228be6",
+                        "backgroundColor": "var(--pl-bg-subtle)",
+                    }
                     if is_sel
-                    else {"borderLeft": "4px solid #868e96"}
+                    else {"borderLeft": "4px solid #868e96", "backgroundColor": "var(--pl-bg-subtle)"}
+                )
+            elif blk and not blk.produces_plot:
+                bg = "var(--pl-bg-error)" if blk.last_error else "var(--pl-bg-subtle)"
+                styles.append(
+                    {"borderColor": "#228be6", "borderWidth": "2px", "backgroundColor": bg}
+                    if is_sel
+                    else {"backgroundColor": bg}
                 )
             else:
                 styles.append({"borderColor": "#228be6", "borderWidth": "2px"} if is_sel else {})
@@ -1453,6 +1521,27 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     # ------------------------------------------------------------------
 
     @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Input("pipeline-reorder-store", "data"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def reorder_pipeline_block_cb(payload: dict[str, Any] | None, session_id: str, rev: dict[str, Any]):
+        if not isinstance(payload, dict):
+            return no_update
+        block_id = str(payload.get("block_id") or "").strip()
+        target_index = payload.get("target_index")
+        if not block_id or target_index is None:
+            return no_update
+        session = store.get_or_create(session_id)
+        tab = session.active_tab
+        if not session.reorder_block(tab.tab_id, block_id, int(target_index)):
+            return no_update
+        execute_tab_pipeline(session, tab.tab_id)
+        return _bump(rev, targets=["pipeline", "canvas", "inspector", "vars"])
+
+    @app.callback(
         Output("select-export-tabs", "value", allow_duplicate=True),
         Input("btn-fix-export-deps", "n_clicks"),
         State("select-export-tabs", "value"),
@@ -1464,6 +1553,21 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return session.validate_export_selection(list(selected_tabs or [])).required_tab_ids
 
     @app.callback(
+        Output("input-colab-data-dir", "value", allow_duplicate=True),
+        Output("input-export-processed-dir", "value", allow_duplicate=True),
+        Input("select-exec-mode", "value"),
+        State("session-id-store", "data"),
+        prevent_initial_call=True,
+    )
+    def sync_export_paths_for_mode_cb(exec_mode: str, session_id: str):
+        session = store.get_or_create(session_id)
+        if exec_mode == "local":
+            data_val = session.loaded_folder or str(Path.cwd())
+            proc_val = session.processed_dir if (session.prefer_processed_cache and session.processed_dir) else ""
+            return data_val, proc_val
+        return session.suggested_colab_data_dir or "/content/drive/MyDrive/PulseLabData", ""
+
+    @app.callback(
         Output("export-validation-alert", "children"),
         Output("btn-fix-export-deps", "style"),
         Output("textarea-live-code", "value"),
@@ -1473,6 +1577,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input("input-proj-title", "value"),
         Input("select-exec-mode", "value"),
         Input("input-colab-data-dir", "value"),
+        Input("input-export-processed-dir", "value"),
         Input("input-github-url", "value"),
         Input("switch-auto-install", "checked"),
         Input("switch-mount-drive", "checked"),
@@ -1485,6 +1590,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         title: str,
         exec_mode: str,
         data_dir: str,
+        export_processed_dir: str,
         github_url: str,
         auto_install: bool,
         mount_drive: bool,
@@ -1513,6 +1619,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             github_repo_url=github_url or "https://github.com/Pavarotty/PulseLab.git",
             auto_install=bool(auto_install),
             mount_drive=bool(mount_drive),
+            processed_dir=str(export_processed_dir or "").strip(),
         )
         return alert, fix_style, script
 
@@ -1546,12 +1653,16 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         else:
             status = _alert("Execution raised an error.", "red")
             text = outcome.error_traceback or outcome.stderr or "Unknown error."
+        active_theme = session.active_theme if (isinstance(session.active_theme, dict) and session.active_theme) else resolve_theme()
         figs = [
             dmc.Paper(
                 withBorder=True,
                 p="xs",
                 mt="xs",
-                children=[dmc.Text(name, size="xs", fw=600), dcc.Graph(figure=fig, style={"height": "320px"})],
+                children=[
+                    dmc.Text(name, size="xs", fw=600),
+                    dcc.Graph(figure=apply_theme_to_figure(fig, active_theme), style={"height": "320px"}),
+                ],
             )
             for name, fig in outcome.figures.items()
         ]
@@ -1564,6 +1675,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         State("input-proj-title", "value"),
         State("select-exec-mode", "value"),
         State("input-colab-data-dir", "value"),
+        State("input-export-processed-dir", "value"),
         State("input-github-url", "value"),
         State("switch-auto-install", "checked"),
         State("switch-mount-drive", "checked"),
@@ -1571,7 +1683,16 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         prevent_initial_call=True,
     )
     def download_ipynb_cb(
-        _n, selected_tabs, title, exec_mode, data_dir, github_url, auto_install, mount_drive, session_id: str
+        _n,
+        selected_tabs,
+        title,
+        exec_mode,
+        data_dir,
+        export_processed_dir,
+        github_url,
+        auto_install,
+        mount_drive,
+        session_id: str,
     ):
         session = store.get_or_create(session_id)
         val = session.validate_export_selection(list(selected_tabs or []))
@@ -1586,9 +1707,14 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             github_repo_url=github_url or "https://github.com/Pavarotty/PulseLab.git",
             auto_install=bool(auto_install),
             mount_drive=bool(mount_drive),
+            processed_dir=str(export_processed_dir or "").strip(),
         )
         slug = (title or "pulselab_analysis").lower().replace(" ", "_")
-        return {"content": nbformat.writes(notebook), "filename": f"{slug}_colab.ipynb"}
+        return {
+            "content": nbformat.writes(notebook),
+            "filename": f"{slug}_colab.ipynb",
+            "type": "application/x-ipynb+json",
+        }
 
     @app.callback(
         Output("download-py", "data"),
@@ -1605,19 +1731,53 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         if not val.valid:
             return no_update
         slug = (title or "pulselab_analysis").lower().replace(" ", "_")
-        return {"content": code or "", "filename": f"{slug}.py"}
+        return {"content": code or "", "filename": f"{slug}.py", "type": "text/x-python;charset=utf-8"}
 
     @app.callback(
         Output("download-csv", "data"),
+        Output("code-runner-status", "children", allow_duplicate=True),
         Input("btn-download-csv", "n_clicks"),
+        State("select-export-tabs", "value"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
-    def download_csv_cb(_n, session_id: str):
+    def download_csv_cb(_n, selected_tabs: list[str] | None, session_id: str):
+        if not _has_real_click():
+            return no_update, no_update
         session = store.get_or_create(session_id)
-        tab = session.active_tab
-        if len(tab.last_features) == 0:
-            return no_update
-        df = tab.last_features.to_long_dataframe(active_only=True)
-        slug = tab.title.lower().replace(" ", "_")
-        return dcc.send_data_frame(df.to_csv, f"{slug}_features.csv", index=False)
+        candidate_tabs = [session.active_tab]
+        for tid in list(selected_tabs or session.tab_order):
+            t = session.tabs.get(tid)
+            if t is not None and t not in candidate_tabs:
+                candidate_tabs.append(t)
+
+        # 1. Prefer extracted FeatureCollection (active tab first, then any selected tab)
+        for t in candidate_tabs:
+            if len(t.last_features) > 0:
+                df = t.last_features.to_long_dataframe(active_only=True)
+                slug = t.title.lower().replace(" ", "_")
+                fname = f"{slug}_features.csv"
+                return (
+                    {"content": df.to_csv(index=False), "filename": fname, "type": "text/csv;charset=utf-8"},
+                    _alert(f"Exported '{fname}' ({len(df):,} rows).", "teal"),
+                )
+
+        # 2. Fallback to the latest tabular variable (e.g. Extract Features on avg/fits, Compute, or Output table)
+        for t in candidate_tabs:
+            for vname in reversed(list(t.variables.keys())):
+                var = t.variables[vname]
+                if var.kind == "table" and hasattr(var.value, "to_csv") and len(var.value) > 0:
+                    slug = t.title.lower().replace(" ", "_")
+                    fname = f"{slug}_{vname}.csv"
+                    return (
+                        {"content": var.value.to_csv(index=False), "filename": fname, "type": "text/csv;charset=utf-8"},
+                        _alert(f"Exported table '{vname}' as '{fname}' ({len(var.value):,} rows).", "teal"),
+                    )
+
+        return (
+            no_update,
+            _alert(
+                "No extracted features or table available to export as CSV yet. Add an Extract Features, Compute, or Output block first.",
+                "yellow",
+            ),
+        )

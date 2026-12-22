@@ -2863,13 +2863,11 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     if produced_var is not None:
                         latest_runs = in_runs_m
                         latest_runs_ver = produced_var.version_id
-                    blk.last_summary = "Select 2+ runs to merge"
-                    blk.last_operation_desc = "Pick 2 or more runs in Settings → Runs to merge, then click Apply Settings."
+                    blk.last_summary = "No runs selected"
+                    blk.last_operation_desc = "Select runs in Settings → Runs to merge, then click Apply Settings."
                     tab.resolved_scopes[blk.block_id] = (f"BATCH ({len(all_in_names)} runs)", all_in_names)
                     tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": "runs", "source_runs": []})
                 else:
-                    if len(chosen_src) < 2:
-                        raise ValueError("Merge Runs requires at least 2 runs selected.")
                     merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
                     replace_orig = bool(p.get("replace_originals", False))
                     save_npz = bool(p.get("save_npz", False))
@@ -2943,13 +2941,21 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         extra_vars.append(ev)
                         standalone_note = f" | exported var `{standalone_vname}`"
 
-                    rep_txt = "replaced originals" if replace_orig else "added to collection"
-                    blk.last_summary = f"Merged {len(chosen_src)} → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
-                    blk.last_operation_desc = (
-                        f"Merged {len(chosen_src)} runs ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
-                        f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
-                        f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
-                    )
+                    rep_txt = "replaced original" if (replace_orig and len(chosen_src) == 1) else ("replaced originals" if replace_orig else "added to collection")
+                    if len(chosen_src) == 1:
+                        action_lbl = "Renamed" if replace_orig else "Copied"
+                        blk.last_summary = f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                        blk.last_operation_desc = (
+                            f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
+                            f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                        )
+                    else:
+                        blk.last_summary = f"Merged {len(chosen_src)} → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                        blk.last_operation_desc = (
+                            f"Merged {len(chosen_src)} runs ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
+                            f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
+                            f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                        )
                     tab.resolved_scopes[blk.block_id] = (f"MERGE ({len(chosen_src)}→1)", out_runs_m.names)
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         metadata={
@@ -2966,7 +2972,6 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 keep_inside = bool(p.get("keep_inside", True))
                 invert = not keep_inside
                 action_word = "Keep" if keep_inside else "Exclude"
-                target = p.get("target_run") or "__ALL__"
                 dropped_runs: list[str] = []
 
                 if in_var.kind == "runs":
@@ -2982,7 +2987,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     kept, total = 0, 0
                     for rn, ds in in_runs.items():
                         total += ds.num_acquisitions
-                        if (target == "__ALL__" or target == rn) and (y_min is not None or y_max is not None):
+                        if y_min is not None or y_max is not None:
                             mask = pl.filter_waveforms_by_window(
                                 ds,
                                 min_voltage_v=y_min,
@@ -3032,24 +3037,22 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
 
                     for rn, feat in in_feats.items():
                         total += feat.num_rows
-                        apply_here = target == "__ALL__" or target == rn
                         raw_in_mask: np.ndarray | None = None
-                        if apply_here:
-                            if faxes == "2d_box" and any(v is not None for v in (x_min, x_max, y_min, y_max)):
-                                any_bound = True
-                                raw_in_mask = pl.filter_by_2d_box(
-                                    feat, x_column=xc, y_column=yc, x_range=(x_min, x_max), y_range=(y_min, y_max), invert=False
-                                )
-                            elif faxes == "1d_y" and (y_min is not None or y_max is not None):
-                                any_bound = True
-                                raw_in_mask = pl.filter_by_feature_range(
-                                    feat, column_name=yc, min_value=y_min, max_value=y_max, invert=False
-                                )
-                            elif faxes == "1d_x" and (x_min is not None or x_max is not None):
-                                any_bound = True
-                                raw_in_mask = pl.filter_by_feature_range(
-                                    feat, column_name=xc, min_value=x_min, max_value=x_max, invert=False
-                                )
+                        if faxes == "2d_box" and any(v is not None for v in (x_min, x_max, y_min, y_max)):
+                            any_bound = True
+                            raw_in_mask = pl.filter_by_2d_box(
+                                feat, x_column=xc, y_column=yc, x_range=(x_min, x_max), y_range=(y_min, y_max), invert=False
+                            )
+                        elif faxes == "1d_y" and (y_min is not None or y_max is not None):
+                            any_bound = True
+                            raw_in_mask = pl.filter_by_feature_range(
+                                feat, column_name=yc, min_value=y_min, max_value=y_max, invert=False
+                            )
+                        elif faxes == "1d_x" and (x_min is not None or x_max is not None):
+                            any_bound = True
+                            raw_in_mask = pl.filter_by_feature_range(
+                                feat, column_name=xc, min_value=x_min, max_value=x_max, invert=False
+                            )
 
                         if raw_in_mask is None:
                             new_feat = feat

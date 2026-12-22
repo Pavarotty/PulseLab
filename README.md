@@ -8,12 +8,15 @@
 
 ## Which Version Should I Install?
 
-| Edition | Best for | Extra deps | Works on |
-| :--- | :--- | :--- | :--- |
-| **Core only (`pulselab`)** | Python scripts, Jupyter, Google Colab | None (NumPy, SciPy, Pandas, Plotly, nbformat) | Linux, Windows, macOS, Colab |
-| **Core + Studio (Web/App)** | Visual analysis in browser **or** dedicated frameless window (`--app`, zero extra WebView deps) | Dash, dash-mantine-components | Linux, Windows, macOS |
-| **Core + Studio (Desktop)** | Visual analysis in a native OS window (`--desktop`) + Web/App mode | + `pywebview` | Linux, Windows, macOS |
-| **Everything (`all`)** | Full suite + Google Drive URL/OAuth + static figure/parquet export | + `gdown`, Drive API, `kaleido`, `pyarrow` | Linux, Windows, macOS |
+| Edition | Best for | Extra deps | Approx. disk* | Works on |
+| :--- | :--- | :--- | :--- | :--- |
+| **Core only (`pulselab`)** | Python scripts, Jupyter, Google Colab | None (NumPy, SciPy, Pandas, Plotly, nbformat) | ~340 MB | Linux, Windows, macOS, Colab |
+| **Core + Studio (Web/App)** | Visual analysis in browser **or** dedicated frameless window (`--app`, zero extra WebView deps) | Dash, dash-mantine-components | ~420 MB | Linux, Windows, macOS |
+| **Core + Studio (Desktop)** | Visual analysis in a native OS window (`--desktop`) + Web/App mode | + `pywebview` (`[qt]` on Linux) | ~960 MB (Linux) / ~430 MB (Win/macOS) | Linux, Windows, macOS |
+| **Everything (`all`)** | Full suite + Google Drive URL/OAuth + static figure/parquet export | + `gdown`, Drive API, `kaleido`, `pyarrow` | ~1.3 GB (Linux) / ~760 MB (Win/macOS) | Linux, Windows, macOS |
+
+*\*Measured from an installed Linux `.venv` (excluding dev tools like `pytest`/`ruff`). On Linux, `--desktop` bundles `PyQt6` + `PyQt6-WebEngine` (~540 MB); on Windows and macOS, `pywebview` reuses the OS-native WebView2/WKWebView.\
+The weight of the package itself is approximately 50 MB*
 
 ---
 

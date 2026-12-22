@@ -351,7 +351,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "merge_runs": {
         "category": "Features & Transforms",
         "label": "Merge Runs",
-        "description": "Merge 2 or more runs into one combined run added to the RunCollection (optionally replacing originals, saving .npz, or exporting as a variable).",
+        "description": "Combine selected runs into one run (or rename/duplicate a single run) added to the RunCollection, with optional replace, .npz save, or standalone variable export.",
         "produces_plot": False,
         "has_range_picker": False,
         "supports_batch": False,
@@ -848,6 +848,7 @@ class StudioSession:
     restored_project_name: str | None = None
     restored_project_title: str = "PulseLab Analysis"
     needs_data_reimport: bool = False
+    active_theme: dict[str, Any] = field(default_factory=dict)
 
     tabs: dict[str, AnalysisTab] = field(default_factory=dict)
     tab_order: list[str] = field(default_factory=list)
@@ -1135,9 +1136,14 @@ class StudioSession:
         self.raw_runs.add(dataset, name=dataset.run_name)
         self.raw_version += 1
         self.needs_data_reimport = False
+        rel_single = path.name
+        if self.loaded_folder:
+            loaded_root = Path(self.loaded_folder).expanduser()
+            if loaded_root in path.parents:
+                rel_single = str(path.relative_to(loaded_root)).replace("\\", "/")
         self.run_records[dataset.run_name] = RunLoadRecord(
             run_name=dataset.run_name,
-            filename=path.name,
+            filename=rel_single,
             source_path=str(path),
             format_name=dataset.metadata.source_format,
             max_acquisitions=max_acquisitions,
@@ -1177,14 +1183,18 @@ class StudioSession:
         hits = 0
         for name, ds in loaded.items():
             self.raw_runs.add(ds, name=name)
-            src = ds.source_paths[0] if ds.source_paths else root / f"{name}.csv"
-            if src.suffix.lower() == ".npz" and pdir and Path(pdir).expanduser() in src.parents:
+            actual_src = ds.source_paths[0] if ds.source_paths else root / f"{name}.csv"
+            raw_meta_src = ds.metadata.raw_metadata.get("raw_source_path") if ds.metadata.raw_metadata else None
+            raw_src = Path(str(raw_meta_src)) if raw_meta_src else actual_src
+            if actual_src.suffix.lower() == ".npz" and (
+                raw_meta_src is not None or (pdir and Path(pdir).expanduser() in actual_src.parents)
+            ):
                 hits += 1
-            rel_name = str(src.relative_to(root)).replace("\\", "/") if root in src.parents else src.name
+            rel_name = str(raw_src.relative_to(root)).replace("\\", "/") if root in raw_src.parents else raw_src.name
             self.run_records[name] = RunLoadRecord(
                 run_name=name,
                 filename=rel_name,
-                source_path=str(src),
+                source_path=str(raw_src),
                 format_name=ds.metadata.source_format,
                 max_acquisitions=max_acquisitions,
             )
@@ -1524,6 +1534,19 @@ class StudioSession:
         new_idx = idx + direction
         if 0 <= new_idx < len(tab.blocks):
             tab.blocks[idx], tab.blocks[new_idx] = tab.blocks[new_idx], tab.blocks[idx]
+
+    def reorder_block(self, tab_id: str, block_id: str, target_index: int) -> bool:
+        """Move ``block_id`` directly to ``target_index`` (0-based) within ``tab_id``."""
+        tab = self.tabs[tab_id]
+        idx = tab.block_index(block_id)
+        if idx < 0 or not tab.blocks:
+            return False
+        clamped = max(0, min(len(tab.blocks) - 1, int(target_index)))
+        if clamped == idx:
+            return False
+        blk = tab.blocks.pop(idx)
+        tab.blocks.insert(clamped, blk)
+        return True
 
     def toggle_block(self, tab_id: str, block_id: str) -> None:
         blk = self.tabs[tab_id].get_block(block_id)
@@ -1874,8 +1897,7 @@ class StudioSession:
                     cut_blk.params["use_x_max"] = True
                     cut_blk.params["use_y_min"] = False
                     cut_blk.params["use_y_max"] = False
-            if payload.get("run_name"):
-                cut_blk.params["target_run"] = payload["run_name"]
+            cut_blk.params["target_run"] = "__ALL__"
             tab.selected_block_id = cut_blk.block_id
             return f"Applied Visual Cut ({cut_blk.params['cut_mode']})."
 
@@ -1968,13 +1990,17 @@ class StudioSession:
 class SessionStore:
     """Thread-safe in-memory registry mapping Dash session IDs to StudioSession instances."""
 
-    def __init__(self) -> None:
+    def __init__(self, default_theme: dict[str, Any] | None = None) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, StudioSession] = {}
+        self._default_theme: dict[str, Any] = copy.deepcopy(default_theme) if default_theme else {}
 
     def get_or_create(self, session_id: str | None) -> StudioSession:
         with self._lock:
             sid = session_id or str(uuid.uuid4())
             if sid not in self._sessions:
-                self._sessions[sid] = StudioSession(session_id=sid)
+                self._sessions[sid] = StudioSession(
+                    session_id=sid,
+                    active_theme=copy.deepcopy(self._default_theme),
+                )
             return self._sessions[sid]

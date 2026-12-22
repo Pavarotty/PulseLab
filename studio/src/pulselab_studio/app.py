@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import shutil
 import socket
@@ -12,6 +13,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 import dash
 import dash_mantine_components as dmc
@@ -21,6 +23,7 @@ from pulselab_studio.callbacks import register_callbacks
 from pulselab_studio.layout import build_layout
 from pulselab_studio.models import SessionStore
 from pulselab_studio.project_io import load_project_file
+from pulselab_studio.theme import STUDIO_THEMES, resolve_theme
 
 REQUIRED_REACT_VERSION = "19.2.4"
 
@@ -43,9 +46,9 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                 gap: 5px;
                 padding: 2px 7px;
                 border-radius: 999px;
-                background: #e7f5ff;
-                border: 1px solid #a5d8ff;
-                color: #1971c2;
+                background: var(--pl-busy-bg, rgba(51, 154, 240, 0.16));
+                border: 1px solid var(--pl-busy-border, rgba(116, 192, 252, 0.45));
+                color: var(--pl-busy-text, #a5d8ff);
                 font-size: 11px;
                 font-weight: 600;
                 line-height: 1;
@@ -60,11 +63,94 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
             .pl-busy-spinner {
                 width: 10px;
                 height: 10px;
-                border: 2px solid #a5d8ff;
-                border-top-color: #1971c2;
+                border: 2px solid var(--pl-busy-border, rgba(116, 192, 252, 0.45));
+                border-top-color: var(--pl-busy-text, #a5d8ff);
                 border-radius: 50%;
                 animation: pl-spin 0.7s linear infinite;
                 display: inline-block;
+            }
+            #studio-theme-root {
+                min-height: 100vh;
+                background-color: var(--pl-bg-app);
+                color: var(--pl-text);
+            }
+            .pl-md-note p {
+                margin: 0.25em 0;
+            }
+            /* Non-intrusive sidebar resize handles (invisible at rest, subtle accent on hover/drag) */
+            .pl-resize-handle {
+                position: absolute;
+                top: 0;
+                bottom: 0;
+                width: 6px;
+                cursor: col-resize;
+                z-index: 300;
+                background: transparent;
+                touch-action: none;
+            }
+            .pl-resize-handle::after {
+                content: "";
+                position: absolute;
+                top: 0;
+                bottom: 0;
+                left: 2px;
+                width: 2px;
+                background: transparent;
+                transition: background-color 140ms ease;
+            }
+            .pl-resize-handle:hover::after,
+            .pl-resize-handle.pl-resizing::after {
+                background: rgba(77, 171, 247, 0.55);
+            }
+            #pl-resize-left {
+                right: -3px;
+            }
+            #pl-resize-right {
+                left: -3px;
+            }
+            body.pl-col-resizing,
+            body.pl-col-resizing * {
+                cursor: col-resize !important;
+                user-select: none !important;
+            }
+            /* Pipeline drag-and-drop reorder cues */
+            .pl-pipe-item {
+                position: relative;
+                transition: opacity 120ms ease;
+            }
+            .pl-pipe-grip {
+                cursor: grab;
+                color: var(--pl-text-dim, #98a2b3);
+                font-size: 12px;
+                line-height: 1;
+                padding: 2px 3px;
+                user-select: none;
+                opacity: 0.55;
+                transition: opacity 120ms ease;
+            }
+            .pl-pipe-item:hover .pl-pipe-grip {
+                opacity: 1;
+            }
+            .pl-pipe-item.pl-pipe-dragging {
+                opacity: 0.42;
+            }
+            .pl-pipe-item.pl-pipe-drop-before::before,
+            .pl-pipe-item.pl-pipe-drop-after::after {
+                content: "";
+                position: absolute;
+                left: 2px;
+                right: 2px;
+                height: 2px;
+                background: #339af0;
+                border-radius: 2px;
+                pointer-events: none;
+                z-index: 10;
+            }
+            .pl-pipe-item.pl-pipe-drop-before::before {
+                top: -4px;
+            }
+            .pl-pipe-item.pl-pipe-drop-after::after {
+                bottom: -4px;
             }
         </style>
     </head>
@@ -140,6 +226,344 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                             return origSend.apply(this, arguments);
                         };
                     }
+                    // Native OS Save dialog bridge for --desktop mode.
+                    // Dash's dcc.Download uses FileSaver.js, which triggers anchor.dispatchEvent(new MouseEvent("click"))
+                    // rather than anchor.click(), while Plotly image export uses anchor.click().
+                    // Intercept URL.createObjectURL + dispatchEvent + click + capture clicks so ALL downloads work on Linux Qt/GTK WebViews.
+                    var blobMap = new Map();
+                    if (window.URL && typeof URL.createObjectURL === "function") {
+                        var origCreateObjUrl = URL.createObjectURL.bind(URL);
+                        URL.createObjectURL = function (obj) {
+                            var u = origCreateObjUrl(obj);
+                            if (obj && typeof Blob !== "undefined" && obj instanceof Blob) {
+                                blobMap.set(u, obj);
+                            }
+                            return u;
+                        };
+                        if (typeof URL.revokeObjectURL === "function") {
+                            var origRevokeObjUrl = URL.revokeObjectURL.bind(URL);
+                            URL.revokeObjectURL = function (u) {
+                                window.setTimeout(function () { blobMap.delete(u); }, 2500);
+                                return origRevokeObjUrl(u);
+                            };
+                        }
+                    }
+
+                    function readBlobAsBase64(blob) {
+                        return new Promise(function (resolve, reject) {
+                            var reader = new FileReader();
+                            reader.onloadend = function () {
+                                var res = String(reader.result || "");
+                                var idx = res.indexOf(",");
+                                resolve(idx >= 0 ? res.slice(idx + 1) : res);
+                            };
+                            reader.onerror = reject;
+                            reader.readAsDataURL(blob);
+                        });
+                    }
+
+                    function handleDesktopDownload(anchor) {
+                        if (!anchor) return false;
+                        var api = window.pywebview && window.pywebview.api;
+                        if (!api || typeof api.save_downloaded_file !== "function") return false;
+                        var hasDl = (anchor.hasAttribute && anchor.hasAttribute("download")) || Boolean(anchor.download);
+                        if (!hasDl) return false;
+                        var href = (anchor.getAttribute && anchor.getAttribute("href")) || anchor.href || "";
+                        if (href.indexOf("blob:") !== 0 && href.indexOf("data:") !== 0) return false;
+
+                        var filename = anchor.download || (anchor.getAttribute && anchor.getAttribute("download")) || "pulselab_export";
+                        if (href.indexOf("data:") === 0) {
+                            var comma = href.indexOf(",");
+                            var header = comma >= 0 ? href.slice(0, comma) : "";
+                            var payload = comma >= 0 ? href.slice(comma + 1) : href;
+                            var b64Promise;
+                            if (header.indexOf(";base64") !== -1) {
+                                b64Promise = Promise.resolve(payload);
+                            } else {
+                                b64Promise = readBlobAsBase64(new Blob([decodeURIComponent(payload)]));
+                            }
+                            b64Promise
+                                .then(function (b64) { return api.save_downloaded_file(filename, b64); })
+                                .catch(function (err) { console.error("PulseLab desktop download error:", err); });
+                            return true;
+                        }
+
+                        var cachedBlob = blobMap.get(href);
+                        var blobPromise = cachedBlob
+                            ? Promise.resolve(cachedBlob)
+                            : fetch(href).then(function (r) { return r.blob(); });
+                        blobPromise
+                            .then(readBlobAsBase64)
+                            .then(function (b64) { return api.save_downloaded_file(filename, b64); })
+                            .catch(function (err) { console.error("PulseLab desktop download error:", err); });
+                        return true;
+                    }
+
+                    if (window.EventTarget && EventTarget.prototype && EventTarget.prototype.dispatchEvent) {
+                        var origDispatchEvent = EventTarget.prototype.dispatchEvent;
+                        EventTarget.prototype.dispatchEvent = function (ev) {
+                            if (
+                                ev &&
+                                ev.type === "click" &&
+                                this &&
+                                String(this.tagName || "").toUpperCase() === "A" &&
+                                handleDesktopDownload(this)
+                            ) {
+                                return false;
+                            }
+                            return origDispatchEvent.apply(this, arguments);
+                        };
+                    }
+                    if (window.HTMLAnchorElement && HTMLAnchorElement.prototype && HTMLAnchorElement.prototype.click) {
+                        var origAnchorClick = HTMLAnchorElement.prototype.click;
+                        HTMLAnchorElement.prototype.click = function () {
+                            if (handleDesktopDownload(this)) {
+                                return;
+                            }
+                            return origAnchorClick.apply(this, arguments);
+                        };
+                    }
+                    document.addEventListener(
+                        "click",
+                        function (ev) {
+                            var target = ev.target;
+                            var anchor = target && target.closest ? target.closest("a[download]") : null;
+                            if (anchor && handleDesktopDownload(anchor)) {
+                                ev.preventDefault();
+                                ev.stopImmediatePropagation();
+                            }
+                        },
+                        true
+                    );
+
+                    // Non-intrusive resizable left/right sidebars (drag inner edge; double-click to reset)
+                    var DEFAULT_LEFT_W = 320;
+                    var DEFAULT_RIGHT_W = 355;
+                    var curLeftW = DEFAULT_LEFT_W;
+                    var curRightW = DEFAULT_RIGHT_W;
+                    try {
+                        var sL = parseInt(window.localStorage.getItem("pl_sidebar_left_w") || "", 10);
+                        var sR = parseInt(window.localStorage.getItem("pl_sidebar_right_w") || "", 10);
+                        if (isFinite(sL) && sL >= 220 && sL <= 600) curLeftW = sL;
+                        if (isFinite(sR) && sR >= 240 && sR <= 640) curRightW = sR;
+                    } catch (_e) {}
+
+                    function applyShellWidthVars(side, px, dragging) {
+                        var shell = document.getElementById("studio-appshell");
+                        if (!shell) return;
+                        if (dragging) {
+                            shell.style.setProperty("--app-shell-transition-duration", "0ms");
+                        } else {
+                            shell.style.removeProperty("--app-shell-transition-duration");
+                        }
+                        if (side === "left") {
+                            shell.style.setProperty("--app-shell-navbar-width", px + "px");
+                            shell.style.setProperty("--app-shell-navbar-offset", px + "px");
+                            shell.style.setProperty("--app-shell-navbar-grid-width", px + "px");
+                        } else if (side === "right") {
+                            shell.style.setProperty("--app-shell-aside-width", px + "px");
+                            shell.style.setProperty("--app-shell-aside-offset", px + "px");
+                            shell.style.setProperty("--app-shell-aside-grid-width", px + "px");
+                        }
+                    }
+
+                    function clearInlineShellVars(side) {
+                        var shell = document.getElementById("studio-appshell");
+                        if (!shell) return;
+                        shell.style.removeProperty("--app-shell-transition-duration");
+                        if (side === "left") {
+                            shell.style.removeProperty("--app-shell-navbar-width");
+                            shell.style.removeProperty("--app-shell-navbar-offset");
+                            shell.style.removeProperty("--app-shell-navbar-grid-width");
+                        } else if (side === "right") {
+                            shell.style.removeProperty("--app-shell-aside-width");
+                            shell.style.removeProperty("--app-shell-aside-offset");
+                            shell.style.removeProperty("--app-shell-aside-grid-width");
+                        }
+                    }
+
+                    function commitSidebarWidths(lw, rw) {
+                        curLeftW = lw;
+                        curRightW = rw;
+                        try {
+                            window.localStorage.setItem("pl_sidebar_left_w", String(lw));
+                            window.localStorage.setItem("pl_sidebar_right_w", String(rw));
+                        } catch (_e) {}
+                        if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                            try {
+                                window.dash_clientside.set_props("sidebar-width-store", {
+                                    data: { left_width: lw, right_width: rw, seq: Date.now() }
+                                });
+                            } catch (_err) {}
+                        }
+                        window.setTimeout(function () {
+                            clearInlineShellVars("left");
+                            clearInlineShellVars("right");
+                            window.dispatchEvent(new Event("resize"));
+                        }, 80);
+                    }
+
+                    // Restore custom sidebar widths once Dash finishes mounting
+                    if (curLeftW !== DEFAULT_LEFT_W || curRightW !== DEFAULT_RIGHT_W) {
+                        var restoreTries = 0;
+                        var restoreTimer = window.setInterval(function () {
+                            restoreTries += 1;
+                            var shell = document.getElementById("studio-appshell");
+                            if (shell && window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                                window.clearInterval(restoreTimer);
+                                commitSidebarWidths(curLeftW, curRightW);
+                            } else if (restoreTries > 40) {
+                                window.clearInterval(restoreTimer);
+                            }
+                        }, 150);
+                    }
+
+                    var activeResize = null;
+                    document.addEventListener("pointerdown", function (ev) {
+                        var h = ev.target && ev.target.closest ? ev.target.closest(".pl-resize-handle") : null;
+                        if (!h) return;
+                        var side = h.id === "pl-resize-left" ? "left" : (h.id === "pl-resize-right" ? "right" : null);
+                        if (!side) return;
+                        ev.preventDefault();
+                        var panel = h.parentElement;
+                        var startW = panel ? Math.round(panel.getBoundingClientRect().width) : (side === "left" ? curLeftW : curRightW);
+                        activeResize = {
+                            side: side,
+                            handle: h,
+                            startX: ev.clientX,
+                            startW: startW,
+                            lastW: startW
+                        };
+                        h.classList.add("pl-resizing");
+                        document.body.classList.add("pl-col-resizing");
+                        if (h.setPointerCapture) {
+                            try { h.setPointerCapture(ev.pointerId); } catch (_e) {}
+                        }
+                    });
+
+                    document.addEventListener("pointermove", function (ev) {
+                        if (!activeResize) return;
+                        var dx = ev.clientX - activeResize.startX;
+                        var minCenter = 320;
+                        var vw = window.innerWidth || 1440;
+                        var nextW;
+                        if (activeResize.side === "left") {
+                            var maxL = Math.max(220, Math.min(600, vw - curRightW - minCenter));
+                            nextW = Math.max(220, Math.min(maxL, Math.round(activeResize.startW + dx)));
+                        } else {
+                            var maxR = Math.max(240, Math.min(640, vw - curLeftW - minCenter));
+                            nextW = Math.max(240, Math.min(maxR, Math.round(activeResize.startW - dx)));
+                        }
+                        activeResize.lastW = nextW;
+                        applyShellWidthVars(activeResize.side, nextW, true);
+                    });
+
+                    function finishResize() {
+                        if (!activeResize) return;
+                        var st = activeResize;
+                        activeResize = null;
+                        st.handle.classList.remove("pl-resizing");
+                        document.body.classList.remove("pl-col-resizing");
+                        var lw = st.side === "left" ? st.lastW : curLeftW;
+                        var rw = st.side === "right" ? st.lastW : curRightW;
+                        commitSidebarWidths(lw, rw);
+                    }
+                    document.addEventListener("pointerup", finishResize);
+                    document.addEventListener("pointercancel", finishResize);
+
+                    document.addEventListener("dblclick", function (ev) {
+                        var h = ev.target && ev.target.closest ? ev.target.closest(".pl-resize-handle") : null;
+                        if (!h) return;
+                        if (h.id === "pl-resize-left") {
+                            commitSidebarWidths(DEFAULT_LEFT_W, curRightW);
+                        } else if (h.id === "pl-resize-right") {
+                            commitSidebarWidths(curLeftW, DEFAULT_RIGHT_W);
+                        }
+                    });
+
+                    // Drag-and-drop reordering in the Left Pipeline list
+                    var dragPipeId = null;
+                    var dragPipeIdx = -1;
+
+                    function clearDropClasses() {
+                        var els = document.querySelectorAll(".pl-pipe-drop-before, .pl-pipe-drop-after");
+                        for (var i = 0; i < els.length; i++) {
+                            els[i].classList.remove("pl-pipe-drop-before", "pl-pipe-drop-after");
+                        }
+                    }
+
+                    document.addEventListener("dragstart", function (ev) {
+                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
+                        if (!item) return;
+                        var t = ev.target;
+                        if (t && t.closest && t.closest("input, textarea, select, .mantine-Select-root")) {
+                            ev.preventDefault();
+                            return;
+                        }
+                        dragPipeId = item.getAttribute("data-block-id");
+                        dragPipeIdx = parseInt(item.getAttribute("data-block-idx") || "-1", 10);
+                        item.classList.add("pl-pipe-dragging");
+                        if (ev.dataTransfer) {
+                            ev.dataTransfer.effectAllowed = "move";
+                            try { ev.dataTransfer.setData("text/plain", dragPipeId || ""); } catch (_e) {}
+                        }
+                    });
+
+                    document.addEventListener("dragover", function (ev) {
+                        if (!dragPipeId) return;
+                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
+                        if (!item) return;
+                        ev.preventDefault();
+                        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+                        clearDropClasses();
+                        var targetId = item.getAttribute("data-block-id");
+                        if (targetId === dragPipeId) return;
+                        var rect = item.getBoundingClientRect();
+                        var after = ev.clientY > rect.top + rect.height / 2;
+                        item.classList.add(after ? "pl-pipe-drop-after" : "pl-pipe-drop-before");
+                    });
+
+                    document.addEventListener("dragleave", function (ev) {
+                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
+                        if (item && (!ev.relatedTarget || !item.contains(ev.relatedTarget))) {
+                            item.classList.remove("pl-pipe-drop-before", "pl-pipe-drop-after");
+                        }
+                    });
+
+                    document.addEventListener("drop", function (ev) {
+                        if (!dragPipeId) return;
+                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
+                        clearDropClasses();
+                        if (!item) return;
+                        ev.preventDefault();
+                        var targetId = item.getAttribute("data-block-id");
+                        var targetIdx = parseInt(item.getAttribute("data-block-idx") || "-1", 10);
+                        if (!targetId || targetId === dragPipeId || targetIdx < 0 || dragPipeIdx < 0) return;
+
+                        var rect = item.getBoundingClientRect();
+                        var after = ev.clientY > rect.top + rect.height / 2;
+                        var insertPos = after ? targetIdx + 1 : targetIdx;
+                        var finalIdx = dragPipeIdx < insertPos ? insertPos - 1 : insertPos;
+                        if (finalIdx === dragPipeIdx) return;
+
+                        if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                            try {
+                                window.dash_clientside.set_props("pipeline-reorder-store", {
+                                    data: { block_id: dragPipeId, target_index: finalIdx, seq: Date.now() }
+                                });
+                            } catch (_err) {}
+                        }
+                    });
+
+                    document.addEventListener("dragend", function () {
+                        dragPipeId = null;
+                        dragPipeIdx = -1;
+                        clearDropClasses();
+                        var dragging = document.querySelectorAll(".pl-pipe-dragging");
+                        for (var i = 0; i < dragging.length; i++) {
+                            dragging[i].classList.remove("pl-pipe-dragging");
+                        }
+                    });
                 })();
             </script>
         </footer>
@@ -290,7 +714,48 @@ def _run_webapp_mode(app: dash.Dash, host: str, port: int) -> None:
         server.server_close()
 
 
-def _run_desktop_mode(app: dash.Dash, host: str, port: int) -> None:
+class _DesktopDownloadApi:
+    """pywebview JS API bridge providing native OS Save As dialogs for all Studio downloads."""
+
+    def __init__(self, webview_mod: Any, initial_dir: str | None = None) -> None:
+        self._webview = webview_mod
+        self._window: Any = None
+        self._last_dir: str = str(Path(initial_dir).expanduser()) if initial_dir else str(Path.home())
+
+    def attach_window(self, window: Any) -> None:
+        self._window = window
+
+    def save_downloaded_file(self, filename: str, content_b64: str) -> dict[str, Any]:
+        if self._window is None:
+            return {"saved": False, "error": "Desktop window is not ready."}
+        try:
+            clean_name = Path(str(filename or "pulselab_export")).name
+            if not Path(self._last_dir).is_dir():
+                self._last_dir = str(Path.home())
+            file_dialog_enum = getattr(self._webview, "FileDialog", None)
+            save_mode = getattr(file_dialog_enum, "SAVE", None) if file_dialog_enum is not None else None
+            if save_mode is None:
+                save_mode = getattr(self._webview, "SAVE_DIALOG", 20)
+            chosen = self._window.create_file_dialog(
+                save_mode,
+                directory=self._last_dir,
+                save_filename=clean_name,
+            )
+            if not chosen:
+                return {"saved": False, "cancelled": True}
+            target_str = chosen[0] if isinstance(chosen, (list, tuple)) else str(chosen)
+            if not target_str:
+                return {"saved": False, "cancelled": True}
+            target = Path(target_str)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(base64.b64decode(content_b64))
+            self._last_dir = str(target.parent)
+            return {"saved": True, "path": str(target)}
+        except Exception as exc:
+            return {"saved": False, "error": str(exc)}
+
+
+def _run_desktop_mode(app: dash.Dash, host: str, port: int, initial_dir: str | None = None) -> None:
     """Run Dash server in the background inside a native OS desktop window (pywebview)."""
     try:
         import webview  # type: ignore[import-not-found]
@@ -314,13 +779,18 @@ def _run_desktop_mode(app: dash.Dash, host: str, port: int) -> None:
         if not _wait_for_server(host, resolved_port):
             raise RuntimeError(f"Timed out waiting for PulseLab Studio server at {url}.")
         print(f"PulseLab Studio (Desktop Window) running at {url}")
-        webview.create_window(
+        if hasattr(webview, "settings") and isinstance(webview.settings, dict):
+            webview.settings["ALLOW_DOWNLOADS"] = True
+        desktop_api = _DesktopDownloadApi(webview, initial_dir=initial_dir)
+        win = webview.create_window(
             "PulseLab Studio",
             url=url,
             width=1440,
             height=900,
             min_size=(960, 640),
+            js_api=desktop_api,
         )
+        desktop_api.attach_window(win)
         webview.start()
     finally:
         server.shutdown()
@@ -330,11 +800,13 @@ def _run_desktop_mode(app: dash.Dash, host: str, port: int) -> None:
 def create_app(
     default_data_dir: str | None = None,
     default_project_path: str | None = None,
+    default_theme: str | None = None,
 ) -> dash.Dash:
     """Create and configure a PulseLab Studio Dash application instance."""
     # dash-mantine-components >= 3.0 requires React 19.2.4+ (Dash 4.x defaults to React 18).
     dash._dash_renderer._set_react_version(REQUIRED_REACT_VERSION)
 
+    active_theme = resolve_theme(default_theme)
     app = dash.Dash(
         __name__,
         title="PulseLab Studio",
@@ -342,7 +814,7 @@ def create_app(
         suppress_callback_exceptions=True,
     )
     app.index_string = _STUDIO_INDEX_STRING
-    store = SessionStore()
+    store = SessionStore(default_theme=active_theme)
     initial_session_id: str | None = None
     resolved_dir = default_data_dir
     if default_project_path:
@@ -354,7 +826,11 @@ def create_app(
             if not resolved_dir and session.loaded_folder:
                 resolved_dir = session.loaded_folder
 
-    app.layout = build_layout(default_data_dir=resolved_dir, initial_session_id=initial_session_id)
+    app.layout = build_layout(
+        default_data_dir=resolved_dir,
+        initial_session_id=initial_session_id,
+        initial_theme=active_theme,
+    )
     register_callbacks(app, store)
     return app
 
@@ -393,6 +869,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to a saved .pulselab project file to open on startup.",
     )
+    parser.add_argument(
+        "--theme",
+        default=None,
+        help=f"UI theme preset ({', '.join(STUDIO_THEMES)}) or path to a custom JSON theme file (default: soft_dark).",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable Dash debug hot-reloading (server mode only).")
     return parser
 
@@ -400,10 +881,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """Launch PulseLab Studio locally in server, dedicated web-app, or native desktop mode."""
     args = build_arg_parser().parse_args(argv)
-    app = create_app(default_data_dir=args.data_dir, default_project_path=args.project)
+    app = create_app(
+        default_data_dir=args.data_dir,
+        default_project_path=args.project,
+        default_theme=args.theme,
+    )
 
     if args.desktop:
-        _run_desktop_mode(app, host=args.host, port=args.port)
+        _run_desktop_mode(app, host=args.host, port=args.port, initial_dir=args.data_dir)
     elif args.app:
         _run_webapp_mode(app, host=args.host, port=args.port)
     else:

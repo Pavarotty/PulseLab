@@ -68,7 +68,8 @@ pulselab-studio --desktop
 
 Useful launch flags:
 - `--app`: opens Studio in a dedicated frameless browser window (`--app=<url>`) with zero extra WebView dependencies.
-- `--desktop`: opens Studio in a native OS window via `pywebview` (install with `pip install "pulselab-studio[desktop]"`).
+- `--desktop`: opens Studio in a native OS window via `pywebview` (install with `pip install "pulselab-studio[desktop]"`), with native Save As dialogs for all `.pulselab`, `.ipynb`, `.py`, and `.csv` downloads.
+- `--theme soft_dark|warm_dark|light|/path/to/theme.json`: selects the startup theme (defaults to `soft_dark`, a low-eye-strain soft charcoal palette; also configurable via `PULSELAB_STUDIO_THEME` or automatic user overrides in `~/.config/pulselab/studio_theme.json`).
 - `--data-dir /path/to/your/runs`: pre-fills the folder browser in the **Data** tab on startup.
 - `--project /path/to/work.pulselab`: immediately reopens a saved `.pulselab` project on startup.
 - `--host 127.0.0.1` / `--port 8050`: bind address and port (use `--port 0` to pick any free port; `--app` and `--desktop` automatically fall back to a free port if `8050` is busy).
@@ -102,13 +103,15 @@ Then open `http://127.0.0.1:8050` in your browser. Studio opens on a clean, empt
 ```
 
 ### Top Header Bar Controls
-- **`☰ Left` / `Right ☰`**: collapse or expand either sidebar to maximize plot space.
+- **`☰ Left` / `Right ☰`**: collapse or expand either sidebar to maximize plot space. You can also **drag the inner edge** of either sidebar left/right to resize it smoothly (double-click the edge to reset to its default width).
+- **Pipeline Drag-and-Drop**: inside **Left Sidebar → Pipeline**, drag any block row by its `⋮⋮` grip (or anywhere on the row) to reorder cells smoothly without having to click `↑` / `↓` repeatedly.
 - **Activity Indicator (`Working…`)**: a small, non-intrusive spinner pill in the top-left of the header that lights up automatically whenever any background callback runs (such as loading a large folder, saving `.npz` caches, or running heavy fits) without dimming or locking the page.
 - **Global Run Badge (`N runs`)**: shows how many runs are currently loaded in the shared Data Pool.
 - **Tab Strip & Tab Actions**: click any tab to switch; use **`+ New`** to open a blank tab, **`Dup`** to clone the active tab (including its blocks and settings), **`◀` / `▶`** to reorder tabs (left-to-right order matters when exporting cross-tab dependencies), **`×`** to close a tab, and **`Rename`** to give it a descriptive physics name (e.g. `SPE 50V`, `T-Scan`).
 - **`Project`**: opens the **Save & Open Project (`.pulselab`)** modal to save your entire workspace or reopen a previous session.
 - **`</> Code & Export`**: opens the multi-tab code preview, live runner, and `.ipynb` / `.py` / `.csv` download modal.
 - **`1 Col` / `2 Col`**: toggles whether consecutive plot cards in the center canvas sit side-by-side (2 columns on wide screens) or stack full-width (1 column).
+- **Theme Switcher (`Soft Dark` / `Warm Dusk` / `Light`)**: switches the entire workbench and every Plotly chart instantaneously (without recomputing any physics) between the default low-glare **Soft Dark** slate palette, **Warm Dusk**, and **Light**. To tweak any color permanently (background, surface, border, accent, or plot colors), drop a small JSON file at `~/.config/pulselab/studio_theme.json` (e.g. `{"base": "soft_dark", "bg_app": "#20242c", "primary_color": "teal"}`) or pass `--theme /path/to/my_theme.json`.
 
 ---
 
@@ -230,6 +233,7 @@ Click **`Project`** in the top bar whenever you want to save your work and resum
   - One portable, gzip-compressed JSON file (`.pulselab`) storing **all tabs** (in exact top-bar order), **all blocks** (types, labels, parameters, scopes, input/output names, pinning, collapse/sort state), **all Run Metadata** (auto-parsed, manual edits, and Compute-synced columns), and the **data manifest** (folder path, layout, cache folder, and loaded run filenames/caps).
   - **Raw waveform arrays are never embedded**, so project files never blow up to hundreds of megabytes.
   - **Lightweight notebook-style previews** (`Include interactive plot & table previews`, ON by default): every plot figure, embedded table, and variable summary is smartly decimated (capping oversized raw scatter/waveform traces while preserving visual fidelity), rounded, and gzip-compressed. A multi-tab analysis with interactive zoomable/hoverable plots and tables typically weighs only **40–250 KB**. Turn the switch OFF if you want a pure ~5 KB structure-only blueprint.
+  - **Download or Save Directly to Disk**: click **`Download .pulselab`** (in `--desktop` mode this opens a native OS Save As dialog), or enter a local path under **`or save directly to local path`** and click **`Save to Path`** to write the `.pulselab` file directly on disk.
 - **Reopening a `.pulselab` file**:
   - Drag-and-drop (or browse) a `.pulselab` file inside **`Project`**, paste a local path and click **`Open`**, or launch directly from the terminal via `pulselab-studio --project my_work.pulselab`.
   - Studio restores every tab, block, variable summary, table, and interactive Plotly figure immediately so you can inspect results right away like a saved notebook (and even export `.ipynb` / `.py` immediately!).
@@ -310,13 +314,13 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
 
 #### Merge Runs (`merge_runs`)
 - **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_merged_*`, plus optional standalone variable and `.npz` cache)
-- **What it does**: Concatenates **2 or more compatible runs** (via `pl.merge_datasets`) into a single combined run (higher statistics from repeated measurements under identical conditions) and **adds that merged run directly into the input `RunCollection`** so downstream blocks see it right alongside the rest of the runs! Derived Run Metadata is automatically parsed from the merged run name and inherited from shared source-run metadata.
+- **What it does**: Combines selected compatible runs (via `pl.merge_datasets`) into a single run and **adds it directly into the input `RunCollection`** so downstream blocks see it right alongside the rest of the runs! You can also select a **single run** to cleanly rename or duplicate it (and optionally export it as `.npz` or as a standalone variable). Derived Run Metadata is automatically parsed from the merged run name and inherited from shared source-run metadata.
 - **Settings**:
-  - `Runs to merge (pick 2 or more)`: select at least 2 runs from the input `RunCollection`.
-  - `Merged run name`: name of the combined run inside the collection (e.g. `CTC_50.1V_merged`).
-  - `Replace original runs in collection` (`replace_originals`): when **OFF** (default), keeps all original runs plus the new merged run; when **ON**, replaces the merged source runs with the single combined run while leaving any other unselected runs untouched.
-  - `Save merged run as .npz cache` (`save_npz`): saves the merged `WaveformDataset` directly as `<processed_dir>/<merged_run_name>.npz` (with read-only mount fallback) so you can reload it instantly in future sessions without writing raw `.Wfm.csv` files.
-  - `Export merged run as separate variable` (`emit_standalone_var`): optional switch to *also* publish a dedicated 1-run `RunCollection` variable (`standalone_var`, defaulting to the slugified merged run name) shown as a cyan `+ <name>` badge on the card.
+  - `Runs to merge`: select one or more runs from the input `RunCollection`.
+  - `Merged run name`: name of the new run inside the collection (e.g. `CTC_50.1V_merged`).
+  - `Replace original runs in collection` (`replace_originals`): when **OFF** (default), keeps all original runs plus the new run; when **ON**, replaces the selected source run(s) with the new run while leaving any other unselected runs untouched.
+  - `Save merged run as .npz cache` (`save_npz`): saves the resulting `WaveformDataset` directly as `<processed_dir>/<merged_run_name>.npz` (with read-only mount fallback) so you can reload it instantly in future sessions without writing raw `.Wfm.csv` files.
+  - `Export merged run as separate variable` (`emit_standalone_var`): optional switch to *also* publish a dedicated 1-run `RunCollection` variable (`standalone_var`, defaulting to the slugified run name) shown as a cyan `+ <name>` badge on the card.
 
 #### Visual Cut (`visual_cut`)
 - **Badge**: `B` · **Input**: `runs`, `features`, `average_waveforms` · **Output**: same kind as input (`cut_*`, plus optional `<cut>_runs` when cutting `features`) · **Visual Picker**: Yes (1–4 independent draggable lines + Box Select)
@@ -582,16 +586,16 @@ Click **`</> Code & Export`** in the top bar whenever you want to save, share, o
    - Choose which tabs to export under **Select Tabs to Export (in top-bar order)**.
    - If you select `Crystal LY` without `SPE 50V`, Studio displays an orange **Dependency Check** alert and a one-click **`Include Missing Dependency Tabs`** button.
    - If a consumer tab sits to the left of its producer tab, a red alert instructs you to move the producer tab left with `◀` / `▶`.
-2. **Target Environment**:
-   - **`Google Colab + Google Drive`**: emits automatic `!pip install -q "git+..."` (when `Auto-install on Colab` is ON), `drive.mount("/content/drive")` (when `Mount Drive` is ON), and sets `DATA_DIR` (pre-filled automatically if you loaded from a Google Drive mount or `rclone` sync!).
-   - **`Local Python / Jupyter`**: omits Colab install/mount commands and targets local paths directly.
+2. **Target Environment & Optional `PROCESSED_DIR`**:
+   - **`Google Colab + Google Drive`**: emits automatic `!pip install -q "git+..."` (when `Auto-install on Colab` is ON), `drive.mount("/content/drive")` (when `Mount Drive` is ON), and sets `DATA_DIR` (pre-filled automatically if you loaded from a Google Drive mount or `rclone` sync!). Relative raw `.csv` paths (e.g. `<run>/<run>.csv`) are always preserved even if Studio used local `.npz` caches during interactive work, and local Linux `PROCESSED_DIR` paths are **never** leaked into Colab exports. If you also keep `.npz` caches on Google Drive, explicitly enter their Drive path in **`PROCESSED_DIR path (optional .npz cache)`**.
+   - **`Local Python / Jupyter`**: omits Colab install/mount commands and auto-populates `DATA_DIR` and `PROCESSED_DIR` from your local session folders (editable or clearable anytime).
 3. **Live Editable Code & In-Place Runner**:
-   - The right pane displays the complete, clean Python script — including `run_metadata`, `.npz` cache checks (if enabled), `# %% [markdown]` blocks for every **Section / Note**, and readable variable names matching your Studio variables.
+   - The right pane displays the complete, clean Python script — including `run_metadata`, optional `.npz` cache checks (when `PROCESSED_DIR` is specified), `# %% [markdown]` blocks for every **Section / Note**, and readable variable names matching your Studio variables.
    - You can tweak the code directly in the editor and click **`Run Code in Active Tab`** to execute it inside Studio's sandboxed `CodeRunner` (with your current session variables already loaded), viewing stdout, errors, and generated Plotly figures right below the editor.
 4. **Downloads (Compartmentalized Per-Block Cells)**:
    - **`Download Colab (.ipynb)`**: structured Jupyter/Colab notebook where **every enabled Studio block is placed in its own dedicated cell** (native Markdown cells for **Section / Note** blocks, and separate runnable Code cells for every processing, transform, plot, fit, and output block).
    - **`Download (.py)`**: standalone Python script delimited with per-block `# %%` cells (runnable cell-by-cell in VS Code, Spyder, or any terminal).
-   - **`Features CSV`**: exports the active tab's latest active `FeatureCollection` as a flat long-format `.csv` table (`<tab_title>_features.csv`) ready for spreadsheets or external tools.
+   - **`Features CSV`**: exports the active tab's latest active `FeatureCollection` (or falls back to another selected tab's features or tabular variable from `Extract Features` / `Compute` / `Output`) as a flat `.csv` table ready for spreadsheets or external tools.
 
 ---
 

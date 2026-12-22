@@ -390,6 +390,26 @@ def test_unified_visual_cut_adaptive_keep_exclude_empty_drop_and_after_plot_plac
     assert float(first_sliced.time_axis_s[0] * 1e9) >= 5.0
     assert float(first_sliced.time_axis_s[-1] * 1e9) <= 120.0
 
+    # 5. Regression: Box Select from Waveform View (which displays only the first run) MUST cut ALL runs in batch scope!
+    wf_view = session.add_block(tab.tab_id, "waveform_view", input_var="runs_bl")
+    execute_tab_pipeline(session, tab.tab_id)
+    wf_edit = parse_plot_box_selection(tab, wf_view.block_id, {"range": {"x": [0.0, 120.0], "y": [0.0, 1.0]}})
+    assert wf_edit is not None
+    session.stage_visual_edit(tab.tab_id, wf_view.block_id, wf_edit)
+    session.apply_visual_edit(tab.tab_id, wf_view.block_id, target_action="cut")
+    execute_tab_pipeline(session, tab.tab_id)
+    wf_cut = tab.blocks[tab.block_index(wf_view.block_id) + 1]
+    assert wf_cut.block_type == "visual_cut"
+    assert wf_cut.last_error is None
+    assert wf_cut.params.get("target_run") == "__ALL__"
+    wf_cut_runs = tab.variables[wf_cut.output_var].value
+    # High-amplitude crystal runs (~3-5 V peaks) must also be cut (not left at 500/500 untouched)!
+    assert "CTC_50.0V_1000Ohm" not in wf_cut_runs.names or (
+        wf_cut_runs["CTC_50.0V_1000Ohm"].num_active_acquisitions < wf_cut_runs["CTC_50.0V_1000Ohm"].num_acquisitions
+    )
+    assert "CTC_51.0V_1050Ohm" not in wf_cut_runs.names
+    assert "SiPM_SPE_50.0V" in wf_cut_runs.names
+
 
 # ---------------------------------------------------------------------------
 # 4. Powerhouse Fit Function (Batch + Per-Run Ranges + All Models) + Output Cell -> Downstream Fit!
@@ -854,12 +874,26 @@ def test_data_folder_layouts_processed_npz_cache_and_new_lab_nomenclature(tmp_pa
     assert sorted(reloaded) == sorted(run_names)
     assert session.last_cache_hits == 4
     assert all(session.raw_runs[rn].source_paths[0].suffix == ".npz" for rn in reloaded)
+    # RunLoadRecord.filename ALWAYS preserves the relative raw CSV path (<run>/<run>.csv), even on .npz cache hits!
+    for rn in reloaded:
+        assert session.run_records[rn].filename == f"{rn}/{rn}.csv"
+        assert session.run_records[rn].source_path.endswith(f"{rn}.csv")
 
-    # Export emits PROCESSED_DIR + _load_run helper and compiles cleanly
-    script, nb = build_multi_tab_export(session, [session.active_tab.tab_id])
+    # Colab + Drive export NEVER leaks local Linux PROCESSED_DIR or nonexistent .npz references by default!
+    colab_script, colab_nb = build_multi_tab_export(session, [session.active_tab.tab_id], execution_mode="colab_drive")
+    compile(colab_script, "<v31_colab_no_npz>", "exec")
+    assert "PROCESSED_DIR" not in colab_script
+    assert "def _load_run" not in colab_script
+    assert ".npz" not in colab_script
+    assert f"{run_names[0]}/{run_names[0]}.csv" in colab_script
+    nbformat.validate(colab_nb)
+
+    # Local export (and explicit Drive processed_dir) emits PROCESSED_DIR + _load_run with raw CSV fallback!
+    script, nb = build_multi_tab_export(session, [session.active_tab.tab_id], execution_mode="local")
     compile(script, "<v31_cache_export>", "exec")
     assert "PROCESSED_DIR" in script
     assert "def _load_run" in script
+    assert f"{run_names[0]}/{run_names[0]}.csv" in script
     nbformat.validate(nb)
 
     # 4. Data tab UI checks: "Load Options" clean label, scrollable Metadata <pre>, spellCheck=False on code areas
@@ -1687,12 +1721,47 @@ def test_v33_merge_runs_block_collection_replace_npz_standalone_and_export(tmp_p
     assert "SiPM_SPE_50.0V" in rep_col
     assert "only_merged" not in tab.variables
 
-    # 4. Export compiles & validates cleanly
-    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Merge Runs Export")
-    compile(script, "<merge_runs_export>", "exec")
-    assert "pl.merge_datasets" in script
-    assert "pl.save_dataset_cache" in script
-    nbformat.validate(nb)
+    # 4. Single-run Merge Runs works cleanly as rename/duplicate (with optional standalone export)
+    single_core = pl.merge_datasets([session.raw_runs["CTC_52.0V_1100Ohm"]], run_name="CTC_52.0V_copy")
+    assert single_core.num_acquisitions == session.raw_runs["CTC_52.0V_1100Ohm"].num_acquisitions
+    assert single_core.run_name == "CTC_52.0V_copy"
+
+    mblk_single = session.add_block(
+        tab.tab_id,
+        "merge_runs",
+        output_var="runs_renamed",
+        params={
+            "source_runs": ["CTC_52.0V_1100Ohm"],
+            "merged_run_name": "CTC_52.0V_renamed",
+            "replace_originals": True,
+            "save_npz": False,
+            "emit_standalone_var": True,
+            "standalone_var": "solo_renamed",
+        },
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert mblk_single.last_error is None
+    ren_col = tab.variables["runs_renamed"].value
+    assert "CTC_52.0V_renamed" in ren_col and "CTC_52.0V_1100Ohm" not in ren_col
+    assert tab.variables["solo_renamed"].value.names == ["CTC_52.0V_renamed"]
+
+    # 5. Export compiles & validates cleanly (local emits save_dataset_cache; Colab default omits local PROCESSED_DIR)
+    script_local, nb_local = build_multi_tab_export(
+        session, [tab.tab_id], title="Merge Runs Export", execution_mode="local"
+    )
+    compile(script_local, "<merge_runs_export_local>", "exec")
+    assert "pl.merge_datasets" in script_local
+    assert "pl.save_dataset_cache" in script_local
+    nbformat.validate(nb_local)
+
+    script_colab, nb_colab = build_multi_tab_export(
+        session, [tab.tab_id], title="Merge Runs Colab", execution_mode="colab_drive"
+    )
+    compile(script_colab, "<merge_runs_export_colab>", "exec")
+    assert "pl.merge_datasets" in script_colab
+    assert "PROCESSED_DIR" not in script_colab
+    assert ".npz" not in script_colab
+    nbformat.validate(nb_colab)
 
 
 def test_v33_crop_time_window_to_fit_function_rebin_and_multi_gaussian_bugfix() -> None:
@@ -1789,6 +1858,66 @@ def test_v33_crop_time_window_to_fit_function_rebin_and_multi_gaussian_bugfix() 
     nbformat.validate(nb)
 
 
+def test_v34_soft_dark_theme_customization_and_desktop_download_bridge(tmp_path: Path) -> None:
+    import base64
+    from pulselab_studio import DEFAULT_THEME_NAME, STUDIO_THEMES, apply_theme_to_figure, resolve_theme
+    from pulselab_studio.app import _DesktopDownloadApi, build_arg_parser
+
+    # 1. Default theme is soft_dark (NOT harsh #000000 AMOLED!)
+    default_t = resolve_theme(user_config_path=tmp_path / "nonexistent.json")
+    assert default_t["name"] == DEFAULT_THEME_NAME == "soft_dark"
+    assert default_t["color_scheme"] == "dark"
+    assert default_t["bg_app"].lower() != "#000000"
+    assert default_t["bg_surface"].lower() != "#000000"
+    assert set(STUDIO_THEMES) >= {"soft_dark", "warm_dark", "light"}
+
+    # 2. Custom JSON theme file cleanly overrides individual tokens & syncs Mantine dark scale
+    custom_path = tmp_path / "my_theme.json"
+    custom_path.write_text(
+        json.dumps({"base": "soft_dark", "bg_app": "#232834", "primary_color": "teal"}),
+        encoding="utf-8",
+    )
+    custom_t = resolve_theme(custom_path)
+    assert custom_t["bg_app"] == "#232834"
+    assert custom_t["primary_color"] == "teal"
+    assert custom_t["mantine_dark"][7] == "#232834"
+
+    # 3. Plotly figure theming adapts cleanly between soft dark and light
+    raw_fig = pl.plot_xy_fit([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
+    dark_fig = apply_theme_to_figure(raw_fig, default_t)
+    light_fig = apply_theme_to_figure(raw_fig, STUDIO_THEMES["light"])
+    assert dark_fig is not None and dark_fig.layout.paper_bgcolor == default_t["plot_paper"]
+    assert light_fig is not None and light_fig.layout.paper_bgcolor == "#ffffff"
+
+    # 4. App layout uses dark forceColorScheme, exposes Theme switcher, Save-to-Path, and desktop download JS bridge
+    app = create_app(default_theme="soft_dark")
+    root_tree = _to_json_tree(app.layout)
+    root_str = json.dumps(root_tree)
+    assert '"forceColorScheme": "dark"' in root_str
+    assert "select-studio-theme" in root_str
+    assert "btn-save-project-path" in root_str
+    assert "save_downloaded_file" in app.index_string
+    assert build_arg_parser().parse_args(["--theme", "warm_dark"]).theme == "warm_dark"
+
+    # 5. Desktop pywebview download bridge saves decoded bytes to chosen native dialog path
+    out_file = tmp_path / "saved_from_desktop.pulselab"
+
+    class _FakeWebview:
+        SAVE_DIALOG = 20
+
+    class _FakeWindow:
+        def create_file_dialog(self, mode: int, directory: str = "", save_filename: str = "") -> tuple[str]:
+            assert mode == 20 and save_filename == "my_proj.pulselab"
+            return (str(out_file),)
+
+    api = _DesktopDownloadApi(_FakeWebview, initial_dir=str(tmp_path))
+    api.attach_window(_FakeWindow())
+    payload = b"\x1f\x8btest-pulselab-bytes"
+    res = api.save_downloaded_file("my_proj.pulselab", base64.b64encode(payload).decode("ascii"))
+    assert res["saved"] is True
+    assert out_file.exists() and out_file.read_bytes() == payload
+
+
 def test_studio_app_and_desktop_launch_helpers(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     import builtins
     import socket
@@ -1852,3 +1981,63 @@ def test_studio_app_and_desktop_launch_helpers(monkeypatch: pytest.MonkeyPatch, 
         studio_app._run_desktop_mode(create_app(), "127.0.0.1", 0)
     assert exc_info.value.code == 1
     assert "pulselab-studio[desktop]" in capsys.readouterr().err
+
+
+def test_v35_desktop_dispatch_csv_colab_npz_fix_merge_single_and_drag_ux(tmp_path: Path) -> None:
+    # 1. Missing file raises FileNotFoundError (NOT "Could not auto-detect oscilloscope format")
+    missing = tmp_path / "does_not_exist.csv"
+    with pytest.raises(FileNotFoundError, match="Waveform file not found"):
+        pl.load_waveforms(missing)
+    with pytest.raises(FileNotFoundError, match="Waveform file not found"):
+        pl.inspect_metadata(missing)
+
+    # 2. Desktop download JS bridge intercepts dispatchEvent (FileSaver.js / dcc.Download), click(), and URL.createObjectURL
+    app = create_app(default_data_dir=str(tmp_path))
+    assert "EventTarget.prototype.dispatchEvent" in app.index_string
+    assert "HTMLAnchorElement.prototype.click" in app.index_string
+    assert "URL.createObjectURL" in app.index_string
+    assert "save_downloaded_file" in app.index_string
+
+    # 3. Export PROCESSED_DIR field, resizable sidebar handles, pipeline drag store, and canvas bottom padding exist
+    root_str = json.dumps(_to_json_tree(app.layout))
+    assert '"input-export-processed-dir"' in root_str
+    assert '"pl-resize-left"' in root_str
+    assert '"pl-resize-right"' in root_str
+    assert '"sidebar-width-store"' in root_str
+    assert '"pipeline-reorder-store"' in root_str
+    assert '"paddingBottom": "45vh"' in root_str
+
+    # 4. Pipeline drag-and-drop reordering works cleanly in StudioSession + render_pipeline_list
+    session = StudioSession(session_id="v35-drag-test")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    b1 = session.add_block(tab.tab_id, "baseline_subtraction")
+    b2 = session.add_block(tab.tab_id, "invert_polarity")
+    b3 = session.add_block(tab.tab_id, "merge_runs")
+    execute_tab_pipeline(session, tab.tab_id)
+
+    pipe_str = json.dumps(_to_json_tree(render_pipeline_list(session, tab)))
+    assert '"pl-pipe-item"' in pipe_str
+    assert '"draggable": "true"' in pipe_str
+    assert f'"data-block-id": "{b1.block_id}"' in pipe_str
+
+    assert session.reorder_block(tab.tab_id, b3.block_id, 0) is True
+    assert [b.block_id for b in tab.blocks] == [b3.block_id, b1.block_id, b2.block_id]
+    assert session.reorder_block(tab.tab_id, b3.block_id, 0) is False  # no-op when already at target
+
+    # 5. Merge Runs inspector has clean wording without "2+" or "pick 2 or more"
+    tab.selected_block_id = b3.block_id
+    insp_str = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "pick 2 or more" not in insp_str.lower()
+    assert "2+ runs" not in insp_str.lower()
+
+    # 6. Explicit Drive PROCESSED_DIR in Colab export emits PROCESSED_DIR + _load_run
+    colab_custom, _ = build_multi_tab_export(
+        session,
+        [tab.tab_id],
+        execution_mode="colab_drive",
+        processed_dir="/content/drive/MyDrive/PulseLabProcessed",
+    )
+    compile(colab_custom, "<colab_explicit_processed>", "exec")
+    assert "PROCESSED_DIR = Path('/content/drive/MyDrive/PulseLabProcessed')" in colab_custom
+    assert "def _load_run" in colab_custom

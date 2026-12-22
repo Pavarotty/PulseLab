@@ -26,10 +26,20 @@ from pulselab_studio.project_io import (
     save_project_file,
     serialize_session_to_project_bytes,
 )
+from pulselab_studio.theme import (
+    DEFAULT_THEME_NAME,
+    STUDIO_THEMES,
+    USER_THEME_PATH,
+    apply_theme_to_figure,
+    resolve_theme,
+)
 
 __all__ = [
     "BLOCK_CATALOG",
     "COMPUTE_PRESETS",
+    "DEFAULT_THEME_NAME",
+    "STUDIO_THEMES",
+    "USER_THEME_PATH",
     "AnalysisTab",
     "ExportValidationResult",
     "PendingVisualEdit",
@@ -37,6 +47,7 @@ __all__ = [
     "SessionStore",
     "StudioSession",
     "TabVariable",
+    "apply_theme_to_figure",
     "build_multi_tab_export",
     "create_app",
     "execute_tab_pipeline",
@@ -47,6 +58,7 @@ __all__ = [
     "parse_metadata_from_run_name",
     "parse_plot_box_selection",
     "reimport_project_data",
+    "resolve_theme",
     "save_project_file",
     "serialize_session_to_project_bytes",
 ]

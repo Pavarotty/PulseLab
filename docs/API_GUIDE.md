@@ -414,7 +414,7 @@ Frozen dataclass containing photoelectron counts and crystal light yield with fu
 ### Dataset Helper Functions
 
 #### `merge_datasets`
-Concatenates 2 or more compatible `WaveformDataset` objects (or a `RunCollection`) into a single combined `WaveformDataset` — ideal for combining repeated measurements taken under identical conditions to boost statistics.
+Combines one or more compatible `WaveformDataset` objects (or a `RunCollection`) into a single `WaveformDataset` — ideal for combining repeated measurements taken under identical conditions to boost statistics, or renaming/duplicating a single run.
 
 ```python
 merged = pl.merge_datasets(
@@ -424,8 +424,8 @@ merged = pl.merge_datasets(
 )
 ```
 - **Parameters**:
-  - `datasets`: sequence of `WaveformDataset` objects or a `RunCollection` (at least 2 datasets with matching `record_length` and compatible `time_axis_s`).
-  - `run_name`: label assigned to the merged dataset.
+  - `datasets`: sequence of `WaveformDataset` objects or a `RunCollection` (matching `record_length` and compatible `time_axis_s`).
+  - `run_name`: label assigned to the resulting dataset.
   - `active_only`: `True` (default) concatenates only currently active acquisitions so upstream masks stay respected and `.npz` caches remain compact; `False` preserves all rows and concatenates masks.
 - **Returns**: `WaveformDataset` (with combined `source_paths`, updated `num_acquisitions`, and `tags["merged_from"]`).
 
