@@ -207,7 +207,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "SIG",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_bl",
@@ -225,7 +225,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "SIG",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_inv",
@@ -239,7 +239,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "SIG",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_filt",
@@ -258,7 +258,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "SIG",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_aligned",
@@ -276,7 +276,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "SIG",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_crop",
@@ -294,7 +294,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "TRF",
         "input_kinds": ("runs",),
         "output_kind": "average_waveforms",
         "output_prefix": "avg_wfm",
@@ -305,13 +305,23 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "extract_features": {
         "category": "Features & Transforms",
         "label": "Extract Features",
-        "description": "Extract pulse features from Waveforms or Average Waveforms, summary stats from Features, or parameter tables from Fits.",
+        "description": "Extract pulse features from Waveforms or Average Waveforms, summary stats from Features, or parameter tables from Fits/Calibrations.",
         "produces_plot": False,
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
-        "input_kinds": ("runs", "average_waveforms", "features", "fit_collection", "fit"),
+        "badge_code": "TRF",
+        "input_kinds": (
+            "runs",
+            "average_waveforms",
+            "features",
+            "fit_collection",
+            "fit",
+            "calibration_collection",
+            "calibration",
+            "light_yield_collection",
+            "light_yield",
+        ),
         "output_kind": "auto",
         "output_prefix": "features",
         "default_params": {
@@ -333,8 +343,16 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "batch",
-        "badge_code": "B",
-        "input_kinds": ("runs", "features", "average_waveforms", "fit_collection", "table"),
+        "badge_code": "TRF",
+        "input_kinds": (
+            "runs",
+            "features",
+            "average_waveforms",
+            "fit_collection",
+            "calibration_collection",
+            "light_yield_collection",
+            "table",
+        ),
         "output_kind": "auto",
         "output_prefix": "subset",
         "default_params": {
@@ -356,7 +374,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "TRF",
         "input_kinds": ("runs",),
         "output_kind": "runs",
         "output_prefix": "runs_merged",
@@ -377,7 +395,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": True,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "CUT",
         "input_kinds": ("runs", "features", "average_waveforms"),
         "output_kind": "auto",
         "output_prefix": "cut",
@@ -409,7 +427,18 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "supports_batch": False,
         "default_scope": "compute",
         "badge_code": "fx",
-        "input_kinds": ("runs", "features", "average_waveforms", "fit", "fit_collection", "calibration", "light_yield", "table"),
+        "input_kinds": (
+            "runs",
+            "features",
+            "average_waveforms",
+            "fit",
+            "fit_collection",
+            "calibration",
+            "calibration_collection",
+            "light_yield",
+            "light_yield_collection",
+            "table",
+        ),
         "output_kind": "auto",
         "output_prefix": "calc",
         "default_params": {
@@ -428,7 +457,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "single",
-        "badge_code": "S",
+        "badge_code": "PLT",
         "input_kinds": ("runs", "average_waveforms"),
         "output_kind": None,
         "output_prefix": "",
@@ -449,7 +478,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "PLT",
         "input_kinds": ("features",),
         "output_kind": None,
         "output_prefix": "",
@@ -471,7 +500,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "PLT",
         "input_kinds": ("features",),
         "output_kind": None,
         "output_prefix": "",
@@ -485,13 +514,24 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "output_view": {
         "category": "Plots & Output",
         "label": "Output",
-        "description": "Inspect numeric tables, plot parameter trends (± err) vs Run Metadata, or overlay multiple variables.",
+        "description": "Inspect numeric tables, plot parameter trends (± err) vs Run Metadata, or overlay multiple variables with customizable styles.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "output",
-        "badge_code": "O",
-        "input_kinds": ("fit", "fit_collection", "calibration", "light_yield", "features", "average_waveforms", "runs", "table"),
+        "badge_code": "OUT",
+        "input_kinds": (
+            "fit",
+            "fit_collection",
+            "calibration",
+            "calibration_collection",
+            "light_yield",
+            "light_yield_collection",
+            "features",
+            "average_waveforms",
+            "runs",
+            "table",
+        ),
         "output_kind": "table",
         "output_prefix": "out",
         "default_params": {
@@ -507,9 +547,27 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "overlay_metric": "area_vs",
             "overlay_bins": 100,
             "overlay_normalize": False,
+            "overlay_norm_mode": "none",  # "none" | "density" | "peak"
+            "overlay_hist_style": "step",  # "step" | "filled" | "bars"
+            "overlay_match_fit_scale": True,
+            "overlay_show_fit_data": False,
+            "x_min": None,
+            "x_max": None,
+            "y_min": None,
+            "y_max": None,
+            "log_x": False,
+            "log_y": False,
+            "plot_title": "",
             "x_label": "",
             "y_label": "",
             "y2_label": "",
+            "color_palette": "default",
+            "color_by": "auto",
+            "line_width": 2.0,
+            "trace_opacity": 0.90,
+            "legend_pos": "bottom",
+            "show_grid": True,
+            "pub_frame": False,
         },
     },
     # Fitting & Calibration
@@ -521,7 +579,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
-        "badge_code": "B",
+        "badge_code": "FIT",
         "input_kinds": ("features", "average_waveforms", "runs", "table", "fit_collection"),
         "output_kind": "fit",
         "output_prefix": "fit",
@@ -555,12 +613,12 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "single_cell_calibration": {
         "category": "Fitting & Calibration",
         "label": "Single-Cell Calibration",
-        "description": "1 p.e. calibration (finger peaks or direct area), shareable across tabs.",
+        "description": "Single-run or batch 1 p.e. calibration (finger peaks or direct area), shareable across tabs.",
         "produces_plot": True,
         "has_range_picker": False,
-        "supports_batch": False,
-        "default_scope": "single",
-        "badge_code": "S",
+        "supports_batch": True,
+        "default_scope": "batch",
+        "badge_code": "CAL",
         "input_kinds": ("features", "runs"),
         "output_kind": "calibration",
         "output_prefix": "calib_spe",
@@ -571,17 +629,19 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "bins": 120,
             "num_peaks": 4,
             "peak_centers": "",
+            "display_mode": "overlay",
+            "inspect_run": "",
         },
     },
     "light_yield": {
         "category": "Fitting & Calibration",
         "label": "Light Yield (WIP)",
-        "description": "[WIP] Photoelectron conversion & crystal light yield using a saved 1 p.e. calibration.",
+        "description": "[WIP] Single-run or batch photoelectron conversion & crystal light yield using a saved 1 p.e. calibration.",
         "produces_plot": True,
         "has_range_picker": False,
-        "supports_batch": False,
-        "default_scope": "single",
-        "badge_code": "S",
+        "supports_batch": True,
+        "default_scope": "batch",
+        "badge_code": "CAL",
         "input_kinds": ("features",),
         "output_kind": "light_yield",
         "output_prefix": "ly",
@@ -596,6 +656,8 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "with_linear_bg": True,
             "bins": 120,
             "add_pe_column": True,
+            "display_mode": "overlay",
+            "inspect_run": "",
         },
     },
     # Organization
@@ -710,7 +772,7 @@ class PipelineBlock:
 
     @property
     def badge_code(self) -> str:
-        return str(BLOCK_CATALOG[self.block_type].get("badge_code", "B" if self.supports_batch else "S"))
+        return str(BLOCK_CATALOG[self.block_type].get("badge_code", "TRF"))
 
 
 @dataclass
@@ -740,6 +802,7 @@ class BlockExecutionResult:
     picker_figure: go.Figure | None = None
     summary_text: str = ""
     error: str | None = None
+    warnings: list[str] = field(default_factory=list)
     # Optional tabular data rendered directly inside a Fit Function or Output card
     table_head: list[str] = field(default_factory=list)
     table_rows: list[list[Any]] = field(default_factory=list)
@@ -1675,12 +1738,13 @@ class StudioSession:
 
     def available_calibrations(self, tab_id: str | None = None) -> list[str]:
         names: list[str] = []
+        calib_kinds = ("calibration", "calibration_collection")
         if tab_id and tab_id in self.tabs:
             for name, var in self.tabs[tab_id].variables.items():
-                if var.kind == "calibration" and name not in names:
+                if var.kind in calib_kinds and name not in names:
                     names.append(name)
         for name, art in self.shared_artifacts.items():
-            if art.kind == "calibration" and name not in names:
+            if art.kind in calib_kinds and name not in names:
                 names.append(name)
         return names
 

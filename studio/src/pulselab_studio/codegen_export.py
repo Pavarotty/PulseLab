@@ -309,6 +309,35 @@ def _emit_tab_chunks(
                             f"_row[{pref + 'single_cell_value_err'!r}] = {sv_py}.single_cell_uncertainty",
                         ]
                     )
+                elif sv_kind == "calibration_collection":
+                    lines.extend(
+                        [
+                            f"for _rn, _cal in {sv_py}.items():",
+                            "    _row = _out_rows.setdefault(_rn, {'run_name': _rn, **run_metadata.get(_rn, {})})",
+                            f"    _row[{pref + 'single_cell_value'!r}] = _cal.single_cell_value",
+                            f"    _row[{pref + 'single_cell_value_err'!r}] = _cal.single_cell_uncertainty",
+                        ]
+                    )
+                elif sv_kind == "light_yield":
+                    lines.extend(
+                        [
+                            f"_row = _out_rows.setdefault({sv!r}, {{'run_name': {sv!r}}})",
+                            f"_row[{pref + 'photoelectrons'!r}] = {sv_py}.photoelectrons",
+                            f"_row[{pref + 'photoelectrons_err'!r}] = {sv_py}.photoelectrons_uncertainty",
+                            f"_row[{pref + 'light_yield_pe_per_mev'!r}] = {sv_py}.light_yield_pe_per_mev",
+                        ]
+                    )
+                elif sv_kind == "light_yield_collection":
+                    lines.extend(
+                        [
+                            f"for _rn, _ly in {sv_py}.items():",
+                            "    _row = _out_rows.setdefault(_rn, {'run_name': _rn, **run_metadata.get(_rn, {})})",
+                            f"    _row[{pref + 'photoelectrons'!r}] = _ly.photoelectrons",
+                            f"    _row[{pref + 'photoelectrons_err'!r}] = _ly.photoelectrons_uncertainty",
+                            f"    _row[{pref + 'light_yield_pe_per_mev'!r}] = _ly.light_yield_pe_per_mev",
+                            f"    _row[{pref + 'light_yield_pe_per_mev_err'!r}] = _ly.light_yield_uncertainty_pe_per_mev",
+                        ]
+                    )
                 elif sv_kind == "features":
                     lines.extend(
                         [
@@ -932,21 +961,43 @@ def _emit_tab_chunks(
             col = p.get("metric", "area_vs")
             bins = int(p.get("bins") or 120)
             mode = p.get("mode", "peaks_linear")
-            rn = p.get("run_name")
-            rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            out_tab_var = tab.variables.get(blk.output_var)
+            is_batch_scc = out_tab_var is not None and out_tab_var.kind == "calibration_collection"
+            emitted_out_kind = "calibration_collection" if is_batch_scc else "calibration"
             lines.append(f"# [{blk.label} ({mode})] {in_py} -> {out_py}")
-            if mode == "average_waveform_integral":
-                lines.append(f"{out_py} = pl.calibrate_single_cell_from_area(dataset={in_py}[{rn_expr}], method='average_waveform_integral')")
-            else:
-                lines.append(f"spe_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
-                if mode in ("peaks_linear", "peaks_consecutive"):
-                    est = "linear_regression" if mode == "peaks_linear" else "consecutive_mean"
-                    lines.append(f"{out_py} = pl.calibrate_single_cell_from_peaks(spe_hist_{fig_idx}, num_peaks={int(p.get('num_peaks') or 4)}, estimator={est!r})")
+            if is_batch_scc:
+                if mode == "average_waveform_integral":
+                    lines.append(
+                        f"{out_py} = {{_rn: pl.calibrate_single_cell_from_area(dataset=_ds, method='average_waveform_integral') for _rn, _ds in {in_py}.items()}}"
+                    )
                 else:
-                    lines.append(f"{out_py} = pl.calibrate_single_cell_from_area(features={in_py}[{rn_expr}], metric_column={col!r}, method={mode!r})")
-                lines.append(f"{fig_var} = pl.plot_single_cell_calibration(spe_hist_{fig_idx}, {out_py})")
-                lines.append(f"{fig_var}.show()")
-            lines.append(f"print({out_py}.summary_text())")
+                    lines.append(f"{out_py} = {{}}")
+                    lines.append(f"for _rn, _ft in {in_py}.items():")
+                    lines.append(f"    _h = pl.compute_feature_histogram(_ft, {col!r}, bins={bins})")
+                    if mode in ("peaks_linear", "peaks_consecutive"):
+                        est = "linear_regression" if mode == "peaks_linear" else "consecutive_mean"
+                        lines.append(
+                            f"    {out_py}[_rn] = pl.calibrate_single_cell_from_peaks(_h, num_peaks={int(p.get('num_peaks') or 4)}, estimator={est!r})"
+                        )
+                    else:
+                        lines.append(
+                            f"    {out_py}[_rn] = pl.calibrate_single_cell_from_area(features=_ft, metric_column={col!r}, method={mode!r}, bins={bins})"
+                        )
+            else:
+                rn = p.get("run_name")
+                rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+                if mode == "average_waveform_integral":
+                    lines.append(f"{out_py} = pl.calibrate_single_cell_from_area(dataset={in_py}[{rn_expr}], method='average_waveform_integral')")
+                else:
+                    lines.append(f"spe_hist_{fig_idx} = pl.compute_feature_histogram({in_py}[{rn_expr}], {col!r}, bins={bins})")
+                    if mode in ("peaks_linear", "peaks_consecutive"):
+                        est = "linear_regression" if mode == "peaks_linear" else "consecutive_mean"
+                        lines.append(f"{out_py} = pl.calibrate_single_cell_from_peaks(spe_hist_{fig_idx}, num_peaks={int(p.get('num_peaks') or 4)}, estimator={est!r})")
+                    else:
+                        lines.append(f"{out_py} = pl.calibrate_single_cell_from_area(features={in_py}[{rn_expr}], metric_column={col!r}, method={mode!r})")
+                    lines.append(f"{fig_var} = pl.plot_single_cell_calibration(spe_hist_{fig_idx}, {out_py})")
+                    lines.append(f"{fig_var}.show()")
+                lines.append(f"print({out_py}.summary_text())")
 
         elif btype == "light_yield":
             fig_idx += 1
@@ -959,28 +1010,50 @@ def _emit_tab_chunks(
                 if cname in shared_var_map
                 else slugify_identifier(cname or "calib_spe", default="calib_spe")
             )
-            rn = p.get("run_name")
-            rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+            out_tab_var = tab.variables.get(blk.output_var)
+            is_batch_ly = out_tab_var is not None and out_tab_var.kind == "light_yield_collection"
+            emitted_out_kind = "light_yield_collection" if is_batch_ly else "light_yield"
             fmin, fmax = p.get("fit_min"), p.get("fit_max")
             fr_expr = repr((float(fmin), float(fmax))) if (fmin is not None and fmax is not None) else "None"
             pde = float(p["pde"]) if (p.get("use_pde") and p.get("pde")) else None
             lines.append("# [WIP] Photoelectron conversion & crystal light yield")
-            if p.get("add_pe_column", True):
-                lines.append(f"{in_py}.add(pl.add_photoelectron_column({in_py}[{rn_expr}], {cvar}), name={rn_expr})")
-            lines.append(
-                f"{out_py}, ly_hist_{fig_idx}, ly_fit_{fig_idx} = pl.compute_light_yield_from_photopeak(\n"
-                f"    {in_py}[{rn_expr}],\n"
-                f"    single_cell_calibration={cvar},\n"
-                f"    photopeak_fit_range={fr_expr},\n"
-                f"    energy_kev={float(p.get('energy_kev') or 511.0)!r},\n"
-                f"    with_linear_background={bool(p.get('with_linear_bg', True))!r},\n"
-                f"    bins={int(p.get('bins') or 120)},\n"
-                f"    photon_detection_efficiency={pde!r},\n"
-                ")"
-            )
-            lines.append(f"print({out_py}.summary_text())")
-            lines.append(f"{fig_var} = pl.plot_histogram(ly_hist_{fig_idx}, fit_result=ly_fit_{fig_idx})")
-            lines.append(f"{fig_var}.show()")
+            if is_batch_ly:
+                lines.extend(
+                    [
+                        f"{out_py} = {{}}",
+                        f"for _rn, _ft in {in_py}.items():",
+                        f"    _cal = {cvar}.get(_rn, next(iter({cvar}.values()))) if isinstance({cvar}, dict) else {cvar}",
+                        f"    _ly, _ly_h, _ly_f = pl.compute_light_yield_from_photopeak(",
+                        "        _ft,",
+                        "        single_cell_calibration=_cal,",
+                        f"        photopeak_fit_range={fr_expr},",
+                        f"        energy_kev={float(p.get('energy_kev') or 511.0)!r},",
+                        f"        with_linear_background={bool(p.get('with_linear_bg', True))!r},",
+                        f"        bins={int(p.get('bins') or 120)},",
+                        f"        photon_detection_efficiency={pde!r},",
+                        "    )",
+                        f"    {out_py}[_rn] = _ly",
+                    ]
+                )
+            else:
+                rn = p.get("run_name")
+                rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+                if p.get("add_pe_column", True):
+                    lines.append(f"{in_py}.add(pl.add_photoelectron_column({in_py}[{rn_expr}], {cvar}), name={rn_expr})")
+                lines.append(
+                    f"{out_py}, ly_hist_{fig_idx}, ly_fit_{fig_idx} = pl.compute_light_yield_from_photopeak(\n"
+                    f"    {in_py}[{rn_expr}],\n"
+                    f"    single_cell_calibration={cvar},\n"
+                    f"    photopeak_fit_range={fr_expr},\n"
+                    f"    energy_kev={float(p.get('energy_kev') or 511.0)!r},\n"
+                    f"    with_linear_background={bool(p.get('with_linear_bg', True))!r},\n"
+                    f"    bins={int(p.get('bins') or 120)},\n"
+                    f"    photon_detection_efficiency={pde!r},\n"
+                    ")"
+                )
+                lines.append(f"print({out_py}.summary_text())")
+                lines.append(f"{fig_var} = pl.plot_histogram(ly_hist_{fig_idx}, fit_result=ly_fit_{fig_idx})")
+                lines.append(f"{fig_var}.show()")
 
         if blk.output_var and emitted_out_kind:
             local_vars[blk.output_var] = (out_py, emitted_out_kind)

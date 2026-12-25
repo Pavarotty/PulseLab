@@ -1025,6 +1025,28 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
 
     @app.callback(
+        Output("output-accordion-ack-store", "data"),
+        Input({"type": "output-accordion", "block_id": ALL}, "value"),
+        State("session-id-store", "data"),
+        prevent_initial_call=True,
+    )
+    def remember_output_accordion_cb(_vals, session_id: str):
+        """Persist open/closed Output settings accordion sections in-memory without recomputing."""
+        if not ctx.triggered:
+            return no_update
+        trig = ctx.triggered_id
+        if not isinstance(trig, dict):
+            return no_update
+        blk_id = trig.get("block_id")
+        val = ctx.triggered[0].get("value")
+        session = store.get_or_create(session_id)
+        blk = session.active_tab.get_block(blk_id)
+        if blk is None:
+            return no_update
+        blk.params["_open_sections"] = list(val) if isinstance(val, list) else ([val] if val else [])
+        return no_update
+
+    @app.callback(
         Output({"type": "slider-readout", "key": ALL}, "children"),
         Output({"type": "picker-graph", "block_id": ALL}, "figure", allow_duplicate=True),
         Output({"type": "canvas-graph", "block_id": ALL}, "figure", allow_duplicate=True),
@@ -1085,8 +1107,15 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     "overlay_bins": "Histogram bins",
                     "num_peaks": "Peaks",
                     "pde": "SiPM PDE",
+                    "line_width": "Line width",
+                    "trace_opacity": "Opacity",
                 }.get(key, key)
-                readout_out[r_idx] = f"{prefix}: {val}"
+                if key == "line_width":
+                    readout_out[r_idx] = f"{prefix}: {float(val):.1f} px"
+                elif key == "trace_opacity":
+                    readout_out[r_idx] = f"{prefix}: {float(val):.2f}"
+                else:
+                    readout_out[r_idx] = f"{prefix}: {val}"
 
         if key.startswith("range:") and isinstance(val, (list, tuple)) and len(val) == 2:
             _, k_start, k_end = key.split(":", 2)

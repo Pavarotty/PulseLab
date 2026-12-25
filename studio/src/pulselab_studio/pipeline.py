@@ -34,6 +34,11 @@ from pulselab_studio.models import (
     StudioSession,
     TabVariable,
 )
+from pulselab_studio.output_builder import (
+    apply_output_plot_styling,
+    render_output_overlay,
+    sample_palette_colors,
+)
 
 # ---------------------------------------------------------------------------
 # Basic Helpers
@@ -137,7 +142,7 @@ def _compile_custom_model(code: str, guess_text: str) -> tuple[Any, dict[str, fl
 def _canonical_key(obj: Any) -> Any:
     """Convert nested params dicts/lists into a deterministic hashable cache key."""
     if isinstance(obj, dict):
-        return tuple((k, _canonical_key(v)) for k, v in sorted(obj.items()))
+        return tuple((k, _canonical_key(v)) for k, v in sorted(obj.items()) if not str(k).startswith("_"))
     if isinstance(obj, (list, tuple)):
         return tuple(_canonical_key(v) for v in obj)
     if isinstance(obj, float):
@@ -500,6 +505,24 @@ def build_tab_variable(
             rows.append([f"Peak k={idx}", f"{pos:.5g}", f"{err:.3g}"])
         summary = f"SingleCellCalibration ({calib.single_cell_value:.4g} {calib.unit})"
 
+    elif kind == "calibration_collection":
+        calibs: dict[str, pl.SingleCellCalibration] = value
+        head = ["Run", "1-Cell Value", "± Err", "Pedestal", "± Err", "Method"]
+        unit = ""
+        for rn, cal in calibs.items():
+            unit = cal.unit or unit
+            rows.append(
+                [
+                    rn,
+                    f"{cal.single_cell_value:.6g}",
+                    f"{cal.single_cell_uncertainty:.3g}",
+                    f"{cal.pedestal_offset:.5g}",
+                    f"{cal.pedestal_uncertainty:.3g}",
+                    cal.method,
+                ]
+            )
+        summary = f"SingleCellCalibrationCollection ({len(calibs)} run(s){f', {unit}' if unit else ''})"
+
     elif kind == "light_yield":
         ly: pl.LightYieldResult = value
         head = ["Quantity [WIP]", "Value", "± Uncertainty"]
@@ -522,6 +545,23 @@ def build_tab_variable(
                 ]
             )
         summary = f"LightYieldResult [WIP] ({ly.photoelectrons:.1f} p.e.)"
+
+    elif kind == "light_yield_collection":
+        lys: dict[str, pl.LightYieldResult] = value
+        head = ["Run", "Photoelectrons", "± Err", "LY [p.e./MeV]", "± Err", "Intrinsic [ph/MeV]", "± Err"]
+        for rn, ly in lys.items():
+            rows.append(
+                [
+                    rn,
+                    f"{ly.photoelectrons:.2f}",
+                    f"{ly.photoelectrons_uncertainty:.2f}",
+                    f"{ly.light_yield_pe_per_mev:.1f}" if ly.light_yield_pe_per_mev is not None else "—",
+                    f"{ly.light_yield_uncertainty_pe_per_mev or 0.0:.1f}" if ly.light_yield_pe_per_mev is not None else "—",
+                    f"{ly.photons_per_mev:.1f}" if ly.photons_per_mev is not None else "—",
+                    f"{ly.photons_per_mev_uncertainty or 0.0:.1f}" if ly.photons_per_mev is not None else "—",
+                ]
+            )
+        summary = f"LightYieldCollection [WIP] ({len(lys)} run(s))"
 
     elif kind == "table":
         df: pd.DataFrame = value
@@ -969,13 +1009,60 @@ def _resolve_input_variable(
 
 
 def _lookup_calibration_var(session: StudioSession, tab: AnalysisTab, calib_name: str) -> TabVariable:
-    if calib_name in tab.variables and tab.variables[calib_name].kind == "calibration":
+    calib_kinds = ("calibration", "calibration_collection")
+    if calib_name in tab.variables and tab.variables[calib_name].kind in calib_kinds:
         return tab.variables[calib_name]
-    if calib_name in session.shared_artifacts and session.shared_artifacts[calib_name].kind == "calibration":
+    if calib_name in session.shared_artifacts and session.shared_artifacts[calib_name].kind in calib_kinds:
         return session.shared_artifacts[calib_name]
     raise ValueError(
         f"Calibration '{calib_name or '(none)'}' not found. Run a 'Single-Cell Calibration' block first."
     )
+
+
+def _strip_sc_token(run_name: str) -> str:
+    tokens = [tok for tok in run_name.split("_") if tok and tok.upper() != "SC"]
+    return "_".join(tokens).lower()
+
+
+def _resolve_calib_for_run(
+    session: StudioSession,
+    calib_var: TabVariable,
+    run_name: str,
+) -> tuple[pl.SingleCellCalibration, str]:
+    """Pair a signal run with either a single 1 p.e. calibration or the best-matching run in a batch calibration."""
+    if calib_var.kind == "calibration":
+        return calib_var.value, str(calib_var.metadata.get("run_name") or calib_var.name)
+
+    calibs: dict[str, pl.SingleCellCalibration] = calib_var.value
+    if not calibs:
+        raise ValueError(f"Calibration collection '{calib_var.name}' is empty.")
+    if run_name in calibs:
+        return calibs[run_name], run_name
+
+    # 1. Match normalized stem without _SC token
+    norm_target = _strip_sc_token(run_name)
+    for cname, cal in calibs.items():
+        if _strip_sc_token(cname) == norm_target:
+            return cal, cname
+
+    # 2. Match by closest physical metadata (temperature / resistance / voltage)
+    rmeta = session.run_metadata.get(run_name, {})
+    for key in ("temperature_c", "temperature_k", "resistance_ohm", "voltage_v"):
+        rval = _opt_float(rmeta.get(key))
+        if rval is None:
+            continue
+        scored: list[tuple[float, str, pl.SingleCellCalibration]] = []
+        for cname, cal in calibs.items():
+            cval = _opt_float(session.run_metadata.get(cname, {}).get(key))
+            if cval is not None:
+                scored.append((abs(cval - rval), cname, cal))
+        if scored:
+            scored.sort(key=lambda item: item[0])
+            return scored[0][2], scored[0][1]
+
+    # 3. Single-entry or deterministic first-entry fallback
+    first_name = next(iter(calibs))
+    return calibs[first_name], first_name
 
 
 def _pending_sig(edit: PendingVisualEdit | None) -> Any:
@@ -1532,8 +1619,19 @@ def collect_output_source_vars(
         if var is not None:
             return [var]
 
-    # Auto-pick the most recent analysis result (fit_collection / fit / calibration / light_yield / table / features)
-    preferred_order = ("fit_collection", "fit", "calibration", "light_yield", "table", "features", "average_waveforms", "runs")
+    # Auto-pick the most recent analysis result
+    preferred_order = (
+        "fit_collection",
+        "fit",
+        "light_yield_collection",
+        "light_yield",
+        "calibration_collection",
+        "calibration",
+        "table",
+        "features",
+        "average_waveforms",
+        "runs",
+    )
     for kind in preferred_order:
         for var in reversed(list(available_vars.values())):
             if var.kind == kind:
@@ -1584,6 +1682,20 @@ def extract_var_parameter_records(var: TabVariable) -> list[dict[str, Any]]:
             }
         )
 
+    elif var.kind == "calibration_collection":
+        calibs: dict[str, pl.SingleCellCalibration] = var.value
+        for rn, c in calibs.items():
+            records.append(
+                {
+                    "row_key": rn,
+                    "run_name": rn,
+                    "params": {
+                        "single_cell_value": (float(c.single_cell_value), float(c.single_cell_uncertainty)),
+                        "pedestal_offset": (float(c.pedestal_offset), float(c.pedestal_uncertainty)),
+                    },
+                }
+            )
+
     elif var.kind == "light_yield":
         ly: pl.LightYieldResult = var.value
         rn = ly.run_name or var.name
@@ -1602,6 +1714,25 @@ def extract_var_parameter_records(var: TabVariable) -> list[dict[str, Any]]:
                 float(ly.photons_per_mev_uncertainty or np.nan),
             )
         records.append({"row_key": rn, "run_name": rn, "params": pmap})
+
+    elif var.kind == "light_yield_collection":
+        lys: dict[str, pl.LightYieldResult] = var.value
+        for rn, ly in lys.items():
+            pmap = {
+                "total_signal": (float(ly.total_signal_value), float(ly.total_signal_uncertainty)),
+                "photoelectrons": (float(ly.photoelectrons), float(ly.photoelectrons_uncertainty)),
+            }
+            if ly.light_yield_pe_per_mev is not None:
+                pmap["light_yield_pe_per_mev"] = (
+                    float(ly.light_yield_pe_per_mev),
+                    float(ly.light_yield_uncertainty_pe_per_mev or np.nan),
+                )
+            if ly.photons_per_mev is not None:
+                pmap["photons_per_mev"] = (
+                    float(ly.photons_per_mev),
+                    float(ly.photons_per_mev_uncertainty or np.nan),
+                )
+            records.append({"row_key": rn, "run_name": rn, "params": pmap})
 
     elif var.kind == "features":
         fc: pl.FeatureCollection = var.value
@@ -1804,6 +1935,12 @@ def _execute_output_block(
         export_cols["x"] = x_sorted
         export_cols["run_name"] = [df_all["run_name"].iloc[i] for i in sort_idx]
 
+        total_series = len(y_specs) + (len(y2_specs) if dual_y else 0)
+        pal_colors = sample_palette_colors(str(p.get("color_palette") or "default"), max(1, total_series))
+        line_w = max(0.6, min(6.0, float(p.get("line_width") or 2.0)))
+        trace_op = max(0.15, min(1.0, float(p.get("trace_opacity") or 0.90)))
+        color_cursor = [0]
+
         def _add_series(spec_list: list[str], secondary: bool) -> list[str]:
             labels: list[str] = []
             for spec in spec_list:
@@ -1818,14 +1955,17 @@ def _execute_output_block(
                 if err_raw is not None:
                     export_cols[err_col] = err_raw
 
+                col_hex = pal_colors[color_cursor[0] % len(pal_colors)]
+                color_cursor[0] += 1
                 trace_kw: dict[str, Any] = {
                     "x": x_sorted,
                     "y": y_raw,
                     "mode": plot_style,
                     "name": pretty,
                     "text": export_cols["run_name"],
-                    "marker": {"size": 8},
-                    "line": {"width": 2.0},
+                    "marker": {"size": 8, "color": col_hex},
+                    "line": {"width": line_w, "color": col_hex},
+                    "opacity": trace_op,
                 }
                 if show_err and err_raw is not None and any(v is not None and pd.notna(v) and float(v) > 0 for v in err_raw):
                     trace_kw["error_y"] = {
@@ -1847,24 +1987,15 @@ def _execute_output_block(
         y2_title = str(p.get("y2_label") or "").strip() or (", ".join(y2_labels[:2]))
         col_labels["x"] = x_title
 
-        fig.update_layout(
-            title=f"Trend — {y_title} vs {x_title}",
-            template="plotly_white",
-            height=390,
-            legend={"orientation": "h", "yanchor": "top", "y": -0.22, "xanchor": "center", "x": 0.5},
-            margin={"l": 65, "r": 55 if y2_labels else 25, "t": 55, "b": 75},
+        apply_output_plot_styling(
+            fig,
+            p,
+            default_title=f"Trend — {y_title} vs {x_title}",
+            default_x=x_title,
+            default_y=y_title,
+            default_y2=y2_title,
+            dual_y=bool(dual_y and y2_labels),
         )
-        if dual_y and y2_labels:
-            fig.update_xaxes(title_text=x_title, exponentformat="power")
-            fig.update_yaxes(title_text=y_title, exponentformat="power", secondary_y=False)
-            fig.update_yaxes(title_text=y2_title, exponentformat="power", secondary_y=True)
-        else:
-            fig.update_layout(
-                xaxis_title=x_title,
-                xaxis={"exponentformat": "power"},
-                yaxis_title=y_title,
-                yaxis={"exponentformat": "power"},
-            )
 
         out_df = pd.DataFrame(export_cols)
         head = [str(c) for c in out_df.columns]
@@ -1894,100 +2025,13 @@ def _execute_output_block(
             op_desc,
         )
 
-    # Mode 3: Overlay multi-variable graphic comparison
-    fig = go.Figure()
-    n_traces = 0
-    ov_metric = str(p.get("overlay_metric") or "area_vs")
-    ov_bins = max(10, int(p.get("overlay_bins") or 100))
-    ov_norm = bool(p.get("overlay_normalize", False))
-    x_title, y_title = "X", "Y"
-
-    for var in source_vars:
-        if var.kind == "fit":
-            fr: pl.FitResult = var.value
-            fig.add_trace(
-                go.Scatter(x=fr.x_fit, y=fr.y_fit, mode="markers", name=f"{var.name} data", marker={"size": 5, "opacity": 0.65})
-            )
-            fig.add_trace(
-                go.Scatter(x=fr.x_curve, y=fr.y_curve, mode="lines", name=f"{var.name} ({fr.model_name})", line={"width": 2.2})
-            )
-            n_traces += 2
-        elif var.kind == "fit_collection":
-            for rn, fr in var.value.items():
-                fig.add_trace(
-                    go.Scatter(x=fr.x_curve, y=fr.y_curve, mode="lines", name=f"{var.name}:{rn}", line={"width": 2.0})
-                )
-                n_traces += 1
-        elif var.kind == "features":
-            fc: pl.FeatureCollection = var.value
-            for rn, ft in fc.items():
-                if ov_metric in ft.feature_columns and ft.num_active > 0:
-                    h = pl.compute_feature_histogram(ft, ov_metric, bins=ov_bins)
-                    y_v = h.counts.copy()
-                    if ov_norm:
-                        area = float(np.sum(y_v * np.diff(h.bin_edges)))
-                        if area > 0:
-                            y_v = y_v / area
-                    fig.add_trace(
-                        go.Scatter(
-                            x=h.bin_centers,
-                            y=y_v,
-                            mode="lines",
-                            line={"shape": "hvh", "width": 2.0},
-                            name=f"{var.name}:{rn}",
-                        )
-                    )
-                    x_title = ov_metric
-                    y_title = "Normalized Density" if ov_norm else "Counts"
-                    n_traces += 1
-        elif var.kind == "average_waveforms":
-            for rn, avg in var.value.items():
-                yv = avg.mean_voltage_v.copy()
-                if ov_norm:
-                    pk = float(np.max(np.abs(yv)))
-                    if pk > 0:
-                        yv = yv / pk
-                fig.add_trace(
-                    go.Scatter(x=avg.time_axis_s * 1e9, y=yv, mode="lines", name=f"{var.name}:{rn}", line={"width": 2.0})
-                )
-                x_title = "Time [ns]"
-                y_title = "Normalized Voltage" if ov_norm else "Voltage [V]"
-                n_traces += 1
-        elif var.kind == "runs":
-            for rn, ds in var.value.items():
-                avg = _get_fast_preview_average(session, ds)
-                fig.add_trace(
-                    go.Scatter(x=avg.time_axis_s * 1e9, y=avg.mean_voltage_v, mode="lines", name=f"{var.name}:{rn} (avg)", line={"width": 1.8})
-                )
-                x_title = "Time [ns]"
-                y_title = "Voltage [V]"
-                n_traces += 1
-
-    if n_traces == 0:
-        raise ValueError(f"Selected variables [{src_names}] have no plottable curves for Overlay mode.")
-
-    fig.update_layout(
-        title=f"Comparison Overlay — {src_names}",
-        xaxis_title=str(p.get("x_label") or "").strip() or x_title,
-        xaxis={"exponentformat": "power"},
-        yaxis_title=str(p.get("y_label") or "").strip() or y_title,
-        yaxis={"exponentformat": "power"},
-        template="plotly_white",
-        height=390,
-        legend={"orientation": "h", "yanchor": "top", "y": -0.22, "xanchor": "center", "x": 0.5},
-        margin={"l": 65, "r": 25, "t": 55, "b": 75},
-    )
-    summary = f"Overlay ({n_traces} trace(s))"
-    op_desc = f"Overlaid {n_traces} curve(s) from [{src_names}]."
-    return (
-        BlockExecutionResult(
-            figure=fig,
-            summary_text=op_desc,
-            metadata={"output_mode": "overlay", "source_vars": [v.name for v in source_vars]},
-        ),
-        df_all if not df_all.empty else None,
-        summary,
-        op_desc,
+    # Mode 3: Overlay multi-variable graphic comparison (delegated to modular output_builder!)
+    return render_output_overlay(
+        session=session,
+        blk=blk,
+        source_vars=source_vars,
+        df_all=df_all,
+        get_preview_avg=_get_fast_preview_average,
     )
 
 
@@ -2011,6 +2055,10 @@ def _infer_compute_result(raw_result: Any) -> tuple[str, Any]:
             return "average_waveforms", raw_result
         if isinstance(first_v, pl.FitResult):
             return "fit_collection", raw_result
+        if isinstance(first_v, pl.SingleCellCalibration):
+            return "calibration_collection", raw_result
+        if isinstance(first_v, pl.LightYieldResult):
+            return "light_yield_collection", raw_result
         if isinstance(first_v, dict):
             rows = [{"run_name": str(k), **v} for k, v in raw_result.items()]
             return "table", pd.DataFrame(rows)
@@ -2221,9 +2269,9 @@ def _scope_input_value(in_var: TabVariable, blk: PipelineBlock) -> tuple[Any, st
             if not chosen:
                 raise ValueError(f"None of selected target runs {blk.target_runs} exist in '{in_var.name}'.")
             sub = pl.RunCollection({r: runs[r] for r in chosen})
-            label = f"SINGLE RUN: {chosen[0]}" if len(chosen) == 1 else f"SUBSET ({len(chosen)}/{len(all_names)} runs)"
+            label = "SINGLE RUN" if len(chosen) == 1 else ("BATCH" if len(chosen) == len(all_names) else f"{len(chosen)} RUNS")
             return sub, label, chosen
-        label = f"SINGLE RUN: {all_names[0]}" if len(all_names) == 1 else f"BATCH ({len(all_names)} runs)"
+        label = "SINGLE RUN" if len(all_names) == 1 else "BATCH"
         return runs, label, all_names
 
     if in_var.kind == "features":
@@ -2234,9 +2282,9 @@ def _scope_input_value(in_var: TabVariable, blk: PipelineBlock) -> tuple[Any, st
             if not chosen:
                 raise ValueError(f"None of selected target runs {blk.target_runs} exist in '{in_var.name}'.")
             sub_fc = pl.FeatureCollection({r: fc[r] for r in chosen})
-            label = f"SINGLE RUN: {chosen[0]}" if len(chosen) == 1 else f"SUBSET ({len(chosen)}/{len(all_names)} runs)"
+            label = "SINGLE RUN" if len(chosen) == 1 else ("BATCH" if len(chosen) == len(all_names) else f"{len(chosen)} RUNS")
             return sub_fc, label, chosen
-        label = f"SINGLE RUN: {all_names[0]}" if len(all_names) == 1 else f"BATCH ({len(all_names)} runs)"
+        label = "SINGLE RUN" if len(all_names) == 1 else "BATCH"
         return fc, label, all_names
 
     if in_var.kind == "average_waveforms":
@@ -2246,21 +2294,22 @@ def _scope_input_value(in_var: TabVariable, blk: PipelineBlock) -> tuple[Any, st
             chosen = [r for r in blk.target_runs if r in avgs]
             if chosen:
                 sub_avg = {r: avgs[r] for r in chosen}
-                label = f"SINGLE RUN: {chosen[0]}" if len(chosen) == 1 else f"SUBSET ({len(chosen)}/{len(all_names)} runs)"
+                label = "SINGLE RUN" if len(chosen) == 1 else ("BATCH" if len(chosen) == len(all_names) else f"{len(chosen)} RUNS")
                 return sub_avg, label, chosen
-        label = f"SINGLE RUN: {all_names[0]}" if len(all_names) == 1 else f"BATCH ({len(all_names)} runs)"
+        label = "SINGLE RUN" if len(all_names) == 1 else "BATCH"
         return avgs, label, all_names
 
-    if in_var.kind == "fit_collection":
-        fits: dict[str, pl.FitResult] = val
-        all_names = list(fits.keys())
-        return fits, f"SERIES ({len(all_names)} runs)", all_names
+    if in_var.kind in ("fit_collection", "calibration_collection", "light_yield_collection"):
+        col_map: dict[str, Any] = val
+        all_names = list(col_map.keys())
+        label = "SINGLE RUN" if len(all_names) == 1 else "BATCH"
+        return col_map, label, all_names
 
     if in_var.kind == "table":
         df: pd.DataFrame = val
-        return df, f"TABLE ({len(df)} rows)", []
+        return df, "TABLE", []
 
-    return val, "SINGLE", []
+    return val, "SINGLE RUN", []
 
 
 def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
@@ -2661,7 +2710,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 rfilter = p.get("run_filter") or "__ALL__"
                 if rfilter != "__ALL__" and rfilter in in_runs:
                     avgs = {rfilter: pl.compute_average_waveform(in_runs[rfilter])}
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rfilter}", [rfilter])
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rfilter])
                 else:
                     avgs = pl.compute_multi_run_average_waveforms(in_runs)
                 parts = [f"{rn}: N={a.num_waveforms_averaged} (peak {np.max(a.mean_voltage_v):.3g} V)" for rn, a in avgs.items()]
@@ -2758,6 +2807,15 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         table_head=thead, table_rows=trows, metadata={"input_kind": "features"}
                     )
+                elif in_var.kind in ("calibration", "calibration_collection", "light_yield", "light_yield_collection"):
+                    df_ext = _build_output_dataframe(session, [in_var])
+                    thead, trows = _df_to_table_rows(df_ext)
+                    blk.last_summary = f"Extracted table ({len(df_ext)} row(s))"
+                    blk.last_operation_desc = f"[{scope_label}] Extracted parameters (± err) from '{in_var.name}'."
+                    produced_var = _store_var(session, tab, blk, "table", df_ext)
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        table_head=thead, table_rows=trows, metadata={"input_kind": in_var.kind}
+                    )
                 else:  # fit_collection | fit
                     fits_dict: dict[str, pl.FitResult] = (
                         scoped_val if in_var.kind == "fit_collection" else {str(in_var.metadata.get("run_name") or in_var.name): scoped_val}
@@ -2786,7 +2844,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     all_names = list(scoped_val.names)
                 elif in_var.kind == "features":
                     all_names = list(scoped_val.names)
-                elif in_var.kind in ("average_waveforms", "fit_collection"):
+                elif in_var.kind in ("average_waveforms", "fit_collection", "calibration_collection", "light_yield_collection"):
                     all_names = list(scoped_val.keys())
                 elif in_var.kind == "table":
                     df_src: pd.DataFrame = scoped_val
@@ -2803,7 +2861,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         return pl.RunCollection({rn: scoped_val[rn] for rn in names_sel if rn in scoped_val})
                     if in_var.kind == "features":
                         return pl.FeatureCollection({rn: scoped_val[rn] for rn in names_sel if rn in scoped_val})
-                    if in_var.kind in ("average_waveforms", "fit_collection"):
+                    if in_var.kind in ("average_waveforms", "fit_collection", "calibration_collection", "light_yield_collection"):
                         return {rn: scoped_val[rn] for rn in names_sel if rn in scoped_val}
                     df_in: pd.DataFrame = scoped_val
                     if "run_name" in df_in.columns:
@@ -2865,7 +2923,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         latest_runs_ver = produced_var.version_id
                     blk.last_summary = "No runs selected"
                     blk.last_operation_desc = "Select runs in Settings → Runs to merge, then click Apply Settings."
-                    tab.resolved_scopes[blk.block_id] = (f"BATCH ({len(all_in_names)} runs)", all_in_names)
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(all_in_names) == 1 else "BATCH", all_in_names)
                     tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": "runs", "source_runs": []})
                 else:
                     merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
@@ -2956,7 +3014,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
                             f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
                         )
-                    tab.resolved_scopes[blk.block_id] = (f"MERGE ({len(chosen_src)}→1)", out_runs_m.names)
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"), out_runs_m.names)
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         metadata={
                             "input_kind": "runs",
@@ -3227,19 +3285,19 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             avgs[rn], show_std_band=bool(p.get("show_std_band", True)), time_unit=t_unit
                         )
                         blk.last_summary = f"Avg ({rn})"
-                        tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                        tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rn])
                     else:
                         fig = pl.plot_multi_run_average_waveforms(
                             avgs, normalize_peak=bool(p.get("normalize_peak", False)), time_unit=t_unit
                         )
                         blk.last_summary = f"Multi-Run Avg ({len(avgs)})"
-                        tab.resolved_scopes[blk.block_id] = (f"BATCH ({len(avgs)} runs)", list(avgs.keys()))
+                        tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(avgs) == 1 else "BATCH", list(avgs.keys()))
                 else:
                     runs_in = scoped_val
                     vmode = p.get("view_mode") or "overlay"
                     rn = _pick_run(runs_in, p.get("run_name"))
                     ds = runs_in[rn]
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rn])
                     if vmode == "persistence":
                         fig = pl.plot_persistence_map(ds, time_unit=t_unit)
                         blk.last_summary = f"Persistence ({rn})"
@@ -3289,7 +3347,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     hists = pl.compute_multi_run_histograms(in_feats, col, bins=n_bins)
                     fig = pl.plot_multi_run_histograms(hists, normalize_area=norm_area, log_y=log_y)
                 elif dmode == "separate_hist":
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rn])
                     feat = in_feats[rn]
                     cols = [c for c in (p.get("metrics") or ["peak_amplitude_v", "area_vs"]) if c in feat.feature_columns]
                     if not cols:
@@ -3297,7 +3355,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     hist_map = {c: pl.compute_feature_histogram(feat, c, bins=n_bins) for c in cols}
                     fig = pl.plot_separate_histograms(hist_map, log_y=log_y)
                 else:
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rn])
                     hist = pl.compute_feature_histogram(in_feats[rn], col, bins=n_bins)
                     fig = pl.plot_histogram(hist, log_y=log_y)
 
@@ -3325,7 +3383,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 if smode == "multi_scatter":
                     fig = pl.plot_multi_run_scatter(in_feats, x_column=xc, y_column=yc)
                 else:
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN", [rn])
                     fig = pl.plot_metric_scatter(
                         in_feats[rn], x_column=xc, y_column=yc, mode="density" if smode == "density" else "scatter"
                     )
@@ -3486,12 +3544,28 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     if len(fits_map) == 1:
                         rn0 = next(iter(fits_map))
                         fr0 = fits_map[rn0]
-                        fig = pl.plot_histogram(hists_map[rn0], fit_result=fr0, show_gaussian_components=show_comp)
+                        h0 = hists_map[rn0]
+                        bw0 = float(h0.bin_edges[1] - h0.bin_edges[0]) if len(h0.bin_edges) >= 2 else 1.0
+                        fig = pl.plot_histogram(h0, fit_result=fr0, show_gaussian_components=show_comp)
                         edit_rn = rn0 if per_run else ""
                         rng0 = _range_for_run(rn0) or fr0.fit_range
                         fit_bindings = _attach_fit_range_lines(fig, blk, rng0[0], rng0[1], per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id))
                         summary_txt = fr0.summary_text()
-                        produced_var = _store_var(session, tab, blk, "fit", fr0, metadata={"run_name": rn0, "metric": col})
+                        produced_var = _store_var(
+                            session,
+                            tab,
+                            blk,
+                            "fit",
+                            fr0,
+                            metadata={
+                                "run_name": rn0,
+                                "metric": col,
+                                "source_type": "histogram",
+                                "hist_bin_width": bw0,
+                                "hist_total_counts": float(np.sum(h0.counts)),
+                                "hist_max_count": float(np.max(h0.counts)) if len(h0.counts) else 0.0,
+                            },
+                        )
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
                         blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
                     else:
@@ -3507,7 +3581,22 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         edit_rn = (p.get("active_edit_run") if p.get("active_edit_run") in fits_map else insp) if per_run else ""
                         rng_e = _range_for_run(edit_rn or insp) or fits_map[edit_rn or insp].fit_range
                         fit_bindings = _attach_fit_range_lines(fig, blk, rng_e[0], rng_e[1], per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id))
-                        produced_var = _store_var(session, tab, blk, "fit_collection", fits_map, metadata={"metric": col})
+                        hist_info = {
+                            rn_h: {
+                                "bin_width": float(hh.bin_edges[1] - hh.bin_edges[0]) if len(hh.bin_edges) >= 2 else 1.0,
+                                "total_counts": float(np.sum(hh.counts)),
+                                "max_count": float(np.max(hh.counts)) if len(hh.counts) else 0.0,
+                            }
+                            for rn_h, hh in hists_map.items()
+                        }
+                        produced_var = _store_var(
+                            session,
+                            tab,
+                            blk,
+                            "fit_collection",
+                            fits_map,
+                            metadata={"metric": col, "source_type": "histogram", "hist_info": hist_info},
+                        )
                         fit_table_head, fit_table_rows = _fit_collection_table(fits_map)
                         blk.last_summary = f"Batch {model_choice} ({len(fits_map)} runs)"
 
@@ -3534,7 +3623,9 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             fig, blk, rng_s[0] * 1e9, rng_s[1] * 1e9, disp_scale=1.0, unit="ns", per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id)
                         )
                         summary_txt = fr0.summary_text()
-                        produced_var = _store_var(session, tab, blk, "fit", fr0, metadata={"run_name": rn0})
+                        produced_var = _store_var(
+                            session, tab, blk, "fit", fr0, metadata={"run_name": rn0, "source_type": "average_waveform"}
+                        )
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
                         blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
                     else:
@@ -3552,7 +3643,9 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         fit_bindings = _attach_fit_range_lines(
                             fig, blk, rng_s[0] * 1e9, rng_s[1] * 1e9, disp_scale=1.0, unit="ns", per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id)
                         )
-                        produced_var = _store_var(session, tab, blk, "fit_collection", fits_map)
+                        produced_var = _store_var(
+                            session, tab, blk, "fit_collection", fits_map, metadata={"source_type": "average_waveform"}
+                        )
                         fit_table_head, fit_table_rows = _fit_collection_table(fits_map)
                         blk.last_summary = f"Batch {model_choice} ({len(fits_map)} runs)"
 
@@ -3578,79 +3671,284 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 col = p.get("metric") or "area_vs"
                 n_bins = max(20, int(p.get("bins") or 120))
                 mode = p.get("mode") or "peaks_linear"
+                disp_mode = p.get("display_mode") or "overlay"
+                legacy_rn = str(p.get("run_name") or "").strip()
+
+                calibs_map: dict[str, pl.SingleCellCalibration] = {}
+                hists_scc: dict[str, pl.HistogramResult] = {}
+                avgs_scc: dict[str, pl.AverageWaveform] = {}
+                failed_scc: dict[str, str] = {}
+                scc_warnings: list[str] = []
+                gate_scc = None
+
+                def _check_scc_quality(rn_chk: str, cal_chk: pl.SingleCellCalibration) -> str | None:
+                    val_c = float(cal_chk.single_cell_value)
+                    err_c = float(cal_chk.single_cell_uncertainty)
+                    if not math.isfinite(val_c) or val_c <= 0:
+                        return "non-positive 1-cell value"
+                    if math.isfinite(err_c) and abs(err_c / val_c) > 0.25:
+                        return f"high uncertainty ({100.0 * abs(err_c / val_c):.0f}%)"
+                    fr_c = cal_chk.fit_result
+                    if fr_c is not None:
+                        if fr_c.p_value is not None and math.isfinite(fr_c.p_value) and fr_c.p_value < 1e-3:
+                            return f"low fit p-value ({fmt_p_value(fr_c.p_value)})"
+                        if fr_c.reduced_chi2 is not None and math.isfinite(fr_c.reduced_chi2) and fr_c.reduced_chi2 > 10.0:
+                            return f"high χ²/ndf ({fr_c.reduced_chi2:.1f})"
+                    return None
 
                 if mode == "average_waveform_integral":
-                    runs_src = in_var.value if in_var.kind == "runs" else latest_runs
-                    rn = _pick_run(runs_src, p.get("run_name"))
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
+                    runs_src = scoped_val if in_var.kind == "runs" else latest_runs
+                    target_names = [legacy_rn] if (legacy_rn and legacy_rn in runs_src and blk.scope_mode != "subset") else list(runs_src.names)
+                    if not target_names:
+                        raise ValueError("No runs available for Single-Cell Calibration.")
                     ef = tab.find_first_block("extract_features")
-                    gate = (
+                    gate_scc = (
                         (_ns_to_s(ef.params.get("gate_start_ns")), _ns_to_s(ef.params.get("gate_end_ns")))
                         if ef
                         else None
                     )
-                    calib = pl.calibrate_single_cell_from_area(
-                        dataset=runs_src[rn], method="average_waveform_integral", integration_gate_s=gate
-                    )
-                    fig = pl.plot_average_waveform(pl.compute_average_waveform(runs_src[rn]), integration_gate_s=gate)
+                    for rn in target_names:
+                        avgs_scc[rn] = pl.compute_average_waveform(runs_src[rn])
+                        try:
+                            calibs_map[rn] = pl.calibrate_single_cell_from_area(
+                                dataset=runs_src[rn], method="average_waveform_integral", integration_gate_s=gate_scc
+                            )
+                        except Exception as run_exc:
+                            if len(target_names) == 1:
+                                raise
+                            failed_scc[rn] = str(run_exc)
+                    all_count = len(in_var.value.names) if in_var.kind == "runs" else len(latest_runs.names)
+                    sc_lbl = "SINGLE RUN" if len(target_names) == 1 else ("BATCH" if len(target_names) == all_count else f"{len(target_names)} RUNS")
+                    tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
                 else:
                     if in_var.kind != "features":
                         raise ValueError("Connect a FeatureCollection input for histogram-based Single-Cell Calibration.")
-                    rn = _pick_run(in_var.value, p.get("run_name"))
-                    tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
-                    hist = pl.compute_feature_histogram(in_var.value[rn], col, bins=n_bins)
-                    if mode in ("peaks_linear", "peaks_consecutive"):
-                        centers_txt = str(p.get("peak_centers") or "").strip()
-                        centers = [float(x.strip()) for x in centers_txt.split(",") if x.strip()] if centers_txt else None
-                        est = "linear_regression" if mode == "peaks_linear" else "consecutive_mean"
-                        calib = pl.calibrate_single_cell_from_peaks(
-                            hist, peak_centers=centers, num_peaks=None if centers else max(2, int(p.get("num_peaks") or 4)), estimator=est
-                        )
-                    else:
-                        calib = pl.calibrate_single_cell_from_area(
-                            features=in_var.value[rn], metric_column=col, method=mode, bins=n_bins
-                        )
-                    fig = pl.plot_single_cell_calibration(hist, calib)
+                    fc_scc: pl.FeatureCollection = scoped_val
+                    target_names = [legacy_rn] if (legacy_rn and legacy_rn in fc_scc and blk.scope_mode != "subset") else list(fc_scc.names)
+                    if not target_names:
+                        raise ValueError("No feature runs available for Single-Cell Calibration.")
+                    centers_txt = str(p.get("peak_centers") or "").strip()
+                    centers = [float(x.strip()) for x in centers_txt.split(",") if x.strip()] if centers_txt else None
+                    est = "linear_regression" if mode == "peaks_linear" else "consecutive_mean"
+                    for rn in target_names:
+                        hist = pl.compute_feature_histogram(fc_scc[rn], col, bins=n_bins)
+                        hists_scc[rn] = hist
+                        try:
+                            if mode in ("peaks_linear", "peaks_consecutive"):
+                                calibs_map[rn] = pl.calibrate_single_cell_from_peaks(
+                                    hist,
+                                    peak_centers=centers,
+                                    num_peaks=None if centers else max(2, int(p.get("num_peaks") or 4)),
+                                    estimator=est,
+                                )
+                            else:
+                                calibs_map[rn] = pl.calibrate_single_cell_from_area(
+                                    features=fc_scc[rn], metric_column=col, method=mode, bins=n_bins
+                                )
+                        except Exception as run_exc:
+                            if len(target_names) == 1:
+                                raise
+                            failed_scc[rn] = str(run_exc)
+                    all_count = len(in_var.value.names)
+                    sc_lbl = "SINGLE RUN" if len(target_names) == 1 else ("BATCH" if len(target_names) == all_count else f"{len(target_names)} RUNS")
+                    tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
 
-                fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
-                blk.last_summary = f"{blk.output_var}: {calib.single_cell_value:.4g} {calib.unit}"
-                produced_var = _store_var(session, tab, blk, "calibration", calib, metadata={"run_name": rn})
-                tab.block_results[blk.block_id] = BlockExecutionResult(
-                    figure=fig, summary_text=calib.summary_text(), metadata={"calibration": calib}
-                )
+                if not calibs_map:
+                    first_err = next(iter(failed_scc.values()), "Calibration failed for all runs.")
+                    raise ValueError(f"All {len(target_names)} runs failed calibration. First error: {first_err}")
+
+                # Lightweight quality & partial-failure warnings (never aborting good runs in a batch!)
+                if failed_scc:
+                    fail_list = ", ".join(f"{rn} ({msg})" for rn, msg in list(failed_scc.items())[:5])
+                    more = f" +{len(failed_scc) - 5} more" if len(failed_scc) > 5 else ""
+                    scc_warnings.append(
+                        f"Fit failed on {len(failed_scc)}/{len(target_names)} run(s) — inspect via 'Inspect Single Run': {fail_list}{more}"
+                    )
+                low_conf = []
+                for rn_c, cal_c in calibs_map.items():
+                    q_note = _check_scc_quality(rn_c, cal_c)
+                    if q_note:
+                        low_conf.append(f"{rn_c} ({q_note})")
+                if low_conf:
+                    more_q = f" +{len(low_conf) - 5} more" if len(low_conf) > 5 else ""
+                    scc_warnings.append(
+                        f"Low-confidence fit on {len(low_conf)} run(s): {', '.join(low_conf[:5])}{more_q}"
+                    )
+
+                if len(target_names) == 1:
+                    rn0 = next(iter(calibs_map))
+                    calib0 = calibs_map[rn0]
+                    fig = (
+                        pl.plot_average_waveform(avgs_scc[rn0], integration_gate_s=gate_scc)
+                        if mode == "average_waveform_integral"
+                        else pl.plot_single_cell_calibration(hists_scc[rn0], calib0)
+                    )
+                    fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
+                    blk.last_summary = f"{blk.output_var}: {calib0.single_cell_value:.4g} {calib0.unit}"
+                    produced_var = _store_var(session, tab, blk, "calibration", calib0, metadata={"run_name": rn0})
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        figure=fig,
+                        summary_text=calib0.summary_text(),
+                        warnings=scc_warnings,
+                        metadata={"calibration": calib0},
+                    )
+                else:
+                    insp = p.get("inspect_run") if p.get("inspect_run") in target_names else target_names[0]
+                    if disp_mode == "single":
+                        if insp in calibs_map:
+                            fig = (
+                                pl.plot_average_waveform(avgs_scc[insp], integration_gate_s=gate_scc)
+                                if mode == "average_waveform_integral"
+                                else pl.plot_single_cell_calibration(hists_scc[insp], calibs_map[insp])
+                            )
+                        else:
+                            # Allow inspecting failed runs directly by showing their raw histogram / average waveform!
+                            if mode == "average_waveform_integral" and insp in avgs_scc:
+                                fig = pl.plot_average_waveform(avgs_scc[insp], integration_gate_s=gate_scc)
+                            elif insp in hists_scc:
+                                fig = pl.plot_histogram(hists_scc[insp])
+                            else:
+                                fig = empty_figure(f"Calibration failed for '{insp}'")
+                            fig.update_layout(title=f"{insp} — Calibration failed: {failed_scc.get(insp, '')}")
+                    else:
+                        first_unit = next(iter(calibs_map.values())).unit
+                        rns = list(calibs_map.keys())
+                        vals = [calibs_map[r].single_cell_value for r in rns]
+                        errs = [calibs_map[r].single_cell_uncertainty for r in rns]
+                        fig = go.Figure(
+                            go.Scatter(
+                                x=rns,
+                                y=vals,
+                                error_y={"type": "data", "array": errs, "visible": True},
+                                mode="markers+lines",
+                                marker={"size": 8},
+                                line={"width": 2.0},
+                                name=f"1 p.e. [{first_unit}]",
+                            )
+                        )
+                        fig.update_layout(
+                            title=f"Batch Single-Cell Calibration ({len(calibs_map)}/{len(target_names)} runs)",
+                            xaxis_title="Run",
+                            yaxis_title=f"1-Cell Value [{first_unit}]",
+                            yaxis={"exponentformat": "power"},
+                            template="plotly_white",
+                        )
+                    fig.update_layout(height=372, margin={"l": 60, "r": 20, "t": 50, "b": 64}, uirevision=f"{tab_id}:{blk.block_id}")
+                    produced_var = _store_var(session, tab, blk, "calibration_collection", calibs_map)
+                    thead_scc = ["Run", "1-Cell Value", "± Err", "Pedestal", "± Err", "Status"]
+                    trows_scc: list[list[Any]] = []
+                    for rn_t in target_names:
+                        if rn_t in calibs_map:
+                            cal_t = calibs_map[rn_t]
+                            q_note = _check_scc_quality(rn_t, cal_t)
+                            trows_scc.append(
+                                [
+                                    rn_t,
+                                    f"{cal_t.single_cell_value:.6g}",
+                                    f"{cal_t.single_cell_uncertainty:.3g}",
+                                    f"{cal_t.pedestal_offset:.5g}",
+                                    f"{cal_t.pedestal_uncertainty:.3g}",
+                                    f"⚠ {q_note}" if q_note else "OK",
+                                ]
+                            )
+                        else:
+                            trows_scc.append([rn_t, "—", "—", "—", "—", f"FAILED: {failed_scc[rn_t][:48]}"])
+                    warn_tag = f" · ⚠ {len(failed_scc)} failed" if failed_scc else (f" · ⚠ {len(low_conf)} low-conf" if low_conf else "")
+                    blk.last_summary = f"Batch 1 p.e. ({len(calibs_map)}/{len(target_names)} runs{warn_tag})"
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        figure=fig,
+                        summary_text=f"Calibrated {len(calibs_map)}/{len(target_names)} runs ({mode}).",
+                        warnings=scc_warnings,
+                        table_head=thead_scc,
+                        table_rows=trows_scc,
+                        metadata={"calibration_count": len(calibs_map), "failed_runs": failed_scc},
+                    )
 
             elif btype == "light_yield":
                 cname = str(p.get("calib_name") or "").strip()
-                calib = _lookup_calibration_var(session, tab, cname).value
-                in_feats = in_var.value
-                rn = _pick_run(in_feats, p.get("run_name"))
-                tab.resolved_scopes[blk.block_id] = (f"SINGLE RUN: {rn}", [rn])
-                feat_target = in_feats[rn]
-                if p.get("add_pe_column", True):
-                    feat_target = pl.add_photoelectron_column(feat_target, calib)
+                calib_var = _lookup_calibration_var(session, tab, cname)
+                in_feats: pl.FeatureCollection = scoped_val
+                legacy_rn = str(p.get("run_name") or "").strip()
+                target_names = [legacy_rn] if (legacy_rn and legacy_rn in in_feats and blk.scope_mode != "subset") else list(in_feats.names)
+                if not target_names:
+                    raise ValueError("No feature runs available for Light Yield (WIP).")
 
                 fmin, fmax = _opt_float(p.get("fit_min")), _opt_float(p.get("fit_max"))
                 fit_range = (fmin, fmax) if (fmin is not None and fmax is not None) else None
                 pde = _opt_float(p.get("pde")) if p.get("use_pde") else None
+                pde_val = pde if (pde is not None and 0 < pde <= 1.0) else None
+                energy_kev = float(p.get("energy_kev") or 511.0)
+                with_bg = bool(p.get("with_linear_bg", True))
+                n_bins = max(20, int(p.get("bins") or 120))
+                disp_mode = p.get("display_mode") or "overlay"
 
-                ly, hist, fit_res = pl.compute_light_yield_from_photopeak(
-                    feat_target,
-                    single_cell_calibration=calib,
-                    photopeak_fit_range=fit_range,
-                    energy_kev=float(p.get("energy_kev") or 511.0),
-                    with_linear_background=bool(p.get("with_linear_bg", True)),
-                    bins=max(20, int(p.get("bins") or 120)),
-                    photon_detection_efficiency=pde if (pde is not None and 0 < pde <= 1.0) else None,
-                )
-                fig = pl.plot_histogram(hist, fit_result=fit_res)
-                fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
-                blk.last_summary = f"[WIP] {ly.photoelectrons:.1f} p.e."
-                produced_var = _store_var(session, tab, blk, "light_yield", ly, metadata={"run_name": rn})
-                tab.block_results[blk.block_id] = BlockExecutionResult(
-                    figure=fig,
-                    summary_text="[WIP — pending manual physics review]\n" + ly.summary_text(),
-                    metadata={"light_yield": ly},
-                )
+                ly_map: dict[str, pl.LightYieldResult] = {}
+                hists_ly: dict[str, pl.HistogramResult] = {}
+                fits_ly: dict[str, pl.FitResult] = {}
+                calib_pairs: dict[str, str] = {}
+
+                for rn in target_names:
+                    calib_rn, calib_src = _resolve_calib_for_run(session, calib_var, rn)
+                    calib_pairs[rn] = calib_src
+                    feat_target = in_feats[rn]
+                    if p.get("add_pe_column", True):
+                        feat_target = pl.add_photoelectron_column(feat_target, calib_rn)
+                    ly_rn, hist_rn, fit_rn = pl.compute_light_yield_from_photopeak(
+                        feat_target,
+                        single_cell_calibration=calib_rn,
+                        photopeak_fit_range=fit_range,
+                        energy_kev=energy_kev,
+                        with_linear_background=with_bg,
+                        bins=n_bins,
+                        photon_detection_efficiency=pde_val,
+                    )
+                    ly_map[rn] = ly_rn
+                    hists_ly[rn] = hist_rn
+                    fits_ly[rn] = fit_rn
+
+                all_count = len(in_var.value.names)
+                sc_lbl = "SINGLE RUN" if len(target_names) == 1 else ("BATCH" if len(target_names) == all_count else f"{len(target_names)} RUNS")
+                tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
+
+                if len(ly_map) == 1:
+                    rn0 = next(iter(ly_map))
+                    ly0 = ly_map[rn0]
+                    fig = pl.plot_histogram(hists_ly[rn0], fit_result=fits_ly[rn0])
+                    fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
+                    blk.last_summary = f"[WIP] {ly0.photoelectrons:.1f} p.e."
+                    produced_var = _store_var(session, tab, blk, "light_yield", ly0, metadata={"run_name": rn0, "calib_source": calib_pairs[rn0]})
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        figure=fig,
+                        summary_text="[WIP — pending manual physics review]\n" + ly0.summary_text(),
+                        metadata={"light_yield": ly0},
+                    )
+                else:
+                    insp = p.get("inspect_run") if p.get("inspect_run") in ly_map else next(iter(ly_map))
+                    if disp_mode == "single":
+                        fig = pl.plot_histogram(hists_ly[insp], fit_result=fits_ly[insp])
+                    else:
+                        fig = pl.plot_multi_run_histograms(hists_ly, normalize_area=False)
+                        for rn, fr in fits_ly.items():
+                            fig.add_trace(
+                                go.Scatter(
+                                    x=fr.x_curve,
+                                    y=fr.y_curve,
+                                    mode="lines",
+                                    name=f"Fit {rn} ({ly_map[rn].photoelectrons:.0f} p.e.)",
+                                    line={"width": 2.2, "dash": "dash"},
+                                )
+                            )
+                    fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 60}, uirevision=f"{tab_id}:{blk.block_id}")
+                    produced_var = _store_var(session, tab, blk, "light_yield_collection", ly_map, metadata={"calib_pairs": calib_pairs})
+                    thead_ly, trows_ly = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
+                    blk.last_summary = f"[WIP] Batch LY ({len(ly_map)} runs)"
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        figure=fig,
+                        summary_text=f"[WIP — pending manual physics review] Computed Light Yield across {len(ly_map)} runs.",
+                        table_head=thead_ly,
+                        table_rows=trows_ly,
+                        metadata={"light_yield_count": len(ly_map), "calib_pairs": calib_pairs},
+                    )
 
             # Commit block cache entry on clean execution
             blk.cache_compute_key = compute_key

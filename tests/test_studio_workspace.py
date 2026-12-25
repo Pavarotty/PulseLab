@@ -2041,3 +2041,262 @@ def test_v35_desktop_dispatch_csv_colab_npz_fix_merge_single_and_drag_ux(tmp_pat
     compile(colab_custom, "<colab_explicit_processed>", "exec")
     assert "PROCESSED_DIR = Path('/content/drive/MyDrive/PulseLabProcessed')" in colab_custom
     assert "def _load_run" in colab_custom
+
+
+def test_v36_output_overlay_scale_match_palettes_batch_scc_ly_badges_and_drag_snap(tmp_path: Path) -> None:
+    from pulselab_studio.output_builder import OUTPUT_COLOR_PALETTES, sample_palette_colors
+
+    # 1. Header order: badge-global-runs appears BEFORE studio-busy-indicator (next to title)
+    app = create_app(default_data_dir=str(tmp_path))
+    layout_str = json.dumps(_to_json_tree(app.layout))
+    pos_title = layout_str.find('"PulseLab Studio"')
+    pos_runs = layout_str.find('"badge-global-runs"')
+    pos_busy = layout_str.find('"studio-busy-indicator"')
+    assert 0 < pos_title < pos_runs < pos_busy
+
+    # 2. Pipeline drag-and-drop uses unlimited-range snapping inside #left-pipeline-dropzone + Escape cancel
+    assert '"left-pipeline-dropzone"' in layout_str
+    assert "findNearestPipeSnap" in app.index_string
+    assert 'ev.key === "Escape"' in app.index_string
+
+    # 3. Functional badges replace B / S everywhere in BLOCK_CATALOG, and collapsible Legend is pinned at bottom-left
+    all_codes = {spec["badge_code"] for spec in BLOCK_CATALOG.values()}
+    assert "B" not in all_codes and "S" not in all_codes
+    assert {"SIG", "TRF", "CUT", "fx", "PLT", "OUT", "FIT", "CAL", "MD"} <= all_codes
+    assert '"left-badge-legend-footer"' in layout_str
+    assert '"accordion-badge-legend"' in layout_str
+    assert '"left-sidebar-scroll"' in layout_str and '"right-sidebar-scroll"' in layout_str
+    assert '"paddingBottom": "35vh"' in layout_str
+    pos_last_block = layout_str.find('"+ Section / Note"')
+    pos_legend = layout_str.find('"left-badge-legend-footer"')
+    assert 0 < pos_last_block < pos_legend
+
+    # 4. Clean Settings scope badge: SINGLE RUN / N RUNS / BATCH with NO run names in the pill
+    session = StudioSession(session_id="v36-test")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    bl = session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.resolved_scopes[bl.block_id][0] == "BATCH"
+    bl.scope_mode = "subset"
+    bl.target_runs = ["CTC_50.0V_1000Ohm", "CTC_51.0V_1050Ohm"]
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.resolved_scopes[bl.block_id][0] == "2 RUNS"
+    bl.target_runs = ["CTC_50.0V_1000Ohm"]
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.resolved_scopes[bl.block_id][0] == "SINGLE RUN"
+    insp_single = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "SINGLE RUN: CTC_50.0V_1000Ohm" not in insp_single
+    assert '"SINGLE RUN"' in insp_single
+
+    # 5. Output / Overlay: exact fit-to-histogram scale matching across different bin widths & norm modes + >250 bins + axes + temperature palette
+    bl.scope_mode = "batch"
+    bl.target_runs = []
+    ef = session.add_block(tab.tab_id, "extract_features", output_var="feats")
+    fit_blk = session.add_block(
+        tab.tab_id,
+        "curve_fit",
+        output_var="fit_pk",
+        params={"metric": "area_vs", "bins": 120, "model_choice": "gaussian"},
+    )
+    fit_blk.scope_mode = "subset"
+    fit_blk.target_runs = ["CTC_50.0V_1000Ohm"]
+    out_blk = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="out_ov",
+        params={
+            "output_mode": "overlay",
+            "source_vars": ["feats", "fit_pk"],
+            "overlay_metric": "area_vs",
+            "overlay_bins": 40,  # 3x wider bins than the 120-bin fit!
+            "overlay_norm_mode": "none",
+            "overlay_match_fit_scale": True,
+            "overlay_hist_style": "filled",
+            "log_y": True,
+            "x_min": 1.0e-7,
+            "x_max": 3.5e-7,
+            "color_palette": "temperature_blue_red",
+            "pub_frame": True,
+            "legend_pos": "top_right",
+        },
+    )
+    # Use single run in feats for clean 1-to-1 peak comparison
+    ef.scope_mode = "subset"
+    ef.target_runs = ["CTC_50.0V_1000Ohm"]
+    execute_tab_pipeline(session, tab.tab_id)
+    assert fit_blk.last_error is None
+    assert out_blk.last_error is None
+
+    ov_fig = tab.block_results[out_blk.block_id].figure
+    assert ov_fig is not None
+    hist_y = np.asarray(ov_fig.data[0].y, dtype=float)
+    fit_y = np.asarray(ov_fig.data[1].y, dtype=float)
+    # Fit curve peak MUST closely match the re-binned histogram peak (ratio near 1.0, NOT off by 3x!)
+    ratio = float(np.max(fit_y) / np.max(hist_y))
+    assert 0.70 <= ratio <= 1.35, f"Expected scaled fit peak to match histogram peak, got ratio={ratio:.3f}"
+    assert ov_fig.layout.yaxis.type == "log"
+    assert ov_fig.layout.xaxis.mirror is True
+
+    # Verify >250 bins (e.g. 600 bins) works cleanly with exact density integral = 1.0
+    out_blk.params["overlay_bins"] = 600
+    out_blk.params["overlay_norm_mode"] = "density"
+    out_blk.params["log_y"] = False
+    execute_tab_pipeline(session, tab.tab_id)
+    assert out_blk.last_error is None
+    f_600 = tab.block_results[out_blk.block_id].figure
+    hx600 = np.asarray(f_600.data[0].x, dtype=float)
+    hy600 = np.asarray(f_600.data[0].y, dtype=float)
+    assert len(hy600) == 600
+    assert np.isclose(np.sum(hy600 * (hx600[1] - hx600[0])), 1.0, rtol=1e-3)
+
+    # Verify both density and peak=1 normalization keep histogram & fit curve tightly aligned
+    for nmode in ("density", "peak"):
+        out_blk.params["overlay_bins"] = 50
+        out_blk.params["overlay_norm_mode"] = nmode
+        execute_tab_pipeline(session, tab.tab_id)
+        assert out_blk.last_error is None
+        f_cur = tab.block_results[out_blk.block_id].figure
+        hy = np.asarray(f_cur.data[0].y, dtype=float)
+        fy = np.asarray(f_cur.data[1].y, dtype=float)
+        if nmode == "peak":
+            assert np.isclose(np.max(hy), 1.0, rtol=1e-4)
+        assert 0.65 <= float(np.max(fy) / np.max(hy)) <= 1.35
+
+    # Temperature palette: cold maps to blue (B > R), hot maps to red (R > B)
+    assert "temperature_blue_red" in OUTPUT_COLOR_PALETTES
+    t_cols = sample_palette_colors("temperature_blue_red", 2, values=[-20.0, 40.0])
+    cold_r, cold_b = int(t_cols[0][1:3], 16), int(t_cols[0][5:7], 16)
+    hot_r, hot_b = int(t_cols[1][1:3], 16), int(t_cols[1][5:7], 16)
+    assert cold_b > cold_r and hot_r > hot_b
+
+    # Output contextual inspector has persistent collapsible sections and hides histogram controls when no features selected
+    out_blk.params["_open_sections"] = ["out-axes", "out-style"]
+    tab.selected_block_id = out_blk.block_id
+    out_insp_feat = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Histogram & Scaling" in out_insp_feat
+    assert "Axes, Ranges & Labels" in out_insp_feat
+    assert "Colors & Style" in out_insp_feat
+    assert '"out-axes", "out-style"' in out_insp_feat
+    assert ov_fig.layout.height <= 376
+    assert ov_fig.layout.xaxis.automargin is True
+    out_blk.params["source_vars"] = ["fit_pk"]
+    out_insp_nofeat = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Histogram bins (10" not in out_insp_nofeat
+
+    # 6. Batch Single-Cell Calibration + Batch Light Yield (WIP) with smart temperature/resistance pairing!
+    batch_session = StudioSession(session_id="v36-batch-ly")
+    rng = np.random.default_rng(2026)
+    dt = 1e-9
+    t = -40e-9 + np.arange(300, dtype=np.float64) * dt
+    shape = np.exp(-0.5 * ((t - 15e-9) / 6e-9) ** 2)
+    unit_area = float(np.trapezoid(shape, x=t))
+    meta = pl.AcquisitionMetadata(dt, 300, 320, float(t[0]), float(t[-1] + dt), 50.0)
+
+    for res_ohm, sc_amp, ly_pe in ((1000, 0.008, 250.0), (1050, 0.010, 210.0), (1100, 0.012, 175.0)):
+        # Single-cell run with 1-cell Gaussian around sc_amp
+        a_sc = rng.normal(sc_amp, sc_amp * 0.08, size=320)
+        w_sc = (a_sc[:, None] * shape[None, :] + rng.normal(0, 1e-4, size=(320, 300))).astype(np.float32)
+        sc_name = f"CTC_PT{res_ohm}_50.0V_SC"
+        batch_session.raw_runs.add(pl.WaveformDataset(sc_name, t, w_sc, meta), name=sc_name)
+
+        # Crystal run with photopeak at ly_pe * sc_amp
+        a_cr = rng.normal(ly_pe * sc_amp, ly_pe * sc_amp * 0.05, size=320)
+        w_cr = (a_cr[:, None] * shape[None, :] + rng.normal(0, 1e-4, size=(320, 300))).astype(np.float32)
+        cr_name = f"CTC_PT{res_ohm}_50.0V"
+        batch_session.raw_runs.add(pl.WaveformDataset(cr_name, t, w_cr, meta), name=cr_name)
+
+    batch_session.raw_version += 1
+    batch_session.auto_parse_run_metadata()
+
+    t_cal = batch_session.active_tab
+    t_cal.title = "Batch Calib"
+    t_cal.selected_runs = [r for r in batch_session.raw_runs.names if r.endswith("_SC")]
+    batch_session.add_block(t_cal.tab_id, "extract_features", output_var="f_sc")
+    scc_blk = batch_session.add_block(
+        t_cal.tab_id,
+        "single_cell_calibration",
+        output_var="calib_batch",
+        params={"mode": "feature_mean", "metric": "area_vs"},
+    )
+    execute_tab_pipeline(batch_session, t_cal.tab_id)
+    assert scc_blk.last_error is None
+    assert t_cal.variables["calib_batch"].kind == "calibration_collection"
+    assert len(t_cal.variables["calib_batch"].value) == 3
+    assert t_cal.resolved_scopes[scc_blk.block_id][0] == "BATCH"
+    assert "calib_batch" in batch_session.available_calibrations(t_cal.tab_id)
+
+    t_ly = batch_session.create_tab("Batch LY", selected_runs=[r for r in batch_session.raw_runs.names if not r.endswith("_SC")])
+    batch_session.add_block(t_ly.tab_id, "extract_features", output_var="f_cr")
+    ly_blk = batch_session.add_block(
+        t_ly.tab_id,
+        "light_yield",
+        output_var="ly_batch",
+        params={"calib_name": "calib_batch", "energy_kev": 511.0, "with_linear_bg": False, "bins": 80},
+    )
+    out_ly = batch_session.add_block(
+        t_ly.tab_id,
+        "output_view",
+        output_var="ly_trend",
+        params={
+            "output_mode": "trend",
+            "source_vars": ["ly_batch"],
+            "x_source": "meta:resistance_ohm",
+            "y_series": ["ly_batch::photoelectrons"],
+        },
+    )
+    execute_tab_pipeline(batch_session, t_ly.tab_id)
+    assert ly_blk.last_error is None, f"Batch Light Yield failed: {ly_blk.last_error}"
+    assert t_ly.variables["ly_batch"].kind == "light_yield_collection"
+    ly_vals = t_ly.variables["ly_batch"].value
+    assert len(ly_vals) == 3
+    # Verify exact temperature/resistance pairing recovered the true ~250, ~210, ~175 p.e.!
+    assert np.isclose(ly_vals["CTC_PT1000_50.0V"].photoelectrons, 250.0, rtol=0.06)
+    assert np.isclose(ly_vals["CTC_PT1050_50.0V"].photoelectrons, 210.0, rtol=0.06)
+    assert np.isclose(ly_vals["CTC_PT1100_50.0V"].photoelectrons, 175.0, rtol=0.06)
+    assert out_ly.last_error is None
+    assert len(t_ly.variables["ly_trend"].value) == 3
+
+    # Export of batch SCC + batch LY compiles and validates cleanly
+    script_ly, nb_ly = build_multi_tab_export(batch_session, [t_cal.tab_id, t_ly.tab_id], title="Batch LY Export")
+    compile(script_ly, "<batch_ly_export>", "exec")
+    nbformat.validate(nb_ly)
+
+    # 7. Batch Single-Cell Calibration partial-failure warning: keeps good runs, warns on failed run, allows inspecting it
+    warn_session = StudioSession(session_id="v36-scc-partial-warn")
+    rng_w = np.random.default_rng(123)
+    # 2 good multi-peak finger runs + 1 bad constant/flat run that cannot fit 2 finger peaks
+    for rname in ("good_sc_1", "good_sc_2"):
+        ks = rng_w.choice([0, 1, 2, 3], size=800, p=[0.25, 0.35, 0.25, 0.15])
+        amps = rng_w.normal(ks * 0.015, 0.0014)
+        wfms = (amps[:, None] * shape[None, :] + rng_w.normal(0, 5e-5, size=(800, 300))).astype(np.float32)
+        m_w = pl.AcquisitionMetadata(dt, 300, 800, float(t[0]), float(t[-1] + dt), 50.0)
+        warn_session.raw_runs.add(pl.WaveformDataset(rname, t, wfms, m_w), name=rname)
+    # Bad run: single narrow spike with zero spread (cannot detect 2 distinct finger peaks!)
+    bad_wfms = np.zeros((200, 300), dtype=np.float32)
+    m_bad = pl.AcquisitionMetadata(dt, 300, 200, float(t[0]), float(t[-1] + dt), 50.0)
+    warn_session.raw_runs.add(pl.WaveformDataset("bad_flat_sc", t, bad_wfms, m_bad), name="bad_flat_sc")
+    warn_session.raw_version += 1
+
+    tw = warn_session.active_tab
+    warn_session.add_block(tw.tab_id, "extract_features", output_var="fw")
+    scc_w = warn_session.add_block(
+        tw.tab_id,
+        "single_cell_calibration",
+        output_var="calib_partial",
+        params={"mode": "peaks_linear", "metric": "area_vs", "num_peaks": 3, "bins": 120},
+    )
+    execute_tab_pipeline(warn_session, tw.tab_id)
+    assert scc_w.last_error is None  # Partial failure MUST NOT abort the whole batch!
+    assert len(tw.variables["calib_partial"].value) == 2
+    assert "good_sc_1" in tw.variables["calib_partial"].value and "bad_flat_sc" not in tw.variables["calib_partial"].value
+    res_w = tw.block_results[scc_w.block_id]
+    assert res_w.warnings and any("bad_flat_sc" in w for w in res_w.warnings)
+    assert any(row[0] == "bad_flat_sc" and "FAILED" in str(row[-1]) for row in res_w.table_rows)
+
+    # Can still inspect the failed run directly in 'Inspect Single Run' mode!
+    scc_w.params["display_mode"] = "single"
+    scc_w.params["inspect_run"] = "bad_flat_sc"
+    execute_tab_pipeline(warn_session, tw.tab_id)
+    assert scc_w.last_error is None
+    assert tw.block_results[scc_w.block_id].figure is not None

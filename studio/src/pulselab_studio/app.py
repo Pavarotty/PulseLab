@@ -481,9 +481,13 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                         }
                     });
 
-                    // Drag-and-drop reordering in the Left Pipeline list
+                    // Drag-and-drop reordering in the Left Pipeline list:
+                    // Always snaps to the nearest anchor slot anywhere inside the Pipeline menu (no max distance).
+                    // Press Escape or drop outside the Pipeline menu to cancel cleanly.
                     var dragPipeId = null;
                     var dragPipeIdx = -1;
+                    var dragCancelled = false;
+                    var activeSnap = null;
 
                     function clearDropClasses() {
                         var els = document.querySelectorAll(".pl-pipe-drop-before, .pl-pipe-drop-after");
@@ -491,6 +495,65 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                             els[i].classList.remove("pl-pipe-drop-before", "pl-pipe-drop-after");
                         }
                     }
+
+                    function resetPipeDrag() {
+                        dragPipeId = null;
+                        dragPipeIdx = -1;
+                        dragCancelled = false;
+                        activeSnap = null;
+                        clearDropClasses();
+                        var dragging = document.querySelectorAll(".pl-pipe-dragging");
+                        for (var i = 0; i < dragging.length; i++) {
+                            dragging[i].classList.remove("pl-pipe-dragging");
+                        }
+                    }
+
+                    function findNearestPipeSnap(clientY) {
+                        var listEl = document.getElementById("pipeline-list-container");
+                        if (!listEl) return null;
+                        var items = listEl.querySelectorAll(".pl-pipe-item");
+                        if (!items || !items.length) return null;
+
+                        var bestSlot = 0;
+                        var bestDist = Infinity;
+                        var bestAnchor = items[0];
+                        var bestAfter = false;
+
+                        // Evaluate every insertion boundary (0 .. items.length) with no maximum distance
+                        for (var i = 0; i <= items.length; i++) {
+                            var boundaryY;
+                            if (i === 0) {
+                                boundaryY = items[0].getBoundingClientRect().top;
+                            } else if (i === items.length) {
+                                boundaryY = items[items.length - 1].getBoundingClientRect().bottom;
+                            } else {
+                                var prevR = items[i - 1].getBoundingClientRect();
+                                var curR = items[i].getBoundingClientRect();
+                                boundaryY = (prevR.bottom + curR.top) / 2;
+                            }
+                            var dist = Math.abs(clientY - boundaryY);
+                            if (dist < bestDist) {
+                                bestDist = dist;
+                                bestSlot = i;
+                                if (i < items.length) {
+                                    bestAnchor = items[i];
+                                    bestAfter = false;
+                                } else {
+                                    bestAnchor = items[items.length - 1];
+                                    bestAfter = true;
+                                }
+                            }
+                        }
+                        return { insertPos: bestSlot, anchor: bestAnchor, after: bestAfter };
+                    }
+
+                    document.addEventListener("keydown", function (ev) {
+                        if (dragPipeId && ev.key === "Escape") {
+                            dragCancelled = true;
+                            activeSnap = null;
+                            clearDropClasses();
+                        }
+                    });
 
                     document.addEventListener("dragstart", function (ev) {
                         var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
@@ -500,6 +563,8 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                             ev.preventDefault();
                             return;
                         }
+                        dragCancelled = false;
+                        activeSnap = null;
                         dragPipeId = item.getAttribute("data-block-id");
                         dragPipeIdx = parseInt(item.getAttribute("data-block-idx") || "-1", 10);
                         item.classList.add("pl-pipe-dragging");
@@ -511,58 +576,62 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
 
                     document.addEventListener("dragover", function (ev) {
                         if (!dragPipeId) return;
-                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
-                        if (!item) return;
+                        var zone = ev.target && ev.target.closest ? ev.target.closest("#left-pipeline-dropzone") : null;
+                        if (!zone || dragCancelled) {
+                            activeSnap = null;
+                            clearDropClasses();
+                            return;
+                        }
                         ev.preventDefault();
                         if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+                        var snap = findNearestPipeSnap(ev.clientY);
                         clearDropClasses();
-                        var targetId = item.getAttribute("data-block-id");
-                        if (targetId === dragPipeId) return;
-                        var rect = item.getBoundingClientRect();
-                        var after = ev.clientY > rect.top + rect.height / 2;
-                        item.classList.add(after ? "pl-pipe-drop-after" : "pl-pipe-drop-before");
+                        activeSnap = snap;
+                        if (snap && snap.anchor) {
+                            var finalIdx = dragPipeIdx < snap.insertPos ? snap.insertPos - 1 : snap.insertPos;
+                            if (finalIdx !== dragPipeIdx) {
+                                snap.anchor.classList.add(snap.after ? "pl-pipe-drop-after" : "pl-pipe-drop-before");
+                            }
+                        }
                     });
 
                     document.addEventListener("dragleave", function (ev) {
-                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
-                        if (item && (!ev.relatedTarget || !item.contains(ev.relatedTarget))) {
-                            item.classList.remove("pl-pipe-drop-before", "pl-pipe-drop-after");
+                        if (!dragPipeId) return;
+                        var zone = document.getElementById("left-pipeline-dropzone");
+                        if (zone && ev.target === zone && (!ev.relatedTarget || !zone.contains(ev.relatedTarget))) {
+                            activeSnap = null;
+                            clearDropClasses();
                         }
                     });
 
                     document.addEventListener("drop", function (ev) {
                         if (!dragPipeId) return;
-                        var item = ev.target && ev.target.closest ? ev.target.closest(".pl-pipe-item") : null;
-                        clearDropClasses();
-                        if (!item) return;
+                        var zone = ev.target && ev.target.closest ? ev.target.closest("#left-pipeline-dropzone") : null;
+                        if (!zone || dragCancelled) {
+                            resetPipeDrag();
+                            return;
+                        }
                         ev.preventDefault();
-                        var targetId = item.getAttribute("data-block-id");
-                        var targetIdx = parseInt(item.getAttribute("data-block-idx") || "-1", 10);
-                        if (!targetId || targetId === dragPipeId || targetIdx < 0 || dragPipeIdx < 0) return;
+                        var snap = activeSnap || findNearestPipeSnap(ev.clientY);
+                        var srcId = dragPipeId;
+                        var srcIdx = dragPipeIdx;
+                        resetPipeDrag();
+                        if (!snap || srcIdx < 0) return;
 
-                        var rect = item.getBoundingClientRect();
-                        var after = ev.clientY > rect.top + rect.height / 2;
-                        var insertPos = after ? targetIdx + 1 : targetIdx;
-                        var finalIdx = dragPipeIdx < insertPos ? insertPos - 1 : insertPos;
-                        if (finalIdx === dragPipeIdx) return;
+                        var finalIdx = srcIdx < snap.insertPos ? snap.insertPos - 1 : snap.insertPos;
+                        if (finalIdx === srcIdx) return;
 
                         if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
                             try {
                                 window.dash_clientside.set_props("pipeline-reorder-store", {
-                                    data: { block_id: dragPipeId, target_index: finalIdx, seq: Date.now() }
+                                    data: { block_id: srcId, target_index: finalIdx, seq: Date.now() }
                                 });
                             } catch (_err) {}
                         }
                     });
 
                     document.addEventListener("dragend", function () {
-                        dragPipeId = null;
-                        dragPipeIdx = -1;
-                        clearDropClasses();
-                        var dragging = document.querySelectorAll(".pl-pipe-dragging");
-                        for (var i = 0; i < dragging.length; i++) {
-                            dragging[i].classList.remove("pl-pipe-dragging");
-                        }
+                        resetPipeDrag();
                     });
                 })();
             </script>

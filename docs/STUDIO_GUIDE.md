@@ -79,7 +79,7 @@ Then open `http://127.0.0.1:8050` in your browser. Studio opens on a clean, empt
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────────┐
-│ ☰ Left | PulseLab Studio [Working…] [N runs] | [1. Analysis 1 (0)] +New Dup ◀ ▶ × │
+│ ☰ Left | PulseLab Studio [N runs] [Working…] | [1. Analysis 1 (0)] +New Dup ◀ ▶ × │
 │                              | Project | </>Code | Rename | 1Col/2Col | Right ☰   │
 ├─────────────────────┬───────────────────────────────────────┬─────────────────────┤
 │   LEFT SIDEBAR      │            CENTER CANVAS              │    RIGHT SIDEBAR    │
@@ -104,9 +104,9 @@ Then open `http://127.0.0.1:8050` in your browser. Studio opens on a clean, empt
 
 ### Top Header Bar Controls
 - **`☰ Left` / `Right ☰`**: collapse or expand either sidebar to maximize plot space. You can also **drag the inner edge** of either sidebar left/right to resize it smoothly (double-click the edge to reset to its default width).
-- **Pipeline Drag-and-Drop**: inside **Left Sidebar → Pipeline**, drag any block row by its `⋮⋮` grip (or anywhere on the row) to reorder cells smoothly without having to click `↑` / `↓` repeatedly.
-- **Activity Indicator (`Working…`)**: a small, non-intrusive spinner pill in the top-left of the header that lights up automatically whenever any background callback runs (such as loading a large folder, saving `.npz` caches, or running heavy fits) without dimming or locking the page.
-- **Global Run Badge (`N runs`)**: shows how many runs are currently loaded in the shared Data Pool.
+- **Pipeline Drag-and-Drop**: inside **Left Sidebar → Pipeline**, drag any block row by its `⋮⋮` grip (or anywhere on the row) to reorder cells smoothly without having to click `↑` / `↓` repeatedly. The drop indicator always snaps to the nearest slot anywhere inside the Pipeline panel; press **`Esc`** or release outside the Pipeline menu to cancel.
+- **Global Run Badge (`N runs`)**: sits directly next to the PulseLab Studio title and shows how many runs are currently loaded in the shared Data Pool.
+- **Activity Indicator (`Working…`)**: a small, non-intrusive spinner pill placed to the right of the run count badge that lights up automatically whenever any background callback runs (such as loading a large folder, saving `.npz` caches, or running heavy fits) without shifting the run badge or dimming the page.
 - **Tab Strip & Tab Actions**: click any tab to switch; use **`+ New`** to open a blank tab, **`Dup`** to clone the active tab (including its blocks and settings), **`◀` / `▶`** to reorder tabs (left-to-right order matters when exporting cross-tab dependencies), **`×`** to close a tab, and **`Rename`** to give it a descriptive physics name (e.g. `SPE 50V`, `T-Scan`).
 - **`Project`**: opens the **Save & Open Project (`.pulselab`)** modal to save your entire workspace or reopen a previous session.
 - **`</> Code & Export`**: opens the multi-tab code preview, live runner, and `.ipynb` / `.py` / `.csv` download modal.
@@ -250,7 +250,7 @@ Open **Left Sidebar → Add Block** to browse all **19 blocks** grouped into **5
 All Processing blocks take a `runs` variable (`RunCollection`), return a new non-destructive `runs` variable, and support **Batch / Subset** scope.
 
 #### Baseline Subtraction (`baseline_subtraction`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_bl_*`) · **Visual Picker**: Yes (blue vertical lines)
+- **Badge**: `SIG` · **Input**: `runs` · **Output**: `runs` (`runs_bl_*`) · **Visual Picker**: Yes (blue vertical lines)
 - **What it does**: Estimates and subtracts a per-acquisition pre-trigger baseline over `[window_start_ns, window_end_ns]` using `pl.subtract_baseline`.
 - **Settings**:
   - `Method`: `Median` (default, robust against pre-trigger spikes) or `Mean`.
@@ -258,11 +258,11 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
 - **Output / Card feedback**: Shows average DC offset removed in mV (e.g. `avg offset removed: -1.52 mV`). Any downstream `Extract Features` block automatically inherits this baseline window when estimating noise RMS.
 
 #### Invert Polarity (`invert_polarity`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_inv_*`)
+- **Badge**: `SIG` · **Input**: `runs` · **Output**: `runs` (`runs_inv_*`)
 - **What it does**: Flips waveform voltage sign (`V → -V`) via `pl.invert_polarity`. Place this right after **Baseline Subtraction** when working with negative-going SiPM/PMT pulses so downstream peak finding and area integration work on positive pulses.
 
 #### Smoothing Filter (`smoothing_filter`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_filt_*`)
+- **Badge**: `SIG` · **Input**: `runs` · **Output**: `runs` (`runs_filt_*`)
 - **What it does**: Reduces high-frequency electronic noise on every waveform.
 - **Settings**:
   - `Filter type`:
@@ -271,7 +271,7 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
     - `SavGol` (`pl.apply_savgol_filter`, Savitzky-Golay polynomial smoothing) — `Window [samples]` (odd, ≥ 5) and `polyorder` (default 3).
 
 #### Time Alignment (`time_alignment`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_aligned_*`)
+- **Badge**: `SIG` · **Input**: `runs` · **Output**: `runs` (`runs_aligned_*`)
 - **What it does**: Shifts each acquisition along the time axis via `pl.align_waveforms` to remove trigger jitter before averaging or pulse-shape fitting.
 - **Settings**:
   - `Method`: `Leading Edge` (constant-fraction crossing) or `Peak`.
@@ -279,7 +279,7 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
   - `Threshold fraction`: `0.10`–`0.90` (default `0.50`, used for Leading Edge).
 
 #### Crop Time Window (`crop_time_window`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_crop_*`) · **Visual Picker**: Yes (purple vertical lines)
+- **Badge**: `SIG` · **Input**: `runs` · **Output**: `runs` (`runs_crop_*`) · **Visual Picker**: Yes (purple vertical lines)
 - **What it does**: Trims every waveform's time axis to the inclusive interval `[start_ns, end_ns]` via `pl.crop_time_window`, speeding up downstream steps and removing uninteresting pre-/post-trigger tails.
 - **Output / Card feedback**: Reports the cropped range and resulting sample count per waveform.
 
@@ -288,22 +288,22 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
 ### 4.2 Features & Transforms
 
 #### Compute Average Waveform (`compute_average_waveform`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `average_waveforms` (`avg_wfm_*`)
+- **Badge**: `TRF` · **Input**: `runs` · **Output**: `average_waveforms` (`avg_wfm_*`)
 - **What it does**: Computes the sample-wise mean, standard deviation (`std`), and standard error of the mean (`SEM`) across all active waveforms in each run (`pl.compute_multi_run_average_waveforms` / `pl.compute_average_waveform`).
 - **Settings**: `Quick run filter` (`All runs in scope` or a single run — also accessible right inside the **Pipeline** list).
 - **Output**: An `average_waveforms` map that can be plotted in **Waveform View**, sliced/filtered in **Visual Cut**, measured in **Extract Features**, or fitted (with SEM error weighting!) in **Fit Function**.
 
 #### Extract Features (`extract_features`)
-- **Badge**: `B` · **Input**: `runs`, `average_waveforms`, `features`, `fit_collection`, `fit` · **Output**: adaptive (`features` or `table`, `features_*`) · **Visual Picker**: Yes (for `runs` and `average_waveforms`)
+- **Badge**: `TRF` · **Input**: `runs`, `average_waveforms`, `features`, `fit_collection`, `fit`, `calibration_collection`, `calibration`, `light_yield_collection`, `light_yield` · **Output**: adaptive (`features` or `table`, `features_*`) · **Visual Picker**: Yes (for `runs` and `average_waveforms`)
 - **What it does**: Adapts automatically to whatever upstream variable you connect:
   1. **From `runs` → `FeatureCollection` (`features`)**: extracts per-acquisition metrics (`peak_amplitude_v`, `area_vs`, `charge_c`, `peak_time_s`, baseline stats, and optional rise time / FWHM / ToT when **`Include Rise Time & FWHM`** is on). Uses two draggable visual windows in the inline picker: **Peak Window** (amber) and **Integration Gate** (green).
      - Settings: `Polarity` (`positive`/`negative`), `Integration method` (`trapezoid`/`sum`), `Include Rise Time & FWHM`, `Peak Window [ns]`, `Integration Gate [ns]`.
   2. **From `average_waveforms` → `DataTable` (`table`)**: measures the exact same pulse metrics directly on each run's averaged waveform (with propagated `± SEM` uncertainties) and displays a sortable table right inside the cell.
   3. **From `features` → `DataTable` (`table`)**: aggregates every feature column into per-run summary statistics (`num_active`, `<col>_mean`, `<col>_mean_err`, `<col>_std`, `<col>_median`) ready for **Compute**, **Output**, or **Fit Function**.
-  4. **From `fit` / `fit_collection` → `DataTable` (`table`)**: flattens fitted parameters (`<param>`, `<param>_err`), `p_value`, `reduced_chi2`, and `ndf` into a clean numeric table.
+  4. **From `fit` / `fit_collection` / calibrations / light yield → `DataTable` (`table`)**: flattens fitted parameters (`<param>`, `<param>_err`), `p_value`, `reduced_chi2`, and `ndf` into a clean numeric table.
 
 #### Split Runs (`split_runs`)
-- **Badge**: `B` · **Input**: `runs`, `features`, `average_waveforms`, `fit_collection`, `table` · **Output**: same kind as input (`subset_*`, plus optional secondary variable)
+- **Badge**: `TRF` · **Input**: `runs`, `features`, `average_waveforms`, `fit_collection`, `calibration_collection`, `light_yield_collection`, `table` · **Output**: same kind as input (`subset_*`, plus optional secondary variable)
 - **What it does**: Separates a collection into a chosen subset of runs — ideal when a single folder mixes calibration runs (`*_SC*`) and crystal measurements, or multiple radioactive sources (`*22Na*`, `*241Am*`).
 - **Settings**:
   - `Select mode`:
@@ -313,7 +313,7 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
   - `Also save excluded runs as variable` (`emit_excluded`): emits the complementary runs into a second variable (`<output>_excluded` or your custom **Excluded variable name**), shown as an orange `+ <name>` badge on the card.
 
 #### Merge Runs (`merge_runs`)
-- **Badge**: `B` · **Input**: `runs` · **Output**: `runs` (`runs_merged_*`, plus optional standalone variable and `.npz` cache)
+- **Badge**: `TRF` · **Input**: `runs` · **Output**: `runs` (`runs_merged_*`, plus optional standalone variable and `.npz` cache)
 - **What it does**: Combines selected compatible runs (via `pl.merge_datasets`) into a single run and **adds it directly into the input `RunCollection`** so downstream blocks see it right alongside the rest of the runs! You can also select a **single run** to cleanly rename or duplicate it (and optionally export it as `.npz` or as a standalone variable). Derived Run Metadata is automatically parsed from the merged run name and inherited from shared source-run metadata.
 - **Settings**:
   - `Runs to merge`: select one or more runs from the input `RunCollection`.
@@ -323,7 +323,7 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
   - `Export merged run as separate variable` (`emit_standalone_var`): optional switch to *also* publish a dedicated 1-run `RunCollection` variable (`standalone_var`, defaulting to the slugified run name) shown as a cyan `+ <name>` badge on the card.
 
 #### Visual Cut (`visual_cut`)
-- **Badge**: `B` · **Input**: `runs`, `features`, `average_waveforms` · **Output**: same kind as input (`cut_*`, plus optional `<cut>_runs` when cutting `features`) · **Visual Picker**: Yes (1–4 independent draggable lines + Box Select)
+- **Badge**: `CUT` · **Input**: `runs`, `features`, `average_waveforms` · **Output**: same kind as input (`cut_*`, plus optional `<cut>_runs` when cutting `features`) · **Visual Picker**: Yes (1–4 independent draggable lines + Box Select)
 - **What it does**: Unified, adaptive event/waveform/run filter. Enable only the threshold switches you need (`V min`, `V max`, `T min`, `T max` or `X min`, `X max`, `Y min`, `Y max`) — each switch maps 1-to-1 to a draggable line on the inline picker with a green (**Keep Inside**) or red (**Exclude Inside**) shaded zone. Runs left with 0 surviving events are dropped automatically (and listed in the card description) so downstream histograms and fits never crash.
 - **Adaptive modes by input type**:
   - **On `runs` (waveforms)**:
@@ -361,7 +361,7 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
 All plot and output blocks render interactive Plotly figures and/or sortable tables in the center canvas and can be collapsed (`▾` / `▸`) to keep long notebooks tidy.
 
 #### Waveform View (`waveform_view`)
-- **Badge**: `S` · **Input**: `runs` or `average_waveforms` · **Output**: plot only
+- **Badge**: `PLT` · **Input**: `runs` or `average_waveforms` · **Output**: plot only
 - **What it does**: Visualizes oscilloscope traces or averaged pulse shapes.
 - **Modes (adapt to input)**:
   - From `runs`: **`Overlay Waveforms`** (`max_traces` 5–150; legend auto-hides above 8 traces so titles never collide) or **`2D Persistence Map`** (oscilloscope-style heatmap revealing rare pile-up or afterpulses).
@@ -370,7 +370,7 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
 - **Interactions**: Drag Box Select to stage a Waveform Visual Cut, or select an immediately preceding range-picker block to drag its window lines directly on this plot.
 
 #### 1D Histogram (`histogram_view`)
-- **Badge**: `B` · **Input**: `features` · **Output**: plot only
+- **Badge**: `PLT` · **Input**: `features` · **Output**: plot only
 - **What it does**: Plots 1D pulse feature distributions (e.g., charge/area spectra, peak amplitude spectra, timing distributions).
 - **Modes**:
   - **`Multi-Run Overlay`**: overlays the same metric across all runs in scope (step histograms, with optional **`Normalize area`**).
@@ -380,29 +380,31 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
 - **Interactions**: Drag an X-range selection to stage a 1D **Visual Cut** (`Apply`), or send the range straight into a **Fit Function** (`Fit Range`) or **Light Yield** (`LY Range`) cell!
 
 #### 2D Scatter / Density (`scatter_view`)
-- **Badge**: `B` · **Input**: `features` · **Output**: plot only
+- **Badge**: `PLT` · **Input**: `features` · **Output**: plot only
 - **What it does**: Visualizes 2D correlations between any two extracted metrics (such as `area_vs` vs `peak_amplitude_v` to spot saturation, pile-up, or dark counts).
 - **Modes**: **`Multi-Run`** (WebGL scatter across all runs in scope), **`Single`** (one run), or **`2D Density`** (2D heatmap for high-statistics single runs).
 - **Settings**: `Mode`, `Run`, `X metric`, `Y metric` (also quick-selectable in the **Pipeline** list).
 - **Interactions**: Drag a 2D Box Select to stage a 2D **Visual Cut** (`Apply`) — or send the X range to `Fit Range` / `LY Range`.
 
 #### Output (`output_view`)
-- **Badge**: `O` · **Input**: 1 or more variables of *any* kind (local or pinned) · **Output**: `table` (`out_*`) + optional interactive figure
+- **Badge**: `OUT` · **Input**: 1 or more variables of *any* kind (local or pinned) · **Output**: `table` (`out_*`) + optional interactive figure
 - **What it does**: Your Swiss-army-knife summary, publication-style trend plotter, and cross-variable comparison cell. It automatically joins every selected variable by `run_name` together with all **Run Metadata** columns (including Compute-synced columns like `temperature_c`).
 - **Three Modes**:
   1. **`Table`**: compiles a unified sortable numeric table (Run Metadata + all extracted parameters and `±` uncertainties) directly inside the card, with no wasted empty plot area.
-  2. **`Trend Plot`**: plots one or more parameter series (`Y series`, left axis) — and optionally a second set of series on a **secondary right Y axis (`dual_y` + `Y2 series`)** — against your choice of **X axis**:
-     - `Run Index (0, 1, 2...)`, `Run Name`, `Metadata · <col>` (e.g. `temperature_c`, `voltage_v`, `resistance_ohm`), `Param · <var::param>`, or `Manual X values` (comma-separated numbers).
-     - Automatically sorts numeric X values monotonically, attaches vertical **`± uncertainty` error bars**, lets you pick `Pts + Line` / `Points` / `Line`, and supports custom X/Y/Y2 labels.
-     - Publishes its plotted data (`run_name`, `x`, series columns, and `<col>_err`) as a `table` variable that you can feed straight into a downstream **Fit Function**!
-  3. **`Overlay`**: overlays curves or distributions from multiple variables on the same axes (e.g., comparing fitted curves from `fit`/`fit_collection`, feature histograms with configurable `overlay_metric` & `overlay_bins`, `average_waveforms`, or `runs` averages, with optional normalization).
+  2. **`Trend Plot`**: plots one or more parameter series (`Y series`, left axis) — and optionally a second set of series on a **secondary right Y axis (`dual_y` + `Y2 series`)** — against your choice of **X axis** (`Run Index`, `Run Name`, `Metadata · <col>`, `Param · <var::param>`, or `Manual X values`). Automatically sorts numeric X values monotonically, attaches vertical **`± uncertainty` error bars**, and publishes its plotted data as a `table` variable ready for a downstream **Fit Function**.
+  3. **`Overlay`**: overlays curves or distributions from multiple variables on the same axes (`features` histograms up to **5000 bins** in `Step` / `Filled` / `Bars` styles, `fit` / `fit_collection` curves, `average_waveforms`, or `runs` averages).
+     - **Automatic Fit-to-Histogram Scale Matching**: whenever a fitted curve is overlaid on top of a histogram (even with a completely different bin count or under `Raw`, `Density (Area = 1)`, or `Peak = 1` normalization), Studio analytically adapts the vertical scale of the fit curve to match the plotted histogram's bin width and normalization without altering or refitting the model!
+- **Collapsible Customization Sections** (only shown when relevant to the selected mode and data):
+  - **Histogram & Scaling**: normalization (`Raw` / `Density (Area = 1)` / `Peak = 1`), histogram bins (10–5000), histogram style (`Step` / `Filled` / `Bars`), `Auto-match fit scale to histogram`, and `Show raw fit data markers`.
+  - **Axes, Ranges & Labels**: `X min` / `X max` and `Y min` / `Y max` (trim plot edges and focus histogram bins), **`Log X`** / **`Log Y`** switches, and custom title & axis labels.
+  - **Colors & Style**: extensible color palettes — including **`Temperature (Cold Blue → Hot Red)`** (automatically mapped to `temperature_c` / `resistance_ohm` metadata when available), **`Paper Colorblind-Safe (Okabe–Ito)`**, `Viridis`, `Plasma`, and `Grayscale` — plus line width, opacity, legend position, grid toggle, and **`Boxed frame`** (publication-style axes).
 
 ---
 
 ### 4.4 Fitting & Calibration
 
 #### Fit Function (`curve_fit`)
-- **Badge**: `B` · **Input**: `features`, `average_waveforms`, `runs`, `table`, `fit_collection` · **Output**: `fit` (single) or `fit_collection` (batch multi-run) (`fit_*`)
+- **Badge**: `FIT` · **Input**: `features`, `average_waveforms`, `runs`, `table`, `fit_collection` · **Output**: `fit` (single) or `fit_collection` (batch multi-run) (`fit_*`)
 - **What it does**: Universal curve-fitting powerhouse supporting both single-run and batch multi-run fitting, with draggable vertical fit-range lines and an inline sortable parameter table (`Value ± err`, `p-value`, `χ²/ndf`).
 - **Supported Input Targets**:
   - **`features` → `1D Histogram`**: fits the binned histogram of `metric` (20–600 bins, with Poisson $\sqrt{N}$ error weighting when `Use errors` is on). In batch mode, fits every run in scope and produces a `fit_collection`. Includes **`Rebin histogram to Fit Range`** (ON by default): whenever a `Fit min`/`Fit max` range (global or per-run) is active, the histogram automatically re-bins sharply around the fit range so narrow peaks (e.g., SiPM single-cell fingers) get full bin resolution even when rare high-amplitude outliers exist!
@@ -423,21 +425,20 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
   - For batch multi-run fits: enable **`Per-run fit ranges`** to give each run its own fit window (select **`Edit range for run`** and drag the purple lines on the plot!), and toggle **`All Runs Overlaid`** vs **`Inspect Single Run`** to examine individual fits closely.
 
 #### Single-Cell Calibration (`single_cell_calibration`)
-- **Badge**: `S` · **Input**: `features` or `runs` · **Output**: `calibration` (`calib_spe_*`, **pinned automatically by default**)
-- **What it does**: Determines the single-photoelectron (1 p.e.) signal response and pedestal offset of a SiPM run, displaying a two-panel diagnostic plot (fitted spectrum + peak positions vs index $k$) and a full text summary.
+- **Badge**: `CAL` · **Input**: `features` or `runs` · **Output**: `calibration` (single run) or `calibration_collection` (batch multi-run) (`calib_spe_*`, **pinned automatically by default**)
+- **What it does**: Determines the single-photoelectron (1 p.e.) signal response and pedestal offset for a single run or across an entire batch (e.g. temperature or bias scans). In single-run mode it displays a two-panel diagnostic plot (fitted spectrum + peak positions vs index $k$); in batch mode it renders an inline sortable table alongside either an **All Runs Summary** chart (`1-Cell Value ± err` vs run) or **Inspect Single Run** diagnostic view. If some runs in a batch fail to fit (e.g. too few finger peaks) or produce a low-confidence fit (high relative uncertainty or poor goodness-of-fit), Studio keeps all successful runs and displays a lightweight warning naming the affected run(s) so you can inspect them directly via **Inspect Single Run**.
 - **Methods**:
   - `Finger peaks (linear fit)` (`peaks_linear`): fits multi-Gaussian photoelectron peaks and extracts the slope of peak center vs $k$.
   - `Finger peaks (consecutive mean)` (`peaks_consecutive`): weighted mean of consecutive peak differences.
   - `Direct area mean` (`feature_mean`): mean area of an isolated single-cell population.
   - `Direct 1-cell Gaussian` (`gaussian_fit`): single Gaussian fit to the 1-cell distribution.
   - `Average waveform integral` (`average_waveform_integral`): integrates the average single-cell waveform (works directly on `runs`, inheriting the upstream `Extract Features` gate if present).
-- **Settings**: `Single-cell run`, `Method`, `Metric`, `Peaks` (2–8), `Bins` (40–600), and optional comma-separated `peak_centers` hints.
+- **Settings**: `Scope` (`Batch` or `Single / Subset`), `Method`, `Metric`, `Peaks` (2–8), `Bins` (40–600), optional comma-separated `peak_centers` hints, and batch display mode (`All Runs Summary` / `Inspect Single Run`).
 
 #### Light Yield (WIP) (`light_yield`)
-- **Badge**: `S` · **Input**: `features` · **Output**: `light_yield` (`ly_*`)
-- **What it does**: *(Work-in-progress physics wrapper)* Fits a crystal photopeak, converts integrated signal to photoelectrons using a saved 1 p.e. `calibration` (local or pinned from another tab), and computes crystal light yield ($\text{p.e./MeV}$) and optional PDE-corrected intrinsic yield ($\text{ph/MeV}$).
-- **Settings**: `Crystal run`, `1 p.e. calibration`, `Gamma energy [keV]` (default `511.0`), `Compute PDE-corrected ph/MeV` + `SiPM PDE`, `Linear background under photopeak`, `Add 'photoelectrons' column`, and photopeak fit range (set easily by dragging an X-range on a Histogram and clicking **`LY Range`**).
-- *Note:* If you need custom multi-run light yield formulas (e.g. pairing each run with its own temperature-matched single-cell fit), use the **Compute** block with the **`Peak / Single-Cell → Photoelectrons & LY`** template.
+- **Badge**: `CAL` · **Input**: `features` · **Output**: `light_yield` (single run) or `light_yield_collection` (batch multi-run) (`ly_*`)
+- **What it does**: *(Work-in-progress physics wrapper)* Fits a crystal photopeak for a single run or across an entire batch, converts integrated signal to photoelectrons using a saved 1 p.e. `calibration` or batch `calibration_collection` (automatically pairing each crystal run with its matching `_SC` run or closest temperature/resistance/voltage calibration!), and computes crystal light yield ($\text{p.e./MeV}$) and optional PDE-corrected intrinsic yield ($\text{ph/MeV}$). Batch results feed straight into **Output** Trend Plots (e.g. `Light Yield vs Temperature`)!
+- **Settings**: `Scope` (`Batch` or `Single / Subset`), `1 p.e. calibration (single or batch)`, `Gamma energy [keV]` (default `511.0`), `Compute PDE-corrected ph/MeV` + `SiPM PDE`, `Linear background under photopeak`, `Add 'photoelectrons' column`, photopeak fit range (set easily via Histogram **`LY Range`**), and batch display mode (`All Runs Overlaid` / `Inspect Single Run`).
 
 ---
 
@@ -617,8 +618,14 @@ Click **`</> Code & Export`** in the top bar whenever you want to save, share, o
 
 | Badge | Meaning |
 | :---: | :--- |
-| `B` | **Batch-capable**: processes all runs in scope by default; supports switching to `Single / Subset` in Settings. |
-| `S` | **Single-run**: operates on one chosen run at a time. |
+| `SIG` | **Signal Processing**: waveform-level transformations (`Baseline Subtraction`, `Invert Polarity`, `Smoothing Filter`, `Time Alignment`, `Crop Time Window`). |
+| `TRF` | **Transforms & Collections**: feature extraction, averaging, splitting, and merging (`Compute Average Waveform`, `Extract Features`, `Split Runs`, `Merge Runs`). |
+| `CUT` | **Visual Cut**: interactive threshold / region filtering on waveforms, features, or average waveforms. |
 | `fx` | **Compute**: custom Python calculation cell with optional Run Metadata sync. |
-| `O` | **Output**: multi-variable Table, Trend Plot (with error bars / dual-Y), or Overlay card. |
+| `PLT` | **Plot**: interactive data visualization (`Waveform View`, `1D Histogram`, `2D Scatter / Density`). |
+| `OUT` | **Output**: multi-variable Table, Trend Plot (with error bars / dual-Y), or customizable Overlay card. |
+| `FIT` | **Fit Function**: single-run or batch curve fitting across histograms, scatter plots, waveforms, and tables. |
+| `CAL` | **Calibration / Yield**: single-run or batch `Single-Cell Calibration` and `Light Yield (WIP)`. |
 | `MD` | **Section / Note**: Markdown divider card (exports as native Markdown cell in `.ipynb`). |
+
+> *Settings Scope Indicator*: at the top of the right-hand **Settings** panel, Studio displays a clean scope pill — **`SINGLE RUN`** (1 run), **`N RUNS`** (subset selection of $N$ runs), or **`BATCH`** (entire batch) — without cluttering the header with full filenames. The colored badge legend is tucked into a compact collapsible **`Legend`** footer in the bottom-left corner of the left sidebar.

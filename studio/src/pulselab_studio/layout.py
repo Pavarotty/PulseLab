@@ -29,6 +29,7 @@ from pulselab_studio.models import (
     PipelineBlock,
     StudioSession,
 )
+from pulselab_studio.output_builder import build_output_inspector_controls
 from pulselab_studio.pipeline import (
     FIT_MODEL_OPTIONS,
     available_output_param_options,
@@ -224,17 +225,29 @@ def list_immediate_subfolders(folder_path: str | Path) -> list[dict[str, str]]:
 
 def _scope_badge(tab: AnalysisTab, blk: PipelineBlock) -> dmc.Badge:
     scope_info = tab.resolved_scopes.get(blk.block_id)
-    if scope_info:
-        label = scope_info[0]
-    elif blk.block_type == "section_note":
+    if blk.block_type == "section_note":
         label = "NOTE"
     elif blk.block_type == "output_view":
         label = "OUTPUT"
     elif blk.block_type == "compute_fn":
         label = "COMPUTE"
+    elif scope_info:
+        raw_lbl = str(scope_info[0] or "").upper()
+        n_sel = len(scope_info[1])
+        if raw_lbl.startswith("SINGLE"):
+            label = "SINGLE RUN"
+        elif raw_lbl.endswith("RUNS") or raw_lbl.startswith("SUBSET"):
+            label = f"{n_sel} RUNS" if n_sel > 1 else ("SINGLE RUN" if n_sel == 1 else raw_lbl)
+        elif raw_lbl.startswith("BATCH") or raw_lbl.startswith("SERIES") or raw_lbl.startswith("MERGE"):
+            label = "BATCH"
+        elif raw_lbl.startswith("TABLE"):
+            label = "TABLE"
+        else:
+            label = "SINGLE RUN" if n_sel == 1 else ("BATCH" if blk.scope_mode == "batch" else f"{n_sel} RUNS")
     else:
+        n_t = len(blk.target_runs)
         label = "BATCH" if (blk.supports_batch and blk.scope_mode == "batch") else (
-            "SUBSET" if blk.scope_mode == "subset" else "SINGLE RUN"
+            (f"{n_t} RUNS" if n_t > 1 else "SINGLE RUN") if blk.scope_mode == "subset" else "SINGLE RUN"
         )
     color = (
         "gray"
@@ -242,11 +255,11 @@ def _scope_badge(tab: AnalysisTab, blk: PipelineBlock) -> dmc.Badge:
         else "cyan"
         if label == "COMPUTE"
         else "violet"
-        if label.startswith("OUTPUT") or label.startswith("TABLE") or label.startswith("SERIES")
+        if label in ("OUTPUT", "TABLE")
         else "blue"
-        if label.startswith("BATCH")
+        if label == "BATCH"
         else "teal"
-        if label.startswith("SUBSET")
+        if label.endswith("RUNS")
         else "orange"
     )
     return dmc.Badge(label, size="xs", color=color, variant="dot")
@@ -289,10 +302,80 @@ def render_settings_status_bar(state: str, color: str, message: str) -> dmc.Pape
     )
 
 
-def _build_add_block_catalog() -> dmc.Stack:
-    sections: list[Any] = [
-        dmc.Text("B = Batch · S = Single · fx = Compute · O = Output · MD = Note", size="xs", c="dimmed")
+_BADGE_META: tuple[tuple[str, str, str], ...] = (
+    ("SIG", "Signal", "blue"),
+    ("TRF", "Transform", "teal"),
+    ("CUT", "Cut", "orange"),
+    ("fx", "Compute", "cyan"),
+    ("PLT", "Plot", "indigo"),
+    ("OUT", "Output", "violet"),
+    ("FIT", "Fit", "grape"),
+    ("CAL", "Calib", "pink"),
+    ("MD", "Note", "gray"),
+)
+
+
+def _build_badge_legend_footer() -> html.Div:
+    """Compact collapsible Legend pinned at the bottom-left corner (3 colored entries per row)."""
+    cells = [
+        html.Div(
+            style={
+                "display": "inline-flex",
+                "alignItems": "center",
+                "gap": "4px",
+                "whiteSpace": "nowrap",
+                "fontSize": "10px",
+                "lineHeight": "1.2",
+                "overflow": "hidden",
+            },
+            children=[
+                html.Span(
+                    code,
+                    style={
+                        "fontWeight": 700,
+                        "color": f"var(--mantine-color-{color}-4)",
+                    },
+                ),
+                html.Span(label, style={"color": "var(--pl-text-dim)"}),
+            ],
+        )
+        for code, label, color in _BADGE_META
     ]
+    return html.Div(
+        id="left-badge-legend-footer",
+        style={
+            "flexShrink": 0,
+            "borderTop": "1px solid var(--pl-border)",
+            "paddingTop": "2px",
+            "marginTop": "4px",
+        },
+        children=dmc.Accordion(
+            id="accordion-badge-legend",
+            variant="default",
+            radius="xs",
+            value=None,
+            styles={
+                "item": {"borderBottom": "none"},
+                "control": {"padding": "4px 6px", "fontSize": "11px", "color": "var(--pl-text-dim)"},
+                "content": {"padding": "4px 4px 2px 4px"},
+            },
+            children=[
+                dmc.AccordionItem(
+                    value="legend",
+                    children=[
+                        dmc.AccordionControl("Legend"),
+                        dmc.AccordionPanel(
+                            dmc.SimpleGrid(cols=3, spacing=4, verticalSpacing=4, children=cells)
+                        ),
+                    ],
+                )
+            ],
+        ),
+    )
+
+
+def _build_add_block_catalog() -> dmc.Stack:
+    sections: list[Any] = []
     cat_colors = {
         "Processing": "blue",
         "Features & Transforms": "teal",
@@ -300,14 +383,14 @@ def _build_add_block_catalog() -> dmc.Stack:
         "Fitting & Calibration": "grape",
         "Organization": "gray",
     }
-    badge_colors = {"B": "blue", "S": "orange", "fx": "cyan", "O": "violet", "MD": "gray"}
+    badge_colors = {code: col for code, _, col in _BADGE_META}
 
     for category in CATALOG_CATEGORIES:
         sections.append(dmc.Divider(label=category, labelPosition="left", my=4))
         for btype, spec in BLOCK_CATALOG.items():
             if spec["category"] != category:
                 continue
-            code = str(spec.get("badge_code", "B" if spec["supports_batch"] else "S"))
+            code = str(spec.get("badge_code", "TRF"))
             sections.append(
                 dmc.Button(
                     f"+ {spec['label']}",
@@ -322,7 +405,7 @@ def _build_add_block_catalog() -> dmc.Stack:
                         size="xs",
                         variant="outline",
                         color=badge_colors.get(code, "gray"),
-                        style={"minWidth": "22px"},
+                        style={"minWidth": "30px"},
                     ),
                 )
             )
@@ -1221,19 +1304,32 @@ def _render_plot_card(
         if res and res.error:
             children.append(dmc.Alert(res.error, color="red", variant="light", p="xs", mt=4))
         else:
+            if res and res.warnings:
+                children.append(
+                    dmc.Alert(
+                        dmc.Stack([dmc.Text(w, size="xs") for w in res.warnings], gap=2),
+                        color="yellow",
+                        variant="light",
+                        p="xs",
+                        mt=6,
+                    )
+                )
             if res and res.table_head and res.table_rows:
                 children.append(
-                    render_sortable_table(
-                        res.table_head,
-                        res.table_rows,
-                        table_scope=blk.block_id,
-                        sort_col=blk.sort_col,
-                        sort_asc=blk.sort_asc,
-                        max_height="360px" if is_table_only else "240px",
+                    html.Div(
+                        style={"marginTop": "8px"},
+                        children=render_sortable_table(
+                            res.table_head,
+                            res.table_rows,
+                            table_scope=blk.block_id,
+                            sort_col=blk.sort_col,
+                            sort_asc=blk.sort_asc,
+                            max_height="360px" if is_table_only else "240px",
+                        ),
                     )
                 )
             elif res and res.summary_text and blk.block_type in ("single_cell_calibration", "light_yield"):
-                children.append(dmc.Code(res.summary_text, block=True, mt=4))
+                children.append(dmc.Code(res.summary_text, block=True, mt=6))
 
         idle_hint = (
             "Drag vertical Fit lines to adjust range, then click Apply."
@@ -2115,115 +2211,19 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         )
 
     elif btype == "output_view":
-        omode = p.get("output_mode", "table")
-        all_var_opts = [
-            {
-                "value": v.name,
-                "label": f"{v.name} [{v.kind}]" + (f" ({session.tabs[v.producer_tab_id].title})" if v.producer_tab_id != tab.tab_id and v.producer_tab_id in session.tabs else ""),
-            }
-            for v in avail_vars
-        ]
         src_vars = collect_output_source_vars(session, tab, blk, tab.variables)
         param_opts = available_output_param_options(src_vars)
-
         controls.extend(
-            [
-                dmc.SegmentedControl(
-                    id={"type": "param-instant", "key": "output_mode"},
-                    value=omode,
-                    size="xs",
-                    data=[
-                        {"value": "table", "label": "Table"},
-                        {"value": "trend", "label": "Trend Plot"},
-                        {"value": "overlay", "label": "Overlay"},
-                    ],
-                ),
-                dmc.MultiSelect(
-                    id={"type": "param-instant", "key": "source_vars"},
-                    label="Source variable(s)",
-                    placeholder="Auto (latest fit / result)",
-                    value=[v for v in (p.get("source_vars") or []) if any(o["value"] == v for o in all_var_opts)],
-                    data=all_var_opts,
-                    size="xs",
-                ),
-            ]
+            build_output_inspector_controls(
+                session=session,
+                tab=tab,
+                blk=blk,
+                avail_vars=avail_vars,
+                src_vars=src_vars,
+                param_opts=param_opts,
+                metric_opts=metric_opts,
+            )
         )
-        if omode == "trend":
-            x_opts: list[dict[str, str]] = [
-                {"value": "run_index", "label": "Run Index (0, 1, 2...)"},
-                {"value": "run_name", "label": "Run Name"},
-                {"value": "manual", "label": "Manual X values"},
-            ]
-            for mc in session.run_metadata_columns:
-                x_opts.append({"value": f"meta:{mc}", "label": f"Metadata · {mc}"})
-            for po in param_opts:
-                x_opts.append({"value": f"param:{po['value']}", "label": f"Param · {po['label']}"})
-            cur_x = p.get("x_source", "run_index")
-            controls.append(dmc.Select(id={"type": "param-instant", "key": "x_source"}, label="X axis", value=cur_x, data=x_opts, size="xs"))
-            if cur_x == "manual":
-                controls.append(
-                    dmc.TextInput(
-                        id={"type": "param-deferred", "key": "manual_x"},
-                        label="Manual X values (comma-separated)",
-                        placeholder="e.g. 20, 25, 30, 35",
-                        value=str(p.get("manual_x") or ""),
-                        size="xs",
-                    )
-                )
-            controls.extend(
-                [
-                    dmc.MultiSelect(
-                        id={"type": "param-instant", "key": "y_series"},
-                        label="Y series (Left axis)",
-                        placeholder="Auto (first parameter)",
-                        value=[v for v in (p.get("y_series") or []) if any(o["value"] == v for o in param_opts)],
-                        data=param_opts,
-                        size="xs",
-                    ),
-                    dmc.Switch(id={"type": "param-switch-instant", "key": "dual_y"}, label="Enable secondary Y axis (right)", checked=bool(p.get("dual_y", False)), size="xs"),
-                ]
-            )
-            if p.get("dual_y"):
-                controls.append(
-                    dmc.MultiSelect(
-                        id={"type": "param-instant", "key": "y2_series"},
-                        label="Y2 series (Right axis)",
-                        value=[v for v in (p.get("y2_series") or []) if any(o["value"] == v for o in param_opts)],
-                        data=param_opts,
-                        size="xs",
-                    )
-                )
-            controls.extend(
-                [
-                    dmc.Switch(id={"type": "param-switch-instant", "key": "show_error_bars"}, label="Show ± uncertainty error bars", checked=bool(p.get("show_error_bars", True)), size="xs"),
-                    dmc.SegmentedControl(
-                        id={"type": "param-instant", "key": "plot_style"},
-                        value=p.get("plot_style", "markers+lines"),
-                        size="xs",
-                        data=[
-                            {"value": "markers+lines", "label": "Pts + Line"},
-                            {"value": "markers", "label": "Points"},
-                            {"value": "lines", "label": "Line"},
-                        ],
-                    ),
-                    dmc.Group(
-                        [
-                            dmc.TextInput(id={"type": "param-deferred", "key": "x_label"}, label="X label", placeholder="Auto", value=str(p.get("x_label") or ""), size="xs", style={"flex": 1}),
-                            dmc.TextInput(id={"type": "param-deferred", "key": "y_label"}, label="Y label", placeholder="Auto", value=str(p.get("y_label") or ""), size="xs", style={"flex": 1}),
-                        ],
-                        gap="xs",
-                    ),
-                ]
-            )
-        elif omode == "overlay":
-            controls.extend(
-                [
-                    dmc.Select(id={"type": "param-instant", "key": "overlay_metric"}, label="Feature metric (if overlaying features)", value=p.get("overlay_metric", "area_vs"), data=metric_opts, size="xs"),
-                    dmc.Switch(id={"type": "param-switch-instant", "key": "overlay_normalize"}, label="Normalize curves / histograms", checked=bool(p.get("overlay_normalize", False)), size="xs"),
-                    dmc.Text(f"Histogram bins: {p.get('overlay_bins', 100)}", id={"type": "slider-readout", "key": "overlay_bins"}, size="xs", fw=600),
-                    dmc.Slider(id={"type": "param-deferred", "key": "overlay_bins"}, min=20, max=250, step=10, value=int(p.get("overlay_bins") or 100), updatemode="drag", labelAlwaysOn=False, mb=6),
-                ]
-            )
 
     elif btype == "curve_fit":
         mchoice = p.get("model_choice", "gaussian")
@@ -2412,9 +2412,9 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         )
 
     elif btype == "single_cell_calibration":
+        scoped_runs_scc = (tab.resolved_scopes.get(blk.block_id) or ("", avail_run_names))[1]
         controls.extend(
             [
-                dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Single-cell run", value=p.get("run_name", ""), data=run_opts, size="xs"),
                 dmc.Select(
                     id={"type": "param-instant", "key": "mode"},
                     label="Method",
@@ -2436,15 +2436,34 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                 dmc.TextInput(id={"type": "param-deferred", "key": "peak_centers"}, label="Optional peak centers (comma-separated)", value=p.get("peak_centers", ""), size="xs"),
             ]
         )
+        if len(scoped_runs_scc) > 1:
+            controls.append(
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "display_mode"},
+                    value=p.get("display_mode", "overlay"),
+                    size="xs",
+                    data=[{"value": "overlay", "label": "All Runs Summary"}, {"value": "single", "label": "Inspect Single Run"}],
+                )
+            )
+            if p.get("display_mode") == "single":
+                controls.append(
+                    dmc.Select(
+                        id={"type": "param-instant", "key": "inspect_run"},
+                        label="Inspect run",
+                        value=p.get("inspect_run") if p.get("inspect_run") in scoped_runs_scc else scoped_runs_scc[0],
+                        data=scoped_runs_scc,
+                        size="xs",
+                    )
+                )
 
     elif btype == "light_yield":
+        scoped_runs_ly = (tab.resolved_scopes.get(blk.block_id) or ("", avail_run_names))[1]
         calib_opts = [{"value": cname, "label": cname} for cname in session.available_calibrations(tab.tab_id)]
         fr = f"[{p.get('fit_min'):.4g}, {p.get('fit_max'):.4g}]" if (p.get("fit_min") is not None and p.get("fit_max") is not None) else "Auto (X-Select Histogram)"
         controls.extend(
             [
                 dmc.Alert("WIP: formulas pending manual physics review.", color="yellow", variant="light", p="xs"),
-                dmc.Select(id={"type": "param-instant", "key": "run_name"}, label="Crystal run", value=p.get("run_name", ""), data=run_opts, size="xs"),
-                dmc.Select(id={"type": "param-instant", "key": "calib_name"}, label="1 p.e. calibration", value=p.get("calib_name", ""), data=calib_opts, placeholder="Run Single-Cell Calibration first", size="xs"),
+                dmc.Select(id={"type": "param-instant", "key": "calib_name"}, label="1 p.e. calibration (single or batch)", value=p.get("calib_name", ""), data=calib_opts, placeholder="Run Single-Cell Calibration first", size="xs"),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "use_pde"}, label="Compute PDE-corrected ph/MeV", checked=bool(p.get("use_pde", True))),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "with_linear_bg"}, label="Linear background under photopeak", checked=bool(p.get("with_linear_bg", True))),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "add_pe_column"}, label="Add 'photoelectrons' column", checked=bool(p.get("add_pe_column", True))),
@@ -2454,6 +2473,25 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                 dmc.Code(f"Photopeak range: {fr}", block=True),
             ]
         )
+        if len(scoped_runs_ly) > 1:
+            controls.append(
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "display_mode"},
+                    value=p.get("display_mode", "overlay"),
+                    size="xs",
+                    data=[{"value": "overlay", "label": "All Runs Overlaid"}, {"value": "single", "label": "Inspect Single Run"}],
+                )
+            )
+            if p.get("display_mode") == "single":
+                controls.append(
+                    dmc.Select(
+                        id={"type": "param-instant", "key": "inspect_run"},
+                        label="Inspect run",
+                        value=p.get("inspect_run") if p.get("inspect_run") in scoped_runs_ly else scoped_runs_ly[0],
+                        data=scoped_runs_ly,
+                        size="xs",
+                    )
+                )
 
     return dmc.Stack(controls, gap="xs")
 
@@ -2540,6 +2578,7 @@ def build_layout(
                     [
                         dmc.Button("☰ Left", id="btn-toggle-left", size="compact-xs", variant="subtle"),
                         dmc.Title("PulseLab Studio", order=4, c="blue.7"),
+                        dmc.Badge("0 runs", id="badge-global-runs", size="xs", color="gray", variant="light"),
                         html.Div(
                             id="studio-busy-indicator",
                             children=[
@@ -2547,7 +2586,6 @@ def build_layout(
                                 html.Span("Working…"),
                             ],
                         ),
-                        dmc.Badge("0 runs", id="badge-global-runs", size="xs", color="gray", variant="light"),
                     ],
                     gap="xs",
                     wrap="nowrap",
@@ -2622,8 +2660,12 @@ def build_layout(
                 title="Drag to resize sidebar (double-click to reset)",
             ),
             html.Div(
-                style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
-                children=dmc.Tabs(
+                style={"display": "flex", "flexDirection": "column", "height": "100%", "minHeight": 0},
+                children=[
+                    html.Div(
+                        id="left-sidebar-scroll",
+                        style={"flex": 1, "minHeight": 0, "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px", "paddingBottom": "35vh"},
+                        children=dmc.Tabs(
                 id="left-sidebar-tabs",
                 value="left-data",
                 children=[
@@ -2867,17 +2909,24 @@ def build_layout(
                     dmc.TabsPanel(
                         value="left-pipeline",
                         pt="xs",
-                        children=dmc.Stack(
-                            [
-                                dmc.Button("Run / Recompute Pipeline", id="btn-run-pipeline", color="blue", size="xs", fullWidth=True),
-                                html.Div(id="pipeline-list-container"),
-                            ],
-                            gap="xs",
+                        children=html.Div(
+                            id="left-pipeline-dropzone",
+                            style={"minHeight": "calc(100vh - 140px)"},
+                            children=dmc.Stack(
+                                [
+                                    dmc.Button("Run / Recompute Pipeline", id="btn-run-pipeline", color="blue", size="xs", fullWidth=True),
+                                    html.Div(id="pipeline-list-container"),
+                                ],
+                                gap="xs",
+                            ),
                         ),
                     ),
                 ],
             ),
-        ),
+                    ),
+                    _build_badge_legend_footer(),
+                ],
+            ),
         ],
     )
 
@@ -2890,7 +2939,8 @@ def build_layout(
                 title="Drag to resize sidebar (double-click to reset)",
             ),
             html.Div(
-                style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px"},
+                id="right-sidebar-scroll",
+                style={"height": "100%", "overflowY": "auto", "overflowX": "hidden", "paddingRight": "4px", "paddingBottom": "35vh"},
                 children=dmc.Tabs(
                 id="right-sidebar-tabs",
                 value="right-settings",
@@ -3185,6 +3235,7 @@ def build_layout(
                 dcc.Store(id="sidebar-ui-store", data={"left_open": True, "right_open": True}),
                 dcc.Store(id="sidebar-width-store", data={"left_width": 320, "right_width": 355}),
                 dcc.Store(id="pipeline-reorder-store", data=None),
+                dcc.Store(id="output-accordion-ack-store", data=None),
                 dcc.Download(id="download-ipynb"),
                 dcc.Download(id="download-py"),
                 dcc.Download(id="download-csv"),
