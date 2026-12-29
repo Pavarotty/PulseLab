@@ -54,6 +54,8 @@ class CodeRunner:
         stdout_buffer = io.StringIO()
         stderr_buffer = io.StringIO()
 
+        orig_show = go.Figure.show
+        go.Figure.show = lambda self, *args, **kwargs: None  # type: ignore[method-assign]
         try:
             compiled = compile(code, "<pulselab_user_code>", "exec")
             with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
@@ -67,6 +69,8 @@ class CodeRunner:
                 figures=self._extract_figures(),
                 variables=self._public_variables(),
             )
+        finally:
+            go.Figure.show = orig_show  # type: ignore[method-assign]
 
         return ExecutionOutcome(
             success=True,

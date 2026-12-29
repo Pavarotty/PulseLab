@@ -150,23 +150,26 @@ Useful optional flags:
 
 ---
 
-## Updating
+## Updating & Uninstalling
 
-If you cloned the repository, pull the latest changes and re-run the installer with your chosen mode:
+Use [`install.sh`](install.sh) to update an existing installation (automatically pulls latest commits when inside a git clone and remembers your installed edition) or uninstall cleanly:
 
 ```bash
-# Linux / macOS
-git pull
-./install.sh --studio     # or --core / --desktop / --all
+# Update existing installation (auto-detects --core / --studio / --desktop / --all)
+./install.sh --update
+
+# Update and switch edition (e.g., upgrade to desktop mode)
+./install.sh --update --desktop
+
+# Uninstall PulseLab (removes venv, ~/.local/bin symlink, and .desktop shortcuts; keeps your data/projects)
+./install.sh --uninstall
 ```
 
-```powershell
-# Windows
-git pull
-.\install.ps1 -Mode studio   # or core / desktop / all
-```
+If you installed directly from GitHub without cloning, simply re-run:
 
-If you installed directly from GitHub without cloning, simply re-run the same `pip install --upgrade ...` or standalone installer command above.
+```bash
+curl -fsSL https://raw.githubusercontent.com/Pavarotty/PulseLab/main/install.sh | bash -s -- --update
+```
 
 ---
 
@@ -195,9 +198,10 @@ Strictly decoupled Plotly Dash GUI built on top of `pulselab`:
 
 - **[User & API Guide (`docs/API_GUIDE.md`)](docs/API_GUIDE.md)**: Human-first handbook with end-to-end physics recipes (including multi-run folder comparisons on Google Colab) and usage instructions for every public symbol in `pulselab`.
 - **[PulseLab Studio Guide (`docs/STUDIO_GUIDE.md`)](docs/STUDIO_GUIDE.md)**: Complete guide to the Studio workbench, logical structures, all 19 addable blocks, worked examples with outputs, `.pulselab` project files, and Colab export.
+- **[Figure Studio Guide (`docs/FIGURE_STUDIO_GUIDE.md`)](docs/FIGURE_STUDIO_GUIDE.md)**: Human-first handbook for creating publication-quality multi-panel Matplotlib figures inside PulseLab Studio (dynamic GridSpec composer, series options, unit scaling, diverging colorbars, typography presets, annotations, and vector export).
 - **Maintenance policy**:
   - Every public symbol in `pulselab.__all__` must be documented in `docs/API_GUIDE.md` (enforced by `tests/test_api_guide_coverage.py`).
-  - Every category, block, label, Compute preset, Fit model, and Output mode in `pulselab-studio` must be documented in `docs/STUDIO_GUIDE.md` (enforced by `tests/test_studio_guide_coverage.py`).
+  - Every category, block, label, Compute preset, Fit model, Output mode, and Figure Studio tab/template/style/colormap/annotation in `pulselab-studio` must be documented in `docs/STUDIO_GUIDE.md` and `docs/FIGURE_STUDIO_GUIDE.md` (enforced by `tests/test_studio_guide_coverage.py`).
 
 ## Repository Layout
 

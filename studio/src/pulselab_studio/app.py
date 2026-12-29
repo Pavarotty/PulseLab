@@ -885,6 +885,7 @@ def create_app(
     app.index_string = _STUDIO_INDEX_STRING
     store = SessionStore(default_theme=active_theme)
     initial_session_id: str | None = None
+    initial_project_path: str | None = None
     resolved_dir = default_data_dir
     if default_project_path:
         proj_path = Path(default_project_path).expanduser()
@@ -892,6 +893,7 @@ def create_app(
             session = store.get_or_create("startup-project")
             load_project_file(session, proj_path)
             initial_session_id = session.session_id
+            initial_project_path = session.restored_project_path
             if not resolved_dir and session.loaded_folder:
                 resolved_dir = session.loaded_folder
 
@@ -899,6 +901,7 @@ def create_app(
         default_data_dir=resolved_dir,
         initial_session_id=initial_session_id,
         initial_theme=active_theme,
+        initial_project_path=initial_project_path,
     )
     register_callbacks(app, store)
     return app

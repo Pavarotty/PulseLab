@@ -28,9 +28,13 @@ def _compute_peak_amplitude_and_time(
     search_start_s: float | None = None,
     search_end_s: float | None = None,
     polarity: Literal["positive", "negative", "absolute"] = "positive",
+    *,
+    clamp_to_axis: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Single-pass extraction of both peak amplitude and peak time (zero-copy window view)."""
-    window_sel = _time_window_slice(dataset.time_axis_s, search_start_s, search_end_s)
+    window_sel = _time_window_slice(
+        dataset.time_axis_s, search_start_s, search_end_s, clamp_to_axis=clamp_to_axis
+    )
     time_slice = dataset.time_axis_s[window_sel]
     region = dataset.voltages[:, window_sel]
     if polarity == "positive":
@@ -53,9 +57,13 @@ def compute_peak_amplitude(
     search_start_s: float | None = None,
     search_end_s: float | None = None,
     polarity: Literal["positive", "negative", "absolute"] = "positive",
+    *,
+    clamp_to_axis: bool = False,
 ) -> np.ndarray:
     """Compute peak amplitude (in V) for every acquisition inside an optional time window."""
-    window_sel = _time_window_slice(dataset.time_axis_s, search_start_s, search_end_s)
+    window_sel = _time_window_slice(
+        dataset.time_axis_s, search_start_s, search_end_s, clamp_to_axis=clamp_to_axis
+    )
     region = dataset.voltages[:, window_sel]
     if polarity == "positive":
         return np.max(region, axis=1).astype(np.float64, copy=False)
@@ -70,9 +78,13 @@ def compute_peak_time(
     search_start_s: float | None = None,
     search_end_s: float | None = None,
     polarity: Literal["positive", "negative", "absolute"] = "positive",
+    *,
+    clamp_to_axis: bool = False,
 ) -> np.ndarray:
     """Compute timestamp (in seconds) of the peak for every acquisition."""
-    window_sel = _time_window_slice(dataset.time_axis_s, search_start_s, search_end_s)
+    window_sel = _time_window_slice(
+        dataset.time_axis_s, search_start_s, search_end_s, clamp_to_axis=clamp_to_axis
+    )
     time_slice = dataset.time_axis_s[window_sel]
     region = dataset.voltages[:, window_sel]
     if polarity == "positive":

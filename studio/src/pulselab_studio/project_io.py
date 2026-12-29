@@ -18,7 +18,9 @@ import datetime
 import gzip
 import json
 import math
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +181,7 @@ def build_project_payload(
     title: str | None = None,
     include_previews: bool = True,
     max_points_per_trace: int = 1500,
+    saved_path: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete JSON-serializable `.pulselab` project dictionary."""
     proj_title = str(title or session.restored_project_title or "PulseLab Analysis").strip() or "PulseLab Analysis"
@@ -235,6 +238,7 @@ def build_project_payload(
                     "block_type": blk.block_type,
                     "label": blk.label,
                     "enabled": bool(blk.enabled),
+                    "comment": blk.comment,
                     "params": _json_safe(blk.params),
                     "input_var": blk.input_var,
                     "output_var": blk.output_var,
@@ -259,6 +263,7 @@ def build_project_payload(
                 fig_json = decimate_figure_for_preview(res.figure, max_points_per_trace=max_points_per_trace)
                 block_previews[bid] = {
                     "figure": fig_json,
+                    "paper_preview_uri": res.paper_preview_uri,
                     "summary_text": res.summary_text,
                     "error": res.error,
                     "table_head": list(res.table_head),
@@ -315,6 +320,7 @@ def build_project_payload(
         "schema_version": PROJECT_SCHEMA_VERSION,
         "saved_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "title": proj_title,
+        "last_saved_path": str(saved_path) if saved_path else (session.restored_project_path or None),
         "include_previews": bool(include_previews),
         "active_tab_id": session.active_tab_id,
         "data_manifest": {
@@ -329,6 +335,11 @@ def build_project_payload(
             "compute_meta_overlays": overlays_payload,
             "meta_sort_col": session.meta_sort_col,
             "meta_sort_asc": bool(session.meta_sort_asc),
+            "excluded_catalog_files": list(session.excluded_catalog_files),
+            "catalog_warning_rules": _json_safe(session.catalog_warning_rules),
+            "catalog_status_overrides": _json_safe(session.catalog_status_overrides),
+            "catalog_metadata_overrides": _json_safe(session.catalog_metadata_overrides),
+            "pt1000_params": _json_safe(session.pt1000_params),
         },
         "tabs": tabs_payload,
     }
@@ -340,6 +351,7 @@ def serialize_session_to_project_bytes(
     include_previews: bool = True,
     max_points_per_trace: int = 1500,
     compress: bool = True,
+    saved_path: str | None = None,
 ) -> bytes:
     """Serialize a StudioSession into compact gzipped `.pulselab` bytes."""
     payload = build_project_payload(
@@ -347,9 +359,76 @@ def serialize_session_to_project_bytes(
         title=title,
         include_previews=include_previews,
         max_points_per_trace=max_points_per_trace,
+        saved_path=saved_path,
     )
     raw_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return gzip.compress(raw_json, compresslevel=6) if compress else raw_json
+
+
+def _is_readonly_or_rclone_mount(path: Path) -> bool:
+    """Return True if ``path`` sits under an rclone/FUSE mount or read-only mountpoint."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    proc_mounts = Path("/proc/mounts")
+    if proc_mounts.exists():
+        best_mp: Path | None = None
+        best_ro = False
+        try:
+            for line in proc_mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                mp = Path(parts[1].replace("\\040", " "))
+                if resolved == mp or mp in resolved.parents:
+                    if best_mp is None or len(mp.parts) > len(best_mp.parts):
+                        best_mp = mp
+                        fs_type = parts[2].lower()
+                        opts = parts[3].split(",")
+                        best_ro = ("ro" in opts) or ("rclone" in fs_type)
+        except OSError:
+            pass
+        if best_mp is not None and best_ro:
+            return True
+    return False
+
+
+def is_directory_writable(directory: str | Path) -> bool:
+    """Return True only if ``directory`` (or its nearest existing ancestor) is locally writable."""
+    try:
+        p = Path(directory).expanduser()
+        probe = p
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if not probe.exists() or not probe.is_dir():
+            return False
+        if _is_readonly_or_rclone_mount(probe):
+            return False
+        if not os.access(probe, os.W_OK | os.X_OK):
+            return False
+        with tempfile.NamedTemporaryFile(dir=probe, prefix=".pl_write_probe_", delete=True):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_writable_project_dir(preferred_dir: str | Path | None = None) -> Path:
+    """Pick a safe, locally writable directory for saving `.pulselab` projects (never a read-only/rclone mount)."""
+    candidates: list[Path] = []
+    if preferred_dir:
+        candidates.append(Path(preferred_dir).expanduser())
+    try:
+        candidates.append(Path.cwd())
+    except OSError:
+        pass
+    candidates.append(Path.home() / "PulseLab_Projects")
+    candidates.append(Path.home())
+
+    for cand in candidates:
+        if is_directory_writable(cand):
+            return cand
+    return Path.home()
 
 
 def save_project_file(
@@ -362,9 +441,30 @@ def save_project_file(
     path = Path(output_path).expanduser()
     if path.suffix.lower() != ".pulselab":
         path = path.with_suffix(".pulselab")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = serialize_session_to_project_bytes(session, title=title, include_previews=include_previews)
-    path.write_bytes(data)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        suggestion = resolve_writable_project_dir() / path.name
+        raise PermissionError(
+            f"Cannot write project to read-only or non-writable folder '{path.parent}' ({exc}). "
+            f"Use a writable local path such as '{suggestion}'."
+        ) from exc
+    resolved_str = str(path.resolve())
+    data = serialize_session_to_project_bytes(
+        session,
+        title=title,
+        include_previews=include_previews,
+        saved_path=resolved_str,
+    )
+    try:
+        path.write_bytes(data)
+    except OSError as exc:
+        suggestion = resolve_writable_project_dir() / path.name
+        raise PermissionError(
+            f"Cannot write project to read-only or non-writable folder '{path.parent}' ({exc}). "
+            f"Use a writable local path such as '{suggestion}'."
+        ) from exc
+    session.restored_project_path = resolved_str
     return path
 
 
@@ -418,6 +518,17 @@ def load_project_bytes(
         session.suggested_colab_data_dir = str(manifest["suggested_colab_data_dir"])
     session.meta_sort_col = str(manifest.get("meta_sort_col") or "run_name")
     session.meta_sort_asc = bool(manifest.get("meta_sort_asc", True))
+    session.excluded_catalog_files = [str(f) for f in (manifest.get("excluded_catalog_files") or [])]
+    if isinstance(manifest.get("catalog_warning_rules"), dict):
+        session.catalog_warning_rules.update(manifest["catalog_warning_rules"])
+    if isinstance(manifest.get("catalog_status_overrides"), dict):
+        session.catalog_status_overrides = {str(k): str(v) for k, v in manifest["catalog_status_overrides"].items()}
+    if isinstance(manifest.get("catalog_metadata_overrides"), dict):
+        session.catalog_metadata_overrides = {
+            str(k): dict(v) for k, v in manifest["catalog_metadata_overrides"].items() if isinstance(v, dict)
+        }
+    if isinstance(manifest.get("pt1000_params"), dict):
+        session.pt1000_params.update(manifest["pt1000_params"])
 
     for rdict in manifest.get("run_records") or []:
         rn = str(rdict.get("run_name") or "").strip()
@@ -461,6 +572,7 @@ def load_project_bytes(
                 block_type=btype,
                 label=str(bdict.get("label") or spec["label"]),
                 enabled=bool(bdict.get("enabled", True)),
+                comment=str(bdict.get("comment") or ""),
                 params=merged_params,
                 input_var=str(bdict.get("input_var") or ""),
                 output_var=str(bdict.get("output_var") or ""),
@@ -514,6 +626,7 @@ def load_project_bytes(
                         fig_obj = None
                 tab.block_results[str(bid)] = BlockExecutionResult(
                     figure=fig_obj,
+                    paper_preview_uri=pdict.get("paper_preview_uri"),
                     summary_text=str(pdict.get("summary_text") or ""),
                     error=pdict.get("error"),
                     table_head=[str(c) for c in (pdict.get("table_head") or [])],
@@ -574,6 +687,8 @@ def load_project_bytes(
 
     session.restored_project_name = str(filename or "project.pulselab")
     session.restored_project_title = str(payload.get("title") or "PulseLab Analysis")
+    saved_p = payload.get("last_saved_path")
+    session.restored_project_path = str(saved_p).strip() if saved_p else None
     has_data_blocks = any(
         blk.block_type != "section_note" for t in session.tabs.values() for blk in t.blocks
     )
@@ -596,7 +711,9 @@ def load_project_file(session: StudioSession, file_path: str | Path) -> dict[str
     path = Path(file_path).expanduser()
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Project file not found: {path}")
-    return load_project_bytes(session, path.read_bytes(), filename=path.name)
+    info = load_project_bytes(session, path.read_bytes(), filename=path.name)
+    session.restored_project_path = str(path.resolve())
+    return info
 
 
 def reimport_project_data(session: StudioSession) -> tuple[bool, str]:
@@ -650,6 +767,7 @@ def reimport_project_data(session: StudioSession) -> tuple[bool, str]:
         loaded_names = session.load_folder(
             saved_folder,
             folder_layout=session.folder_layout,
+            exclude_files=session.excluded_catalog_files,
         )
         missing_names = [rec.run_name for rec in saved_records if rec.run_name not in session.raw_runs]
 

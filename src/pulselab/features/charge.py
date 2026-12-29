@@ -16,6 +16,8 @@ def compute_integral_area(
     gate_end_s: float | None = None,
     method: Literal["trapezoid", "sum"] = "trapezoid",
     polarity: Literal["positive", "negative", "signed"] = "positive",
+    *,
+    clamp_to_axis: bool = False,
 ) -> np.ndarray:
     """Integrate waveform voltage over [gate_start_s, gate_end_s], returning area in V·s.
 
@@ -36,7 +38,9 @@ def compute_integral_area(
     else:
         raise ValueError(f"Unknown polarity '{polarity}'. Expected 'positive', 'negative', or 'signed'.")
 
-    gate_sel = _time_window_slice(dataset.time_axis_s, gate_start_s, gate_end_s)
+    gate_sel = _time_window_slice(
+        dataset.time_axis_s, gate_start_s, gate_end_s, clamp_to_axis=clamp_to_axis
+    )
     time_slice = dataset.time_axis_s[gate_sel]
     voltage_view = dataset.voltages[:, gate_sel]
 

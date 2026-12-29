@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -53,7 +53,12 @@ class PulseFeatures:
 
     @property
     def feature_columns(self) -> list[str]:
-        return [col for col in self.table.columns if col != "acquisition_id"]
+        return [
+            col
+            for col in self.table.columns
+            if col not in ("acquisition_id", "source_run")
+            and pd.api.types.is_numeric_dtype(self.table[col])
+        ]
 
     def column(self, column_name: str, active_only: bool = True) -> np.ndarray:
         if column_name not in self.table.columns:
@@ -91,7 +96,7 @@ class PulseFeatures:
 
     def summary(self, active_only: bool = True) -> pd.DataFrame:
         df = self.active_table if active_only else self.table
-        numeric_cols = [c for c in df.columns if c != "acquisition_id"]
+        numeric_cols = self.feature_columns
         return df[numeric_cols].describe().T
 
     def to_csv(self, output_path: str | Path, active_only: bool = True) -> Path:
@@ -174,3 +179,67 @@ class FeatureCollection:
                     row[f"{col}_median"] = float(np.nanmedian(values)) if len(values) else np.nan
             rows.append(row)
         return pd.DataFrame(rows)
+
+
+def merge_features(
+    features_list: Sequence[PulseFeatures] | FeatureCollection,
+    run_name: str = "merged_features",
+    *,
+    active_only: bool = True,
+) -> PulseFeatures:
+    """Concatenate one or more ``PulseFeatures`` tables into a single pooled ``PulseFeatures``.
+
+    Works seamlessly even when source runs had different waveform record lengths or sampling
+    intervals (e.g. combining ``_1``/``_2`` splits or pooling all ``_SC`` runs for a global
+    single-cell finger spectrum). Adds a ``source_run`` provenance column and re-indexes
+    ``acquisition_id``.
+    """
+    feat_list = (
+        list(features_list.values())
+        if isinstance(features_list, FeatureCollection)
+        else list(features_list)
+    )
+    if not feat_list:
+        raise ValueError("No PulseFeatures provided to merge_features.")
+
+    cleaned_name = str(run_name or "").strip() or "merged_features"
+    frames: list[pd.DataFrame] = []
+    masks: list[np.ndarray] = []
+    source_names: list[str] = []
+
+    for ft in feat_list:
+        source_names.append(ft.run_name)
+        if active_only:
+            df_part = ft.active_table.copy()
+            masks.append(np.ones(len(df_part), dtype=bool))
+        else:
+            df_part = ft.table.copy()
+            m_part = (
+                ft.active_mask.copy()
+                if ft.active_mask is not None
+                else np.ones(len(df_part), dtype=bool)
+            )
+            masks.append(m_part)
+        if "source_run" not in df_part.columns:
+            df_part["source_run"] = ft.run_name
+        frames.append(df_part)
+
+    merged_df = pd.concat(frames, ignore_index=True)
+    if len(merged_df) == 0:
+        raise ValueError("Cannot merge features: 0 events across selected runs.")
+    merged_df["acquisition_id"] = np.arange(len(merged_df), dtype=np.int64)
+    merged_mask = np.concatenate(masks) if masks else np.ones(len(merged_df), dtype=bool)
+
+    ref_meta = feat_list[0].metadata
+    merged_meta = replace(ref_meta, num_acquisitions=int(len(merged_df)))
+    merged_params = dict(feat_list[0].extraction_params)
+    merged_params["merged_from"] = source_names
+    merged_params["active_only"] = active_only
+
+    return PulseFeatures(
+        run_name=cleaned_name,
+        table=merged_df,
+        metadata=merged_meta,
+        active_mask=merged_mask,
+        extraction_params=merged_params,
+    )

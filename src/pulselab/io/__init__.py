@@ -13,6 +13,7 @@ from pulselab.io.parsers.npz_cache import PulseLabNpzParser
 from pulselab.io.parsers.rohde_schwarz import RohdeSchwarzCsvParser
 from pulselab.io.registry import (
     ParserRegistry,
+    catalog_folder,
     discover_run_files,
     inspect_metadata,
     load_folder,
@@ -25,6 +26,7 @@ __all__ = [
     "ParserRegistry",
     "PulseLabNpzParser",
     "RohdeSchwarzCsvParser",
+    "catalog_folder",
     "discover_run_files",
     "export_average_waveform_csv",
     "export_features_csv",

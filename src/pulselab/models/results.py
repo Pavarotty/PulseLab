@@ -140,23 +140,42 @@ class LightYieldResult:
     photon_detection_efficiency: float | None = None
     photons_per_mev: float | None = None
     photons_per_mev_uncertainty: float | None = None
+    geometric_factor: float = 1.0
+    sipm_temp_factor: float = 1.0
+    systematic_rel_uncertainty: float = 0.0
+    total_signal_stat_uncertainty: float | None = None
+    total_signal_syst_uncertainty: float | None = None
 
     def summary_text(self) -> str:
         lines = [
             f"Light Yield Result ({self.run_name or 'unnamed run'})",
             f"  Total signal = {self.total_signal_value:.6g} ± {self.total_signal_uncertainty:.3g} {self.signal_unit}",
-            f"  Single cell  = {self.single_cell_calibration.single_cell_value:.6g} ± "
-            f"{self.single_cell_calibration.single_cell_uncertainty:.3g} {self.single_cell_calibration.unit}",
-            f"  Photoelectrons (N_pe) = {self.photoelectrons:.2f} ± {self.photoelectrons_uncertainty:.2f} p.e.",
         ]
+        if self.total_signal_stat_uncertainty is not None and self.systematic_rel_uncertainty > 0:
+            lines.append(
+                f"    (stat = {self.total_signal_stat_uncertainty:.3g}, "
+                f"syst [{self.systematic_rel_uncertainty * 100:.2g}%] = {self.total_signal_syst_uncertainty or 0.0:.3g})"
+            )
+        lines.extend(
+            [
+                f"  Single cell  = {self.single_cell_calibration.single_cell_value:.6g} ± "
+                f"{self.single_cell_calibration.single_cell_uncertainty:.3g} {self.single_cell_calibration.unit}",
+                f"  Photoelectrons (N_pe) = {self.photoelectrons:.2f} ± {self.photoelectrons_uncertainty:.2f} p.e.",
+            ]
+        )
         if self.energy_kev is not None and self.light_yield_pe_per_mev is not None:
             lines.append(
                 f"  Light Yield (@ {self.energy_kev:.1f} keV) = "
                 f"{self.light_yield_pe_per_mev:.1f} ± {self.light_yield_uncertainty_pe_per_mev:.1f} p.e./MeV"
             )
         if self.photons_per_mev is not None and self.photon_detection_efficiency is not None:
+            factors = [f"PDE={self.photon_detection_efficiency:.3f}"]
+            if not np.isclose(self.geometric_factor, 1.0):
+                factors.append(f"geom={self.geometric_factor:.4g}")
+            if not np.isclose(self.sipm_temp_factor, 1.0):
+                factors.append(f"SiPM_T={self.sipm_temp_factor:.4g}")
             lines.append(
-                f"  Intrinsic Yield (PDE={self.photon_detection_efficiency:.3f}) = "
+                f"  Intrinsic Yield ({', '.join(factors)}) = "
                 f"{self.photons_per_mev:.1f} ± {self.photons_per_mev_uncertainty:.1f} ph/MeV"
             )
         return "\n".join(lines)

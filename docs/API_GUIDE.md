@@ -1,4 +1,4 @@
-# PulseLab User & API Guide
+# PulseLab Core (v2.3) — User & API Guide
 
 > **A human-first handbook for `pulselab`**: how the library thinks about your oscilloscope data, end-to-end physics recipes (including folder-level multi-run comparisons on Google Colab), and a practical reference for every public class and function.
 >
@@ -245,6 +245,16 @@ files = pl.discover_run_files(directory, pattern="*", recursive=False, folder_la
 - **Parameters**: `directory` (`str | Path`), `pattern` (glob filter, e.g. `"*50V*.csv"`), `recursive` (`True` to scan all nested subfolders), `folder_layout` (`"auto"`, `"flat"`, `"run_subfolders"`, or `"recursive"`).
 - **Returns**: `list[Path]`.
 
+### `catalog_folder`
+Header-only folder scanner that inspects every recognized oscilloscope or `.npz` file without loading waveform matrices into RAM. Compares record durations, sample intervals (`dt`), and vertical units across the folder and automatically flags anomalous or mismatched files in a `"warnings"` column.
+
+```python
+catalog_df = pl.catalog_folder(directory, pattern="*", recursive=False, folder_layout="auto")
+print(catalog_df[["run_name", "num_acquisitions", "duration_ns", "sample_interval_ns", "warnings"]])
+```
+- **Parameters**: `directory` (`str | Path`), `pattern` (`"*"`), `recursive` (`False`), `folder_layout` (`"auto"`, `"flat"`, `"run_subfolders"`, `"recursive"`).
+- **Returns**: `pandas.DataFrame` with one row per discovered file (`filename`, `run_name`, `path`, `format`, `status`, `num_acquisitions`, `record_length`, `sample_interval_ns`, `duration_ns`, `pretrigger_ns`, `vertical_unit`, `warnings`, plus auto-parsed filename metadata).
+
 ### `load_folder`
 Loads **every recognized run inside a folder** directly into a `RunCollection` — ideal for studying a whole measurement campaign on Google Drive or locally. Supports flat folders, per-run subfolders (`waveforms/<run>/<run>.csv`), and automatic `.npz` cache lookup from a separate `processed_dir` before parsing heavy raw oscilloscope files.
 
@@ -414,20 +424,39 @@ Frozen dataclass containing photoelectron counts and crystal light yield with fu
 ### Dataset Helper Functions
 
 #### `merge_datasets`
-Combines one or more compatible `WaveformDataset` objects (or a `RunCollection`) into a single `WaveformDataset` — ideal for combining repeated measurements taken under identical conditions to boost statistics, or renaming/duplicating a single run.
+Combines one or more `WaveformDataset` objects (or a `RunCollection`) into a single `WaveformDataset` — ideal for combining repeated measurements taken under identical conditions to boost statistics, or renaming/duplicating a single run. When runs were acquired with different sampling intervals or time windows, pass `resample="coarsest"` or `"finest"` to explicitly standardize them onto a shared grid before concatenation (default `resample="none"` refuses silent mismatches).
 
 ```python
 merged = pl.merge_datasets(
     [runs["run_part1"], runs["run_part2"]],
     run_name="CTC_50.1V_merged",
     active_only=True,
+    resample="none",          # or "coarsest" / "finest"
+    range_mode="intersection", # or "union"
+    fill_value=0.0,
 )
 ```
 - **Parameters**:
-  - `datasets`: sequence of `WaveformDataset` objects or a `RunCollection` (matching `record_length` and compatible `time_axis_s`).
+  - `datasets`: sequence of `WaveformDataset` objects or a `RunCollection`.
   - `run_name`: label assigned to the resulting dataset.
   - `active_only`: `True` (default) concatenates only currently active acquisitions so upstream masks stay respected and `.npz` caches remain compact; `False` preserves all rows and concatenates masks.
+  - `resample`: `"none"` (strict geometry check, default), `"coarsest"`, or `"finest"`.
+  - `range_mode`: `"intersection"` or `"union"` when resampling.
+  - `fill_value`: fill voltage (`V`) outside a dataset's native range when `range_mode="union"`.
 - **Returns**: `WaveformDataset` (with combined `source_paths`, updated `num_acquisitions`, and `tags["merged_from"]`).
+
+#### `merge_features`
+Pools multiple `PulseFeatures` tables (or a `FeatureCollection`) into a single combined `PulseFeatures` table, **independently of the original waveform acquisition windows**. Preserves the union of feature columns, re-indexes `acquisition_id`, and records a `"source_run"` provenance column.
+
+```python
+pooled_spe = pl.merge_features(
+    [feats["run_SC_1"], feats["run_SC_2"]],
+    run_name="SC_pooled",
+    active_only=True,
+)
+```
+- **Parameters**: `features_list` (`Sequence[PulseFeatures] | FeatureCollection`), `run_name` (`str`), `active_only` (`bool`, default `True`).
+- **Returns**: `PulseFeatures`.
 
 ---
 
@@ -447,12 +476,63 @@ baseline_v, noise_std_v = pl.estimate_baseline(
 - **Returns**: `(baseline_values_v, baseline_std_v)` — two 1D arrays of length `num_acquisitions`.
 
 ### `subtract_baseline`
-Subtracts the per-acquisition baseline estimated inside `[window_start_s, window_end_s]`. Always run this before computing amplitudes or areas.
+Subtracts the per-acquisition baseline estimated inside `[window_start_s, window_end_s]` (fixed time mode) or the leading `fraction` of each waveform (`window_mode="fraction"`, which adapts cleanly across runs with different time windows). Always run this before computing amplitudes or areas.
 
 ```python
 corrected = pl.subtract_baseline(raw, window_start_s=-140e-9, window_end_s=-20e-9, method="median")
+# Or adaptive leading-fraction baseline for multi-window folders:
+corrected = pl.subtract_baseline(raw, window_mode="fraction", fraction=0.05, method="median")
 ```
+- **Parameters**: `window_start_s`, `window_end_s`, `method` (`"mean"` or `"median"`), `window_mode` (`"time"` or `"fraction"`), `fraction` (default `0.05`), `clamp_to_axis` (`bool`, clamps requested time bounds to each run's actual time axis).
 - **Returns**: new `WaveformDataset`.
+
+### `detect_anomalous_baselines`
+Flags acquisitions whose pre-trigger baseline deviates significantly from the run's reference baseline (e.g., due to pre-trigger pile-up, dark counts, or slow tail recovery from a prior pulse).
+
+```python
+bl_vals, _ = pl.estimate_baseline(raw, window_mode="fraction", fraction=0.05, method="median")
+anom_mask, deviations_v = pl.detect_anomalous_baselines(
+    bl_vals, threshold_v=0.005, reference_percentile=5.0, polarity="positive"
+)
+print(f"Anomalous baseline fraction: {100 * anom_mask.mean():.1f}%")
+```
+- **Parameters**: `baseline_values_v` (1D array from `estimate_baseline`), `threshold_v` (absolute deviation threshold in `V`), `reference_percentile` (default `5.0`), `polarity` (`"positive"`, `"negative"`, or `"both"`).
+- **Returns**: `(anomalous_mask, deviations_v)`.
+
+### Multi-Window Resampling & Vertical Scale Normalization
+
+#### `normalize_vertical_scale`
+Converts a `WaveformDataset` whose vertical unit is not `"V"` (e.g. `"mV"`, `"uV"`, `"kV"`) into standard volts (`"V"`) and optionally multiplies by an explicit `scale_factor` (such as an attenuator or amplifier gain factor).
+
+```python
+ds_volts = pl.normalize_vertical_scale(ds, scale_factor=1.0)
+```
+- **Returns**: new `WaveformDataset` with `metadata.vertical_unit == "V"`.
+
+#### `resample_dataset`
+Resamples every waveform in a `WaveformDataset` onto a specified target 1D `target_time_axis_s` via linear interpolation, explicitly filling out-of-range regions with `fill_value` (`0.0` V or `np.nan`).
+
+```python
+ds_common = pl.resample_dataset(ds, target_time_axis_s=common_t, fill_value=0.0)
+```
+- **Returns**: new `WaveformDataset` with updated `time_axis_s`, `record_length`, and `sample_interval_s`.
+
+#### `standardize_run_grid`
+Explicitly standardizes every run in a `RunCollection` onto a common time grid and consistent vertical scale (`V`) — essential when combining or comparing runs recorded with different oscilloscope horizontal windows, sampling rates (`dt`), or vertical units.
+
+```python
+std_runs = pl.standardize_run_grid(
+    runs,
+    dt_mode="coarsest",        # "coarsest", "finest", or "explicit"
+    target_dt_s=None,          # required when dt_mode="explicit"
+    range_mode="intersection", # "intersection", "union", or "explicit"
+    time_range_s=None,         # (t_start_s, t_end_s) when range_mode="explicit"
+    fill_value=0.0,
+    normalize_units=True,
+    scale_factor=1.0,
+)
+```
+- **Returns**: new `RunCollection` where all runs share identical `time_axis_s` and `sample_interval_s`.
 
 ### `invert_polarity`
 Flips voltage sign (`V -> -V`). Convenient if your oscilloscope records negative-going pulses and you want positive waveforms everywhere.
@@ -709,6 +789,22 @@ mask = pl.filter_by_2d_box(
 )
 ```
 
+#### `filter_by_relative_reference`
+Returns a boolean mask keeping (or excluding when `invert=True`) events relative to a per-run reference value — typically a fitted photopeak position $\mu_{\text{run}}$ and optional width $\sigma_{\text{run}}$. Supports both **multiplier bounds** (`[low_factor * ref, high_factor * ref]`, e.g., `[0.7, 1.3] * mu_run`) and **sigma bounds** (`[ref - low_sigma * sigma, ref + high_sigma * sigma]`).
+
+```python
+# Keep events within [0.7, 1.3] * photopeak_mean for pulse-shape averaging
+mask = pl.filter_by_relative_reference(
+    feats,
+    column_name="area_vs",
+    reference_value=fit.parameters["mean"],
+    low_factor=0.7,
+    high_factor=1.3,
+)
+```
+- **Parameters**: `features`, `column_name`, `reference_value`, `low_factor`, `high_factor`, `sigma_value`, `low_sigma`, `high_sigma`, `invert`, `respect_existing_mask`.
+- **Returns**: boolean `np.ndarray` mask.
+
 #### `filter_saturated_waveforms`
 Returns a boolean mask rejecting acquisitions that clip below `min_voltage_v` or above `max_voltage_v` (set `invert=True` to select only the clipping events).
 
@@ -818,6 +914,8 @@ All built-in models follow `model(x, *params)` and can be passed directly to `fi
   `gaussian_model(x, amplitude, mean, sigma)` → $A \exp\!\left(-\tfrac{1}{2}((x-\mu)/\sigma)^2\right)$.
 - ### `gaussian_plus_linear_model`
   `gaussian_plus_linear_model(x, amplitude, mean, sigma, background_slope, background_intercept)` → Gaussian peak + linear background.
+- ### `gaussian_plus_exponential_model`
+  `gaussian_plus_exponential_model(x, amplitude, mean, sigma, bg_amplitude, bg_rate)` → Gaussian peak on top of a decaying exponential background $B_0 \exp(-r x)$ (ideal for gamma photopeaks on Compton/noise continua; also available via `pl.fit_gaussian_peak(hist, with_exponential_background=True)`).
 - ### `exponential_decay_model`
   `exponential_decay_model(x, amplitude, tau, offset)` → $A \exp(-x/\tau) + \text{offset}$.
 - ### `double_exponential_decay_model`
@@ -827,6 +925,32 @@ All built-in models follow `model(x, *params)` and can be passed directly to `fi
   ```python
   model_fn, param_names = pl.make_multi_gaussian_model(num_peaks=3, with_linear_background=False)
   ```
+
+### Fit Helpers & Diagnostics
+
+#### `evaluate_fit_background`
+Evaluates only the background component of a `FitResult` (linear or exponential background) over `x` (defaulting to `fit_result.x_curve`), enabling clean dotted background overlays beneath fitted photopeaks. Returns `None` if the fit model has no separate background parameters.
+
+```python
+bg_y = pl.evaluate_fit_background(fit_result)
+```
+
+#### `compute_peak_significance`
+Computes the statistical peak significance ($A / \sigma_A$, in units of $\sigma$) for a fitted Gaussian peak (`FitResult`). Returns `None` if amplitude or uncertainty is unavailable.
+
+```python
+sigma_sig = pl.compute_peak_significance(fit_result)
+```
+
+#### `estimate_double_exponential_guess`
+Generates a list of diverse multi-start initial parameter dictionaries (`amplitude_fast`, `tau_fast`, `amplitude_slow`, `tau_slow`, `offset`) tailored to the scale and span of a decay tail `(x, y)` so `double_exponential_decay_model` fits converge reliably across fast/slow scintillators.
+
+```python
+guesses = pl.estimate_double_exponential_guess(avg.time_axis_s, avg.mean_voltage_v)
+fit = pl.fit_average_waveform(
+    avg, pl.double_exponential_decay_model, initial_guess=guesses[0], start_after_peak_samples=5
+)
+```
 
 ---
 
@@ -985,6 +1109,86 @@ pl.plot_single_cell_calibration(spe_hist, calib).show()
 Plots 1D `(x, y)` scatter or multi-run parameter trends with optional vertical error bars (`y_err`) and an overlaid `FitResult` curve (for example, fitted photopeak area vs temperature or voltage).
 ```python
 pl.plot_xy_fit(temps_c, areas, y_err=area_errs, fit_result=trend_fit, x_label="Temperature [°C]", y_label="1-Cell Area [V·s]").show()
+```
+
+---
+
+### Paper-Ready Matplotlib Figure Engine (`pulselab.plotting.figures`)
+
+For journal figures, thesis plots, and multi-panel GridSpec compositions, PulseLab includes an open, registry-driven, thread-safe Matplotlib figure engine (also powering **Figure Studio** inside PulseLab Studio — see [`docs/FIGURE_STUDIO_GUIDE.md`](FIGURE_STUDIO_GUIDE.md)). All layouts, style presets, unit conversions, panel renderers, and annotation renderers live in extensible registries so you can add custom styles or plot layers without touching core code.
+
+#### `default_panel_spec`
+Returns a normalized single-panel specification dictionary (`panel_kind="overlay"` or `"trend"`, unit conversions `x_unit`/`y_unit`, histogram style, error bars, dotted fit background, ±1σ band, axis limits, legend placement).
+
+```python
+panel = pl.default_panel_spec(panel_kind="overlay")
+```
+
+#### `default_figure_spec`
+Creates a complete multi-panel figure specification (`layout`, `style_preset`, `style_overrides`, `global` colorbar config, `panels`, `annotations`). Built-in layouts: `"dynamic_grid"` (arbitrary rows and columns via per-panel `row`, `width_ratio`, and `layout_opts["row_ratios"]`), `"single"`, `"side_by_side"`, `"stacked"`, `"overview_zoom_1"`, `"overview_zoom_2"`, `"small_multiples"`. Built-in style presets: `"paper_serif"`, `"aps_single"`, `"nature_sans"`, `"thesis_wide"`.
+
+```python
+spec = pl.default_figure_spec(layout="overview_zoom_2", style_preset="paper_serif")
+```
+
+#### `build_matplotlib_figure`
+Builds a thread-safe `matplotlib.figure.Figure` (`FigureCanvasAgg`, no global `pyplot` state) from a `figure_spec` dictionary, a `data_sources` map (`{var_name: {"kind": ..., "value": ..., "metadata": ...}}`), and optional `run_metadata`.
+
+```python
+fig = pl.build_matplotlib_figure(
+    spec,
+    data_sources={"feats": {"kind": "features", "value": feature_collection, "metadata": {}}},
+    run_metadata=run_metadata,
+)
+```
+
+#### `export_matplotlib_figure`
+Saves a `matplotlib.figure.Figure` to high-DPI raster (`png`) or vector (`pdf`, `svg`, `eps`) output with tight bounding boxes.
+
+```python
+pl.export_matplotlib_figure(fig, "figures/spectrum_overview.pdf", dpi=300)
+```
+
+#### `figure_to_base64_data_uri`
+Renders a `matplotlib.figure.Figure` into an in-memory PNG/SVG base64 data URI (`data:image/png;base64,...`) suitable for embedding in web UIs, notebooks, or HTML reports.
+
+```python
+uri = pl.figure_to_base64_data_uri(fig, fmt="png", dpi=150)
+```
+
+#### `register_figure_style`
+Registers a custom style preset (dimensions, font family, font sizes, boxed spines, inward/outward ticks, grid style, DPI) so it becomes immediately available in both `build_matplotlib_figure` and Figure Studio.
+
+```python
+pl.register_figure_style("my_journal", {"label": "My Journal", "width_in": 6.5, "height_in": 4.2, "font_family": "serif"})
+```
+
+#### `register_axis_unit`
+Registers a custom axis unit conversion `(key, label, factor, unit)` (built-ins include `native`, `mv_ns` for `V·s → mV·ns`, `nv_s`, `pc`, `fc`, `ns`, `us`, `ms`, `mv`).
+
+```python
+pl.register_axis_unit("uv", label="V → µV (×10⁶)", factor=1e6, unit="µV")
+```
+
+#### `register_figure_layout`
+Registers a custom GridSpec layout builder function `(fig, opts) -> list[Axes]` under a named key.
+
+```python
+pl.register_figure_layout("custom_2x2", "Custom 2×2 Grid", 4, "Four equal panels.", my_grid_builder)
+```
+
+#### `register_panel_renderer`
+Registers a custom panel renderer `(ax, panel_cfg, global_cfg, style_cfg, data_sources, run_metadata) -> context_dict` for new plot types.
+
+```python
+pl.register_panel_renderer("my_panel_kind", my_panel_renderer_fn)
+```
+
+#### `register_annotation_renderer`
+Registers a custom annotation layer `(ax, ann_cfg, panel_ctx, panel_cfg) -> None` alongside built-ins (`vline`, `hline`, `hband`, `vband`, `point_labels`, `textbox`).
+
+```python
+pl.register_annotation_renderer("my_callout", my_callout_renderer_fn)
 ```
 
 ---

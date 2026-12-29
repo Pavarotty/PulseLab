@@ -1,4 +1,4 @@
-"""Public exports for pulselab Plotly visualizations."""
+"""Public exports for pulselab Plotly and Matplotlib visualizations."""
 
 from pulselab.plotting.distributions import (
     plot_histogram,
@@ -9,6 +9,33 @@ from pulselab.plotting.distributions import (
     plot_single_cell_calibration,
     plot_xy_fit,
 )
+from pulselab.plotting.figures import (
+    build_matplotlib_figure,
+    default_figure_spec,
+    default_panel_spec,
+    export_matplotlib_figure,
+    figure_to_base64_data_uri,
+    figure_to_bytes,
+)
+from pulselab.plotting.layers import (
+    ANNOTATION_RENDERERS,
+    PANEL_RENDERERS,
+    register_annotation_renderer,
+    register_panel_renderer,
+)
+from pulselab.plotting.layouts import (
+    FIGURE_LAYOUT_REGISTRY,
+    register_figure_layout,
+)
+from pulselab.plotting.styles import (
+    AXIS_UNIT_CONVERSIONS,
+    FIGURE_COLORMAPS,
+    FIGURE_STYLE_PRESETS,
+    get_figure_style,
+    register_axis_unit,
+    register_figure_style,
+    resolve_axis_unit,
+)
 from pulselab.plotting.waveforms import (
     plot_average_waveform,
     plot_multi_run_average_waveforms,
@@ -17,6 +44,19 @@ from pulselab.plotting.waveforms import (
 )
 
 __all__ = [
+    "ANNOTATION_RENDERERS",
+    "AXIS_UNIT_CONVERSIONS",
+    "FIGURE_COLORMAPS",
+    "FIGURE_LAYOUT_REGISTRY",
+    "FIGURE_STYLE_PRESETS",
+    "PANEL_RENDERERS",
+    "build_matplotlib_figure",
+    "default_figure_spec",
+    "default_panel_spec",
+    "export_matplotlib_figure",
+    "figure_to_base64_data_uri",
+    "figure_to_bytes",
+    "get_figure_style",
     "plot_average_waveform",
     "plot_histogram",
     "plot_metric_scatter",
@@ -28,4 +68,10 @@ __all__ = [
     "plot_single_cell_calibration",
     "plot_waveforms_overlay",
     "plot_xy_fit",
+    "register_annotation_renderer",
+    "register_axis_unit",
+    "register_figure_layout",
+    "register_figure_style",
+    "register_panel_renderer",
+    "resolve_axis_unit",
 ]

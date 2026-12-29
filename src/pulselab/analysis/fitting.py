@@ -39,6 +39,100 @@ def gaussian_plus_linear_model(
     return gaussian_model(x, amplitude, mean, sigma) + background_slope * x + background_intercept
 
 
+def gaussian_plus_exponential_model(
+    x: np.ndarray,
+    amplitude: float,
+    mean: float,
+    sigma: float,
+    bg_amplitude: float,
+    bg_rate: float,
+) -> np.ndarray:
+    """Gaussian peak on top of an exponential background: A*G(x) + B*exp(-bg_rate * x).
+
+    Using ``bg_rate`` (decay constant inverse) avoids singularities when the background is nearly flat
+    (``bg_rate -> 0``) and supports both decaying (``bg_rate > 0``) and slightly rising backgrounds.
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    exponent = np.clip(-bg_rate * x_arr, -500.0, 500.0)
+    return gaussian_model(x_arr, amplitude, mean, sigma) + bg_amplitude * np.exp(exponent)
+
+
+def evaluate_fit_background(
+    fit_result: FitResult,
+    x: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Evaluate only the background component of a peak+background ``FitResult``, or ``None`` if none."""
+    x_eval = np.asarray(fit_result.x_curve if x is None else x, dtype=np.float64)
+    params = fit_result.parameters
+    if "background_slope" in params and "background_intercept" in params:
+        return params["background_slope"] * x_eval + params["background_intercept"]
+    if "bg_amplitude" in params and "bg_rate" in params:
+        exponent = np.clip(-params["bg_rate"] * x_eval, -500.0, 500.0)
+        return params["bg_amplitude"] * np.exp(exponent)
+    return None
+
+
+def compute_peak_significance(fit_result: FitResult) -> float | None:
+    """Estimate peak signal significance (in sigma) from amplitude / amplitude uncertainty."""
+    amp = fit_result.parameters.get("amplitude")
+    amp_err = fit_result.uncertainties.get("amplitude")
+    if amp is not None and amp_err is not None and np.isfinite(amp) and np.isfinite(amp_err) and amp_err > 0:
+        return float(abs(amp) / amp_err)
+    return None
+
+
+def estimate_double_exponential_guess(
+    x: np.ndarray,
+    y: np.ndarray,
+) -> list[dict[str, float]]:
+    """Generate multi-start initial parameter candidates for ``double_exponential_decay_model``."""
+    x_arr = np.asarray(x, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=np.float64)
+    finite = np.isfinite(x_arr) & np.isfinite(y_arr)
+    x_arr, y_arr = x_arr[finite], y_arr[finite]
+    if len(x_arr) < 6:
+        return [
+            {
+                "amplitude_fast": 0.5,
+                "tau_fast": 1e-8,
+                "amplitude_slow": 0.5,
+                "tau_slow": 1e-7,
+                "offset": 0.0,
+            }
+        ]
+
+    order = np.argsort(x_arr)
+    x_s, y_s = x_arr[order], y_arr[order]
+    span = max(float(x_s[-1] - x_s[0]), 1e-12)
+    x0 = float(x_s[0])
+    tail_n = max(1, len(y_s) // 10)
+    offset0 = float(np.median(y_s[-tail_n:]))
+    y_amp = max(float(y_s[0] - offset0), float(np.max(y_s) - offset0), 1e-9)
+
+    candidates: list[dict[str, float]] = []
+    for f_fast, frac_fast, frac_slow in (
+        (0.60, 0.06, 0.35),
+        (0.45, 0.03, 0.25),
+        (0.75, 0.12, 0.55),
+        (0.30, 0.08, 0.70),
+    ):
+        tau_f = max(span * frac_fast, 1e-12)
+        tau_s = max(span * frac_slow, tau_f * 2.0)
+        # Compensate for x0 offset so A * exp(-x0 / tau) ~ f * y_amp
+        exp_f = float(np.exp(np.clip(x0 / tau_f, -50.0, 50.0)))
+        exp_s = float(np.exp(np.clip(x0 / tau_s, -50.0, 50.0)))
+        candidates.append(
+            {
+                "amplitude_fast": float(f_fast * y_amp * exp_f),
+                "tau_fast": tau_f,
+                "amplitude_slow": float((1.0 - f_fast) * y_amp * exp_s),
+                "tau_slow": tau_s,
+                "offset": offset0,
+            }
+        )
+    return candidates
+
+
 def exponential_decay_model(
     x: np.ndarray,
     amplitude: float,
@@ -347,16 +441,40 @@ def fit_average_waveform(
     | Mapping[str, tuple[float, float]] = (-np.inf, np.inf),
     parameter_names: Sequence[str] | None = None,
     model_name: str | None = None,
+    *,
+    start_after_peak_s: float | None = None,
+    start_after_peak_samples: int | None = None,
+    polarity: str = "positive",
 ) -> FitResult:
-    """Fit any arbitrary callable (e.g. exponential decay) to an AverageWaveform."""
+    """Fit any arbitrary callable (e.g. exponential decay) to an AverageWaveform.
+
+    Optionally set ``start_after_peak_s`` or ``start_after_peak_samples`` to automatically anchor
+    the start of the fit window relative to each waveform's peak (ideal for batch tail-decay fits
+    across runs with differing durations or trigger offsets).
+    """
+    t_axis = np.asarray(average_waveform.time_axis_s, dtype=np.float64)
+    y_mean = np.asarray(average_waveform.mean_voltage_v, dtype=np.float64)
     sigma = average_waveform.sem_voltage_v if use_sem_errors and np.any(average_waveform.sem_voltage_v > 0) else None
+
+    effective_range = fit_range
+    if (start_after_peak_s is not None or start_after_peak_samples is not None) and len(t_axis) > 1:
+        sig = -y_mean if polarity == "negative" else y_mean
+        peak_idx = int(np.argmax(sig))
+        if start_after_peak_samples is not None:
+            start_idx = min(len(t_axis) - 1, max(0, peak_idx + int(start_after_peak_samples)))
+            t_start = float(t_axis[start_idx])
+        else:
+            t_start = float(t_axis[peak_idx]) + float(start_after_peak_s or 0.0)
+        t_stop = float(fit_range[1]) if (fit_range is not None and fit_range[1] is not None) else float(t_axis[-1])
+        effective_range = (t_start, t_stop)
+
     return fit_function(
-        x=average_waveform.time_axis_s,
-        y=average_waveform.mean_voltage_v,
+        x=t_axis,
+        y=y_mean,
         model_fn=model_fn,
         initial_guess=initial_guess,
         sigma=sigma,
-        fit_range=fit_range,
+        fit_range=effective_range,
         bounds=bounds,
         parameter_names=parameter_names,
         model_name=model_name,
@@ -367,9 +485,10 @@ def fit_gaussian_peak(
     histogram: HistogramResult,
     fit_range: tuple[float, float] | None = None,
     with_linear_background: bool = False,
+    with_exponential_background: bool = False,
     use_poisson_errors: bool = True,
 ) -> FitResult:
-    """Fit a single Gaussian peak (optionally with linear background) with automatic initial guesses."""
+    """Fit a single Gaussian peak (optionally with linear or exponential background) with auto guesses."""
     x = histogram.bin_centers
     y = histogram.counts
     mask = np.ones_like(x, dtype=bool)
@@ -390,6 +509,37 @@ def fit_gaussian_peak(
         sigma_guess = max(float(np.sqrt(var)) * 0.5, histogram.bin_width)
     else:
         sigma_guess = max((float(x_sub[-1] - x_sub[0])) / 6.0, histogram.bin_width)
+
+    if with_exponential_background:
+        span = max(float(x_sub[-1] - x_sub[0]), histogram.bin_width)
+        y_lo = max(float(np.median(y_sub[: max(1, len(y_sub) // 6)])), 0.1)
+        y_hi = max(float(np.median(y_sub[-max(1, len(y_sub) // 6) :])), 0.1)
+        rate_guess = float(np.clip(np.log(y_lo / y_hi) / span, -5.0 / span, 10.0 / span))
+        bg_amp_guess = max(float(y_lo * np.exp(np.clip(rate_guess * float(x_sub[0]), -30.0, 30.0))), 1e-6)
+        peak_bg_est = float(bg_amp_guess * np.exp(np.clip(-rate_guess * mean_guess, -30.0, 30.0)))
+        initial_guess = {
+            "amplitude": max(amp_guess - min(peak_bg_est, 0.8 * amp_guess), 1.0),
+            "mean": mean_guess,
+            "sigma": sigma_guess,
+            "bg_amplitude": bg_amp_guess,
+            "bg_rate": rate_guess,
+        }
+        bounds = {
+            "amplitude": (0.0, np.inf),
+            "mean": (float(x_sub[0]), float(x_sub[-1])),
+            "sigma": (histogram.bin_width * 0.2, float(x_sub[-1] - x_sub[0])),
+            "bg_amplitude": (0.0, np.inf),
+            "bg_rate": (-20.0 / span, 50.0 / span),
+        }
+        return fit_histogram(
+            histogram,
+            model_fn=gaussian_plus_exponential_model,
+            initial_guess=initial_guess,
+            fit_range=fit_range,
+            use_poisson_errors=use_poisson_errors,
+            bounds=bounds,
+            model_name="gaussian_plus_exponential",
+        )
 
     if with_linear_background:
         bg_intercept_guess = float(min(y_sub[0], y_sub[-1]))

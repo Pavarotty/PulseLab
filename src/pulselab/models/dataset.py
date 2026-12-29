@@ -94,16 +94,26 @@ class WaveformDataset:
         new_voltages: np.ndarray,
         reason: str,
         time_axis_s: np.ndarray | None = None,
+        sample_interval_s: float | None = None,
+        vertical_unit: str | None = None,
     ) -> WaveformDataset:
-        """Return a new dataset with transformed voltages (and optionally cropped time axis)."""
+        """Return a new dataset with transformed voltages (and optionally updated time axis / dt / unit)."""
         updated_time = self.time_axis_s if time_axis_s is None else np.asarray(time_axis_s, dtype=np.float64)
         updated_voltages = np.asarray(new_voltages)
+        if sample_interval_s is not None:
+            dt_val = float(sample_interval_s)
+        elif time_axis_s is not None and len(updated_time) >= 2:
+            dt_val = float(np.median(np.diff(updated_time)))
+        else:
+            dt_val = self.metadata.sample_interval_s
         updated_metadata = replace(
             self.metadata,
+            sample_interval_s=dt_val,
             record_length=int(updated_voltages.shape[1]),
             num_acquisitions=int(updated_voltages.shape[0]),
             time_start_s=float(updated_time[0]),
-            time_stop_s=float(updated_time[-1] + self.metadata.sample_interval_s),
+            time_stop_s=float(updated_time[-1] + dt_val),
+            vertical_unit=vertical_unit if vertical_unit is not None else self.metadata.vertical_unit,
         )
         return replace(
             self,
@@ -215,34 +225,62 @@ def merge_datasets(
     run_name: str = "merged_run",
     *,
     active_only: bool = True,
+    resample: str = "none",
+    range_mode: str = "intersection",
+    fill_value: float = 0.0,
 ) -> WaveformDataset:
-    """Combine one or more compatible WaveformDatasets into a single WaveformDataset.
+    """Combine one or more WaveformDatasets into a single WaveformDataset.
 
-    All input datasets must share the same ``record_length`` and compatible ``time_axis_s``.
-    Passing a single dataset cleanly duplicates/renames it (applying the active mask when
-    ``active_only=True``). When ``active_only=True`` (default), only active acquisitions from
-    each dataset are kept so upstream event masks stay respected and saved ``.npz`` caches
-    remain compact.
+    By default (``resample="none"``), all input datasets must share the same ``record_length``
+    and compatible ``time_axis_s``. Set ``resample="coarsest"`` or ``resample="finest"`` to
+    explicitly resample datasets with differing sampling rates or acquisition windows onto a
+    common uniform grid (using ``range_mode="intersection"`` or ``"union"``) before merging.
     """
     ds_list = list(datasets.values()) if isinstance(datasets, RunCollection) else list(datasets)
     if not ds_list:
         raise ValueError("No datasets provided to merge_datasets.")
 
     cleaned_name = str(run_name or "").strip() or "merged_run"
+    if resample not in ("none", "coarsest", "finest"):
+        raise ValueError(f"Unknown resample mode '{resample}'. Expected 'none', 'coarsest', or 'finest'.")
+
     ref = ds_list[0]
     ref_len = ref.record_length
     ref_time = ref.time_axis_s
+    needs_resample = any(
+        ds.record_length != ref_len or not np.allclose(ref_time, ds.time_axis_s, rtol=1e-4, atol=1e-12)
+        for ds in ds_list[1:]
+    )
 
-    for ds in ds_list[1:]:
-        if ds.record_length != ref_len:
-            raise ValueError(
-                f"Cannot merge '{ds.run_name}' (record_length={ds.record_length}) with "
-                f"'{ref.run_name}' (record_length={ref_len}): record lengths must match."
+    resampled_note = ""
+    if needs_resample:
+        if resample == "none":
+            for ds in ds_list[1:]:
+                if ds.record_length != ref_len:
+                    raise ValueError(
+                        f"Cannot merge '{ds.run_name}' (record_length={ds.record_length}) with "
+                        f"'{ref.run_name}' (record_length={ref_len}): record lengths must match. "
+                        "Use resample='coarsest'/'finest' or standardize_run_grid first."
+                    )
+                if not np.allclose(ref_time, ds.time_axis_s, rtol=1e-4, atol=1e-12):
+                    raise ValueError(
+                        f"Cannot merge '{ds.run_name}' with '{ref.run_name}': time axes are not compatible. "
+                        "Use resample='coarsest'/'finest' or standardize_run_grid first."
+                    )
+        else:
+            from pulselab.processing.resampling import build_common_time_axis, normalize_vertical_scale, resample_dataset
+
+            ds_list = [normalize_vertical_scale(ds, normalize_unit_to_volts=True) for ds in ds_list]
+            common_t, common_dt = build_common_time_axis(
+                ds_list,
+                dt_mode=resample,  # type: ignore[arg-type]
+                range_mode=range_mode,  # type: ignore[arg-type]
             )
-        if not np.allclose(ref_time, ds.time_axis_s, rtol=1e-4, atol=1e-12):
-            raise ValueError(
-                f"Cannot merge '{ds.run_name}' with '{ref.run_name}': time axes are not compatible."
-            )
+            ds_list = [resample_dataset(ds, common_t, fill_value=fill_value) for ds in ds_list]
+            ref = ds_list[0]
+            ref_len = ref.record_length
+            ref_time = ref.time_axis_s
+            resampled_note = f", resample={resample} (dt={common_dt:.4g}s, range={range_mode})"
 
     if active_only:
         chunks = [ds.active_voltages for ds in ds_list]
@@ -290,5 +328,5 @@ def merge_datasets(
         source_paths=tuple(seen_paths),
         active_mask=merged_mask,
         tags=merged_tags,
-        processing_history=(f"merge_datasets([{src_labels}], active_only={active_only})",),
+        processing_history=(f"merge_datasets([{src_labels}], active_only={active_only}{resampled_note})",),
     )

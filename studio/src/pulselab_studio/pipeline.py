@@ -1079,6 +1079,7 @@ FIT_MODEL_OPTIONS: list[dict[str, str]] = [
     {"value": "linear", "label": "Linear (slope·x + intercept)"},
     {"value": "gaussian", "label": "Gaussian peak"},
     {"value": "gaussian_linear", "label": "Gaussian + linear background"},
+    {"value": "gaussian_exp", "label": "Gaussian + exponential background"},
     {"value": "multi_gaussian", "label": "Multi-Gaussian peaks"},
     {"value": "exponential", "label": "Exponential decay (A·e^(-x/τ) + offset)"},
     {"value": "double_exponential", "label": "Double exponential decay (fast + slow)"},
@@ -1159,6 +1160,37 @@ def _auto_guess_and_bounds(
             },
             ("amplitude", "mean", "sigma", "background_slope", "background_intercept"),
             "gaussian_plus_linear",
+        )
+
+    if model_choice == "gaussian_exp":
+        y_lo = max(float(np.median(ys[: max(1, len(ys) // 6)])), 0.1)
+        y_hi = max(float(np.median(ys[-max(1, len(ys) // 6) :])), 0.1)
+        rate_g = float(np.clip(math.log(y_lo / y_hi) / span, -5.0 / span, 10.0 / span))
+        bg_amp_g = max(float(y_lo * math.exp(float(np.clip(rate_g * xs[0], -30.0, 30.0)))), 1e-6)
+        bg_est = bg_amp_g * np.exp(np.clip(-rate_g * xs, -30.0, 30.0))
+        resid = ys - bg_est
+        peak_idx = int(np.argmax(resid))
+        amp_g = float(max(resid[peak_idx], abs(float(np.max(ys) - np.min(ys))) * 0.25, 1e-12))
+        mean_g = float(xs[peak_idx])
+        sigma_g = max(span / 8.0, dx_med)
+        return (
+            pl.gaussian_plus_exponential_model,
+            {
+                "amplitude": amp_g,
+                "mean": mean_g,
+                "sigma": sigma_g,
+                "bg_amplitude": bg_amp_g,
+                "bg_rate": rate_g,
+            },
+            {
+                "amplitude": (0.0, np.inf),
+                "mean": (x_min, x_max),
+                "sigma": (dx_med * 0.1, span * 2.0),
+                "bg_amplitude": (0.0, np.inf),
+                "bg_rate": (-20.0 / span, 50.0 / span),
+            },
+            ("amplitude", "mean", "sigma", "bg_amplitude", "bg_rate"),
+            "gaussian_plus_exponential",
         )
 
     if model_choice == "multi_gaussian":
@@ -1299,6 +1331,10 @@ def _fit_1d_arrays(
             return pl.fit_gaussian_peak(
                 histogram, fit_range=fit_range, with_linear_background=True, use_poisson_errors=use_errors
             )
+        if model_choice == "gaussian_exp":
+            return pl.fit_gaussian_peak(
+                histogram, fit_range=fit_range, with_exponential_background=True, use_poisson_errors=use_errors
+            )
         if model_choice == "multi_gaussian":
             return pl.fit_multi_gaussian_peaks(
                 histogram,
@@ -1341,12 +1377,43 @@ def _fit_1d_arrays(
             parameter_names=pnames,
             model_name=mname,
         )
+
+    eff_sigma = sigma if (use_errors and sigma is not None and np.any(np.isfinite(sigma) & (sigma > 0))) else None
+    if model_choice == "double_exponential" and auto_guess and bool(p.get("multi_start", True)) and not guess_txt.strip():
+        candidates = [p0, *pl.estimate_double_exponential_guess(x_arr[m], y_arr[m])]
+        best_res: pl.FitResult | None = None
+        best_score = float("inf")
+        last_exc: Exception | None = None
+        for cand in candidates:
+            try:
+                cand_res = pl.fit_function(
+                    x=x_arr,
+                    y=y_arr,
+                    model_fn=model_fn,
+                    initial_guess=cand,
+                    sigma=eff_sigma,
+                    fit_range=fit_range,
+                    bounds=bnds if bnds else (-np.inf, np.inf),
+                    parameter_names=pnames,
+                    model_name=mname,
+                )
+                score = cand_res.chi2 if (cand_res.chi2 is not None and math.isfinite(cand_res.chi2)) else float(np.sum(cand_res.residuals**2))
+                if score < best_score:
+                    best_score = score
+                    best_res = cand_res
+            except Exception as exc:
+                last_exc = exc
+        if best_res is not None:
+            return best_res
+        if last_exc is not None:
+            raise last_exc
+
     return pl.fit_function(
         x=x_arr,
         y=y_arr,
         model_fn=model_fn,
         initial_guess=p0,
-        sigma=sigma if (use_errors and sigma is not None and np.any(np.isfinite(sigma) & (sigma > 0))) else None,
+        sigma=eff_sigma,
         fit_range=fit_range,
         bounds=bnds if bnds else (-np.inf, np.inf),
         parameter_names=pnames,
@@ -2495,6 +2562,15 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     continue
 
                 res, out_df, summary, op_desc = _execute_output_block(session, tab, blk, src_vars)
+                if bool(p.get("paper_mode_enabled", False)) and isinstance(p.get("paper_spec"), dict) and p["paper_spec"]:
+                    from pulselab_studio.figure_studio import render_figure_studio_preview
+
+                    uri, p_err = render_figure_studio_preview(session, tab, blk, src_vars, dpi=140)
+                    if uri is not None:
+                        res.paper_preview_uri = uri
+                        summary = f"Figure Studio · {summary}"
+                    elif p_err:
+                        res.warnings = [*res.warnings, f"Figure Studio preview: {p_err}"]
                 blk.last_summary = summary
                 blk.last_operation_desc = op_desc
                 produced_var = (
@@ -2524,16 +2600,27 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 bl_blk_ref = tab.find_first_block("baseline_subtraction")
                 extra_dep = (
                     in_var.kind,
-                    (bl_blk_ref.params.get("window_start_ns"), bl_blk_ref.params.get("window_end_ns"))
+                    (
+                        bl_blk_ref.params.get("window_mode", "time"),
+                        bl_blk_ref.params.get("fraction", 0.05),
+                        bl_blk_ref.params.get("window_start_ns"),
+                        bl_blk_ref.params.get("window_end_ns"),
+                    )
                     if bl_blk_ref
                     else None,
                 )
             elif btype == "split_runs":
                 extra_dep = (in_var.kind, blk.output_var)
             elif btype == "merge_runs":
-                extra_dep = (session.processed_dir if p.get("save_npz") else "", blk.output_var)
+                extra_dep = (in_var.kind, session.processed_dir if p.get("save_npz") else "", blk.output_var)
             elif btype == "visual_cut":
-                extra_dep = (latest_runs_ver if in_var.kind == "features" else 0, in_var.kind)
+                ref_fit_name = str(p.get("ref_fit_var") or "").strip()
+                ref_fit_obj = (tab.variables.get(ref_fit_name) or session.shared_artifacts.get(ref_fit_name)) if ref_fit_name else None
+                extra_dep = (
+                    latest_runs_ver if in_var.kind == "features" else 0,
+                    in_var.kind,
+                    ref_fit_obj.version_id if ref_fit_obj is not None else 0,
+                )
             elif btype == "waveform_view":
                 adj_blk = _find_adjacent_selected_range_block(tab, blk_idx)
                 adj_dep: Any = None
@@ -2567,7 +2654,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
             elif btype == "light_yield":
                 cname_ref = str(p.get("calib_name") or "").strip()
                 cvar_ref = _lookup_calibration_var(session, tab, cname_ref)
-                extra_dep = cvar_ref.version_id
+                extra_dep = (cvar_ref.version_id, in_var.kind, session.meta_version)
 
             compute_key = (
                 btype,
@@ -2626,27 +2713,72 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
 
             # ---------------- Processing Blocks ----------------
             if btype == "baseline_subtraction":
+                wmode = str(p.get("window_mode") or "time")
                 s_ns, e_ns = float(p.get("window_start_ns", -140.0)), float(p.get("window_end_ns", -20.0))
+                frac = max(0.005, min(0.5, float(p.get("fraction") or 0.05)))
                 method = p.get("method") or "median"
-                out_runs = scoped_val.apply(
-                    pl.subtract_baseline, window_start_s=_ns_to_s(s_ns), window_end_s=_ns_to_s(e_ns), method=method
-                )
-                offsets = [
-                    float(np.mean(scoped_val[rn].voltages[:, 0] - out_runs[rn].voltages[:, 0], dtype=np.float64))
-                    for rn in out_runs.names
-                    if out_runs[rn].record_length > 0
-                ]
+                clamp_ax = bool(p.get("clamp_to_axis", False))
+                anom_thr_mv = float(p.get("anomaly_threshold_mv") if p.get("anomaly_threshold_mv") is not None else 5.0)
+
+                out_runs = pl.RunCollection()
+                offsets: list[float] = []
+                anom_fracs: dict[str, float] = {}
+                for rn, ds in scoped_val.items():
+                    bl_vals, _ = pl.estimate_baseline(
+                        ds,
+                        window_start_s=_ns_to_s(s_ns),
+                        window_end_s=_ns_to_s(e_ns),
+                        method=method,
+                        window_mode=wmode,  # type: ignore[arg-type]
+                        fraction=frac,
+                        clamp_to_axis=clamp_ax,
+                    )
+                    if anom_thr_mv > 0:
+                        anom_mask, _ = pl.detect_anomalous_baselines(bl_vals, threshold_v=anom_thr_mv * 1e-3, polarity="positive")
+                        anom_fracs[rn] = float(np.mean(anom_mask)) if len(anom_mask) else 0.0
+                    sub_ds = pl.subtract_baseline(
+                        ds,
+                        window_start_s=_ns_to_s(s_ns),
+                        window_end_s=_ns_to_s(e_ns),
+                        method=method,
+                        window_mode=wmode,  # type: ignore[arg-type]
+                        fraction=frac,
+                        clamp_to_axis=clamp_ax,
+                    )
+                    out_runs.add(sub_ds, name=rn)
+                    if sub_ds.record_length > 0:
+                        offsets.append(float(np.mean(bl_vals, dtype=np.float64)))
+
                 latest_runs = out_runs
                 mean_off_mv = float(np.mean(offsets)) * 1e3 if offsets else 0.0
-                blk.last_summary = f"{method} [{s_ns:.1f}, {e_ns:.1f}] ns"
+                win_desc = f"first {frac * 100:.1f}% of record" if wmode == "fraction" else f"[{s_ns:.1f}, {e_ns:.1f}] ns"
+                anom_note = ""
+                bl_warnings: list[str] = []
+                if anom_fracs:
+                    avg_anom = 100.0 * float(np.mean(list(anom_fracs.values())))
+                    worst_rn = max(anom_fracs, key=lambda k: anom_fracs[k])
+                    worst_pct = 100.0 * anom_fracs[worst_rn]
+                    anom_note = f" | anomalous BL (>{anom_thr_mv:g} mV): {avg_anom:.1f}%"
+                    high_runs = [f"{k} ({v * 100:.1f}%)" for k, v in anom_fracs.items() if v > 0.05]
+                    if high_runs:
+                        anom_note += f" (max {worst_pct:.1f}% on {worst_rn})"
+                        bl_warnings.append(
+                            f"Elevated baseline pile-up (>{anom_thr_mv:g} mV above 5th pct): "
+                            + ", ".join(high_runs[:4])
+                            + (f" +{len(high_runs) - 4} more" if len(high_runs) > 4 else "")
+                        )
+                blk.last_summary = f"{method} · {win_desc}"
                 blk.last_operation_desc = (
-                    f"[{scope_label}] Subtracted per-event {method} baseline in [{s_ns:.1f}, {e_ns:.1f}] ns "
-                    f"(avg offset removed: {mean_off_mv:+.3g} mV)."
+                    f"[{scope_label}] Subtracted per-event {method} baseline ({win_desc}, "
+                    f"avg offset removed: {mean_off_mv:+.3g} mV{anom_note})."
                 )
                 produced_var = _store_var(session, tab, blk, "runs", out_runs)
                 latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
                 tab.block_results[blk.block_id] = BlockExecutionResult(
-                    picker_figure=picker_fig, picker_shape_bindings=picker_bindings, metadata={"input_kind": "runs"}
+                    picker_figure=picker_fig,
+                    picker_shape_bindings=picker_bindings,
+                    warnings=bl_warnings,
+                    metadata={"input_kind": "runs", "anomalous_baseline_frac": anom_fracs},
                 )
 
             elif btype == "invert_polarity":
@@ -2682,27 +2814,86 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 method = p.get("method") or "leading_edge"
                 frac = float(p.get("threshold_fraction") or 0.5)
                 pol = p.get("polarity") or "positive"
+                set_t0 = bool(p.get("set_zero_at_crossing", False))
+                sub_int = bool(p.get("subsample_interpolation", False))
+                pre_frac = float(p.get("pre_trigger_fraction") or 0.10)
                 out_runs = scoped_val.apply(
-                    pl.align_waveforms, method=method, threshold_fraction=frac, polarity=pol
+                    pl.align_waveforms,
+                    method=method,
+                    threshold_fraction=frac,
+                    polarity=pol,
+                    set_zero_at_crossing=set_t0,
+                    subsample_interpolation=sub_int,
+                    pre_trigger_fraction=pre_frac,
                 )
                 latest_runs = out_runs
-                blk.last_summary = f"Aligned ({method})"
-                blk.last_operation_desc = f"[{scope_label}] Shifted waveforms to common {method} reference (frac={frac:.2f}, polarity={pol})."
+                t0_tag = " · t=0 at crossing" if set_t0 else (" · sub-sample" if sub_int else "")
+                blk.last_summary = f"Aligned ({method}{t0_tag})"
+                blk.last_operation_desc = (
+                    f"[{scope_label}] Shifted waveforms to common {method} reference "
+                    f"(frac={frac:.2f}, polarity={pol}{t0_tag})."
+                )
                 produced_var = _store_var(session, tab, blk, "runs", out_runs)
                 latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
 
             elif btype == "crop_time_window":
                 s_ns, e_ns = float(p.get("start_ns", -100.0)), float(p.get("end_ns", 220.0))
-                out_runs = scoped_val.apply(pl.crop_time_window, start_s=_ns_to_s(s_ns), end_s=_ns_to_s(e_ns))
+                clamp_ax = bool(p.get("clamp_to_axis", False))
+                out_runs = scoped_val.apply(
+                    pl.crop_time_window, start_s=_ns_to_s(s_ns), end_s=_ns_to_s(e_ns), clamp_to_axis=clamp_ax
+                )
                 latest_runs = out_runs
                 rec_len = next(iter(out_runs.values())).record_length
                 blk.last_summary = f"[{s_ns:.1f}, {e_ns:.1f}] ns ({rec_len} pts)"
-                blk.last_operation_desc = f"[{scope_label}] Cropped time axis to [{s_ns:.1f}, {e_ns:.1f}] ns ({rec_len} samples/waveform)."
+                blk.last_operation_desc = (
+                    f"[{scope_label}] Cropped time axis to [{s_ns:.1f}, {e_ns:.1f}] ns ({rec_len} samples/waveform"
+                    + (", clamped per run" if clamp_ax else "")
+                    + ")."
+                )
                 produced_var = _store_var(session, tab, blk, "runs", out_runs)
                 latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
                 tab.block_results[blk.block_id] = BlockExecutionResult(
                     picker_figure=picker_fig, picker_shape_bindings=picker_bindings, metadata={"input_kind": "runs"}
                 )
+
+            elif btype == "resample_grid":
+                dt_mode = str(p.get("dt_mode") or "coarsest")
+                target_dt_ns = _opt_float(p.get("target_dt_ns"))
+                range_mode = str(p.get("range_mode") or "intersection")
+                r_start_ns = _opt_float(p.get("range_start_ns"))
+                r_end_ns = _opt_float(p.get("range_end_ns"))
+                fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+                norm_units = bool(p.get("normalize_units", True))
+                scale_fac = float(p.get("scale_factor") if p.get("scale_factor") not in (None, "") else 1.0)
+                t_rng_s = (
+                    (_ns_to_s(r_start_ns), _ns_to_s(r_end_ns))
+                    if (range_mode == "explicit" and (r_start_ns is not None or r_end_ns is not None))
+                    else None
+                )
+                out_runs = pl.standardize_run_grid(
+                    scoped_val,
+                    dt_mode=dt_mode,  # type: ignore[arg-type]
+                    target_dt_s=_ns_to_s(target_dt_ns) if (dt_mode == "explicit" and target_dt_ns) else None,
+                    range_mode=range_mode,  # type: ignore[arg-type]
+                    time_range_s=t_rng_s,
+                    fill_value=fill_val,
+                    normalize_units=norm_units,
+                    scale_factor=scale_fac,
+                )
+                latest_runs = out_runs
+                sample_ds = next(iter(out_runs.values()))
+                out_dt_ns = sample_ds.metadata.sample_interval_s * 1e9
+                t0_ns = float(sample_ds.time_axis_s[0] * 1e9)
+                t1_ns = float(sample_ds.time_axis_s[-1] * 1e9)
+                scale_txt = f", scale ×{scale_fac:g}" if not math.isclose(scale_fac, 1.0) else ""
+                blk.last_summary = f"dt={out_dt_ns:.3g} ns · [{t0_ns:.0f}, {t1_ns:.0f}] ns ({sample_ds.record_length} pts)"
+                blk.last_operation_desc = (
+                    f"[{scope_label}] Standardized {len(out_runs)} run(s) onto common grid: "
+                    f"dt={out_dt_ns:.4g} ns ({dt_mode}), window=[{t0_ns:.1f}, {t1_ns:.1f}] ns ({range_mode}), "
+                    f"{sample_ds.record_length} pts, fill={fill_val:g} V{scale_txt}."
+                )
+                produced_var = _store_var(session, tab, blk, "runs", out_runs)
+                latest_runs_ver = produced_var.version_id if produced_var else latest_runs_ver
 
             # ---------------- Features & Transforms ----------------
             elif btype == "compute_average_waveform":
@@ -2719,12 +2910,20 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 produced_var = _store_var(session, tab, blk, "average_waveforms", avgs)
 
             elif btype == "extract_features":
+                gmode = str(p.get("gate_mode") or "window")
                 ps, pe = float(p.get("peak_start_ns", -10.0)), float(p.get("peak_end_ns", 80.0))
                 gs, ge = float(p.get("gate_start_ns", -10.0)), float(p.get("gate_end_ns", 200.0))
+                clamp_win = bool(p.get("clamp_windows", True))
+                inc_bl_dev = bool(p.get("include_baseline_deviation", False))
+                peak_win_arg = None if gmode == "full_record" else (_ns_to_s(ps), _ns_to_s(pe))
+                gate_win_arg = None if gmode == "full_record" else (_ns_to_s(gs), _ns_to_s(ge))
+
                 bl_blk = tab.find_first_block("baseline_subtraction")
+                bl_is_frac = bool(bl_blk and bl_blk.params.get("window_mode") == "fraction")
+                bl_frac = float(bl_blk.params.get("fraction") or 0.05) if bl_is_frac else None
                 bl_win = (
                     (_ns_to_s(bl_blk.params.get("window_start_ns")), _ns_to_s(bl_blk.params.get("window_end_ns")))
-                    if bl_blk
+                    if (bl_blk and not bl_is_frac)
                     else None
                 )
                 if in_var.kind == "runs":
@@ -2740,19 +2939,28 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     out_feats = pl.extract_features_for_runs(
                         scoped_val,
                         baseline_window_s=eff_bl_win,
-                        peak_window_s=(_ns_to_s(ps), _ns_to_s(pe)),
-                        integration_gate_s=(_ns_to_s(gs), _ns_to_s(ge)),
+                        baseline_fraction=bl_frac,
+                        peak_window_s=peak_win_arg,
+                        integration_gate_s=gate_win_arg,
                         polarity=p.get("polarity") or "positive",
                         integration_method=p.get("integration_method") or "trapezoid",
                         impedance_ohm=_opt_float(p.get("impedance_ohm")),
                         include_timing=bool(p.get("include_timing", False)),
+                        clamp_windows=clamp_win,
+                        include_baseline_deviation=inc_bl_dev,
                     )
                     latest_features = out_feats
                     first_cols = next(iter(out_feats.values())).feature_columns
-                    blk.last_summary = f"Gate [{gs:.1f}, {ge:.1f}] ns ({len(first_cols)} cols)"
+                    gate_txt = "Full Record" if gmode == "full_record" else f"[{gs:.1f}, {ge:.1f}] ns"
+                    blk.last_summary = f"Gate {gate_txt} ({len(first_cols)} cols)"
                     blk.last_operation_desc = (
                         f"[{scope_label}] Extracted {', '.join(first_cols[:5])}{'…' if len(first_cols) > 5 else ''} "
-                        f"using peak [{ps:.1f}, {pe:.1f}] ns and gate [{gs:.1f}, {ge:.1f}] ns."
+                        + (
+                            "across each run's full record."
+                            if gmode == "full_record"
+                            else f"using peak [{ps:.1f}, {pe:.1f}] ns and gate [{gs:.1f}, {ge:.1f}] ns"
+                            + (" (clamped to axis)." if clamp_win else ".")
+                        )
                     )
                     produced_var = _store_var(session, tab, blk, "features", out_feats)
                     tab.block_results[blk.block_id] = BlockExecutionResult(
@@ -2762,8 +2970,8 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     df_avg = pl.extract_average_waveform_features(
                         scoped_val,
                         baseline_window_s=bl_win,
-                        peak_window_s=(_ns_to_s(ps), _ns_to_s(pe)),
-                        integration_gate_s=(_ns_to_s(gs), _ns_to_s(ge)),
+                        peak_window_s=peak_win_arg,
+                        integration_gate_s=gate_win_arg,
                         polarity=p.get("polarity") or "positive",
                         integration_method=p.get("integration_method") or "trapezoid",
                         impedance_ohm=_opt_float(p.get("impedance_ohm")) or 50.0,
@@ -2913,28 +3121,112 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 )
 
             elif btype == "merge_runs":
-                in_runs_m: pl.RunCollection = scoped_val
-                all_in_names = list(in_runs_m.names)
-                chosen_src = [rn for rn in (p.get("source_runs") or []) if rn in in_runs_m]
+                in_col_m = scoped_val
+                is_feat_merge = in_var.kind == "features"
+                all_in_names = list(in_col_m.names)
+                chosen_src = [rn for rn in (p.get("source_runs") or []) if rn in in_col_m]
                 if len(chosen_src) == 0:
-                    produced_var = _store_var(session, tab, blk, "runs", in_runs_m)
+                    produced_var = _store_var(session, tab, blk, in_var.kind, in_col_m)
                     if produced_var is not None:
-                        latest_runs = in_runs_m
-                        latest_runs_ver = produced_var.version_id
+                        if is_feat_merge:
+                            latest_features = in_col_m
+                        else:
+                            latest_runs = in_col_m
+                            latest_runs_ver = produced_var.version_id
                     blk.last_summary = "No runs selected"
                     blk.last_operation_desc = "Select runs in Settings → Runs to merge, then click Apply Settings."
                     tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(all_in_names) == 1 else "BATCH", all_in_names)
-                    tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": "runs", "source_runs": []})
+                    tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": in_var.kind, "source_runs": []})
+                elif is_feat_merge:
+                    merged_name = str(p.get("merged_run_name") or "").strip() or "merged_features"
+                    replace_orig = bool(p.get("replace_originals", False))
+                    emit_standalone = bool(p.get("emit_standalone_var", False))
+                    merged_ft = pl.merge_features(
+                        [in_col_m[rn] for rn in chosen_src],
+                        run_name=merged_name,
+                        active_only=True,
+                    )
+                    src_set = set(chosen_src)
+                    out_fc_m = pl.FeatureCollection()
+                    inserted_merged = False
+                    for rn, ft in in_col_m.items():
+                        if replace_orig and rn in src_set:
+                            if not inserted_merged:
+                                out_fc_m.add(merged_ft, name=merged_name)
+                                inserted_merged = True
+                            continue
+                        if rn == merged_name:
+                            continue
+                        out_fc_m.add(ft, name=rn)
+                    if not inserted_merged:
+                        out_fc_m.add(merged_ft, name=merged_name)
+                    session.ensure_derived_run_metadata(merged_name, chosen_src)
+                    produced_var = _store_var(session, tab, blk, "features", out_fc_m)
+                    latest_features = out_fc_m
+
+                    standalone_note = ""
+                    standalone_vname = ""
+                    if emit_standalone:
+                        raw_sv = str(p.get("standalone_var") or "").strip()
+                        standalone_vname = (
+                            slugify_identifier(raw_sv, default="")
+                            if raw_sv
+                            else slugify_identifier(merged_name, default="merged_features")
+                        )
+                        if standalone_vname == blk.output_var:
+                            standalone_vname = f"{standalone_vname}_single"
+                        solo_fc = pl.FeatureCollection({merged_name: merged_ft})
+                        ev = build_tab_variable(
+                            name=standalone_vname,
+                            kind="features",
+                            value=solo_fc,
+                            producer_tab_id=tab_id,
+                            producer_block_id=blk.block_id,
+                            pinned=blk.pin_output,
+                            version_id=session.next_var_version(),
+                        )
+                        tab.variables[standalone_vname] = ev
+                        if blk.pin_output:
+                            session.shared_artifacts[standalone_vname] = ev
+                        extra_vars.append(ev)
+                        standalone_note = f" | exported var `{standalone_vname}`"
+
+                    rep_txt = "replaced originals" if replace_orig else "added to collection"
+                    blk.last_summary = f"Pooled {len(chosen_src)} feature tables → '{merged_name}' ({merged_ft.num_rows:,} events)"
+                    blk.last_operation_desc = (
+                        f"Merged {len(chosen_src)} feature tables ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
+                        f"→ '{merged_name}' ({merged_ft.num_rows:,} events, {rep_txt}; "
+                        f"collection now has {len(out_fc_m)} run(s)){standalone_note}."
+                    )
+                    tab.resolved_scopes[blk.block_id] = (
+                        "SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"),
+                        out_fc_m.names,
+                    )
+                    tab.block_results[blk.block_id] = BlockExecutionResult(
+                        metadata={
+                            "input_kind": "features",
+                            "merged_run_name": merged_name,
+                            "source_runs": chosen_src,
+                            "standalone_var": standalone_vname,
+                        }
+                    )
                 else:
+                    in_runs_m: pl.RunCollection = in_col_m
                     merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
                     replace_orig = bool(p.get("replace_originals", False))
                     save_npz = bool(p.get("save_npz", False))
                     emit_standalone = bool(p.get("emit_standalone_var", False))
+                    resamp_mode = str(p.get("resample_mode") or "none")
+                    rng_mode = str(p.get("range_mode") or "intersection")
+                    fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
 
                     merged_ds = pl.merge_datasets(
                         [in_runs_m[rn] for rn in chosen_src],
                         run_name=merged_name,
                         active_only=True,
+                        resample=resamp_mode,
+                        range_mode=rng_mode,
+                        fill_value=fill_val,
                     )
                     src_set = set(chosen_src)
                     out_runs_m = pl.RunCollection()
@@ -3080,6 +3372,11 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 elif in_var.kind == "features":
                     in_feats: pl.FeatureCollection = scoped_val
                     faxes = resolve_visual_cut_axes(p.get("feature_axes"), p.get("cut_mode"))
+                    rel_mode = str(p.get("relative_mode") or "absolute")
+                    ref_fit_name = str(p.get("ref_fit_var") or "").strip()
+                    ref_param = str(p.get("ref_param") or "mean")
+                    rel_lo = _opt_float(p.get("rel_lo"))
+                    rel_hi = _opt_float(p.get("rel_hi"))
                     xc = p.get("x_column") or "area_vs"
                     yc = p.get("y_column") or "peak_amplitude_v"
                     x_min = _opt_float(p.get("x_min")) if p.get("use_x_min", False) else None
@@ -3087,6 +3384,14 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     y_min = _opt_float(p.get("y_min")) if p.get("use_y_min", False) else None
                     y_max = _opt_float(p.get("y_max")) if p.get("use_y_max", False) else None
                     sync_runs = bool(p.get("sync_masked_runs", True))
+
+                    ref_fit_var = (
+                        (tab.variables.get(ref_fit_name) or session.shared_artifacts.get(ref_fit_name))
+                        if (rel_mode in ("fit_multiplier", "fit_sigma") and ref_fit_name)
+                        else None
+                    )
+                    if rel_mode in ("fit_multiplier", "fit_sigma") and ref_fit_var is None:
+                        raise ValueError("Select a Reference Fit variable (Fit / FitCollection) for Fit-Guided Relative Cut.")
 
                     out_feats = pl.FeatureCollection()
                     synced_runs = pl.RunCollection() if (sync_runs and len(latest_runs) > 0) else None
@@ -3096,7 +3401,40 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     for rn, feat in in_feats.items():
                         total += feat.num_rows
                         raw_in_mask: np.ndarray | None = None
-                        if faxes == "2d_box" and any(v is not None for v in (x_min, x_max, y_min, y_max)):
+                        if rel_mode in ("fit_multiplier", "fit_sigma") and ref_fit_var is not None:
+                            fr_ref: pl.FitResult | None = None
+                            if ref_fit_var.kind == "fit":
+                                fr_ref = ref_fit_var.value
+                            elif ref_fit_var.kind == "fit_collection":
+                                fr_ref = ref_fit_var.value.get(rn)
+                            if fr_ref is None or ref_param not in fr_ref.parameters:
+                                dropped_runs.append(rn)
+                                continue
+                            any_bound = True
+                            ref_val = float(fr_ref.parameters[ref_param])
+                            if rel_mode == "fit_sigma":
+                                sig_val = float(fr_ref.parameters.get("sigma", 0.0))
+                                if sig_val <= 0:
+                                    raise ValueError(f"Reference fit for '{rn}' has no positive 'sigma' parameter.")
+                                raw_in_mask = pl.filter_by_relative_reference(
+                                    feat,
+                                    column_name=xc,
+                                    reference_value=ref_val,
+                                    sigma_value=sig_val,
+                                    low_sigma=rel_lo if rel_lo is not None else 1.0,
+                                    high_sigma=rel_hi if rel_hi is not None else 1.0,
+                                    invert=False,
+                                )
+                            else:
+                                raw_in_mask = pl.filter_by_relative_reference(
+                                    feat,
+                                    column_name=xc,
+                                    reference_value=ref_val,
+                                    low_factor=rel_lo,
+                                    high_factor=rel_hi,
+                                    invert=False,
+                                )
+                        elif faxes == "2d_box" and any(v is not None for v in (x_min, x_max, y_min, y_max)):
                             any_bound = True
                             raw_in_mask = pl.filter_by_2d_box(
                                 feat, x_column=xc, y_column=yc, x_range=(x_min, x_max), y_range=(y_min, y_max), invert=False
@@ -3158,12 +3496,27 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                             f"[{scope_label}] Enable thresholds in Settings or open 'Pick Cut Visually', then click Apply."
                         )
                     else:
-                        axes_txt = f"{xc} × {yc}" if faxes == "2d_box" else (yc if faxes == "1d_y" else xc)
-                        blk.last_summary = f"{mode_lbl} ({action_word}): {kept}/{total} ({pct:.1f}%)"
-                        blk.last_operation_desc = (
-                            f"[{scope_label}] {action_word} · {mode_lbl} ({faxes.upper()}) on {axes_txt} → "
-                            f"kept {kept}/{total} ({pct:.1f}%) across {len(out_feats)} run(s){drop_note}."
-                        )
+                        if rel_mode == "fit_multiplier":
+                            rel_txt = f"[{rel_lo}, {rel_hi}] × {ref_fit_name}.{ref_param}"
+                            blk.last_summary = f"Fit-Guided ({action_word}): {kept}/{total} ({pct:.1f}%)"
+                            blk.last_operation_desc = (
+                                f"[{scope_label}] {action_word} · Fit-Guided ({rel_txt}) on {xc} → "
+                                f"kept {kept}/{total} ({pct:.1f}%) across {len(out_feats)} run(s){drop_note}."
+                            )
+                        elif rel_mode == "fit_sigma":
+                            rel_txt = f"{ref_fit_name}.{ref_param} [-{rel_lo}σ, +{rel_hi}σ]"
+                            blk.last_summary = f"Fit-Sigma ({action_word}): {kept}/{total} ({pct:.1f}%)"
+                            blk.last_operation_desc = (
+                                f"[{scope_label}] {action_word} · Fit-Sigma ({rel_txt}) on {xc} → "
+                                f"kept {kept}/{total} ({pct:.1f}%) across {len(out_feats)} run(s){drop_note}."
+                            )
+                        else:
+                            axes_txt = f"{xc} × {yc}" if faxes == "2d_box" else (yc if faxes == "1d_y" else xc)
+                            blk.last_summary = f"{mode_lbl} ({action_word}): {kept}/{total} ({pct:.1f}%)"
+                            blk.last_operation_desc = (
+                                f"[{scope_label}] {action_word} · {mode_lbl} ({faxes.upper()}) on {axes_txt} → "
+                                f"kept {kept}/{total} ({pct:.1f}%) across {len(out_feats)} run(s){drop_note}."
+                            )
                     produced_var = _store_var(session, tab, blk, "features", out_feats)
                     if synced_runs is not None and len(synced_runs) > 0 and blk.output_var:
                         runs_vname = f"{blk.output_var}_runs"
@@ -3302,13 +3655,28 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         fig = pl.plot_persistence_map(ds, time_unit=t_unit)
                         blk.last_summary = f"Persistence ({rn})"
                     else:
+                        max_tr = max(1, int(p.get("max_traces") or 25))
                         fig = pl.plot_waveforms_overlay(
                             ds,
-                            max_traces=max(1, int(p.get("max_traces") or 25)),
+                            max_traces=max_tr,
                             time_unit=t_unit,
                             show_legend=None,
                         )
-                        blk.last_summary = f"Overlay ({rn}, {min(int(p.get('max_traces') or 25), ds.num_active_acquisitions)} traces)"
+                        anom_tag = ""
+                        if bool(p.get("highlight_anomalous_baseline", False)) and ds.num_active_acquisitions > 1:
+                            thr_mv = float(p.get("anomaly_threshold_mv") if p.get("anomaly_threshold_mv") not in (None, "") else 5.0)
+                            if thr_mv > 0.0:
+                                bl_vals, _ = pl.estimate_baseline(ds, window_mode="fraction", fraction=0.05)
+                                anom_mask, _ = pl.detect_anomalous_baselines(bl_vals, threshold_v=thr_mv * 1e-3, polarity="positive")
+                            else:
+                                anom_mask = np.zeros(ds.num_acquisitions, dtype=bool)
+                            act_idx = ds.active_indices[: len(fig.data)]
+                            for tr_i, acq_i in enumerate(act_idx):
+                                if acq_i < len(anom_mask) and bool(anom_mask[acq_i]):
+                                    fig.data[tr_i].line.dash = "dash"
+                            anom_pct = 100.0 * float(np.mean(anom_mask[ds.active_indices]))
+                            anom_tag = f" · {anom_pct:.1f}% anomalous BL dashed"
+                        blk.last_summary = f"Overlay ({rn}, {min(max_tr, ds.num_active_acquisitions)} traces{anom_tag})"
 
                     adj_blk = _find_adjacent_selected_range_block(tab, blk_idx)
                     if adj_blk is not None and vmode != "persistence":
@@ -3547,10 +3915,23 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                         h0 = hists_map[rn0]
                         bw0 = float(h0.bin_edges[1] - h0.bin_edges[0]) if len(h0.bin_edges) >= 2 else 1.0
                         fig = pl.plot_histogram(h0, fit_result=fr0, show_gaussian_components=show_comp)
+                        if bool(p.get("show_background", True)):
+                            bg_y0 = pl.evaluate_fit_background(fr0)
+                            if bg_y0 is not None:
+                                fig.add_trace(
+                                    go.Scatter(
+                                        x=fr0.x_curve,
+                                        y=bg_y0,
+                                        mode="lines",
+                                        name="Background",
+                                        line={"width": 1.8, "dash": "dot", "color": "#64748b"},
+                                    )
+                                )
                         edit_rn = rn0 if per_run else ""
                         rng0 = _range_for_run(rn0) or fr0.fit_range
                         fit_bindings = _attach_fit_range_lines(fig, blk, rng0[0], rng0[1], per_run_key=edit_rn, pending=tab.pending_edits.get(blk.block_id))
-                        summary_txt = fr0.summary_text()
+                        sig0 = pl.compute_peak_significance(fr0)
+                        summary_txt = fr0.summary_text() + (f"\n  peak significance = {sig0:.1f} sigma" if sig0 is not None else "")
                         produced_var = _store_var(
                             session,
                             tab,
@@ -3564,14 +3945,28 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                                 "hist_bin_width": bw0,
                                 "hist_total_counts": float(np.sum(h0.counts)),
                                 "hist_max_count": float(np.max(h0.counts)) if len(h0.counts) else 0.0,
+                                "peak_significance_sigma": sig0,
                             },
                         )
                         fit_table_head, fit_table_rows = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
-                        blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)})"
+                        sig_tag = f", {sig0:.1f}σ" if sig0 is not None else ""
+                        blk.last_summary = f"{model_choice} ({rn0}, {_fit_gof_tag(fr0)}{sig_tag})"
                     else:
                         insp = p.get("inspect_run") if p.get("inspect_run") in fits_map else next(iter(fits_map))
                         if display_mode == "single":
                             fig = pl.plot_histogram(hists_map[insp], fit_result=fits_map[insp], show_gaussian_components=show_comp)
+                            if bool(p.get("show_background", True)):
+                                bg_yi = pl.evaluate_fit_background(fits_map[insp])
+                                if bg_yi is not None:
+                                    fig.add_trace(
+                                        go.Scatter(
+                                            x=fits_map[insp].x_curve,
+                                            y=bg_yi,
+                                            mode="lines",
+                                            name="Background",
+                                            line={"width": 1.8, "dash": "dot", "color": "#64748b"},
+                                        )
+                                    )
                         else:
                             fig = pl.plot_multi_run_histograms(hists_map, normalize_area=False)
                             for rn, fr in fits_map.items():
@@ -3607,10 +4002,23 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     else:
                         avgs_map = pl.compute_multi_run_average_waveforms(scoped_val)
                     fits_map = {}
+                    peak_rel = bool(p.get("peak_relative_start", False))
+                    off_mode = str(p.get("peak_offset_mode") or "samples")
+                    off_val = float(p.get("peak_offset_val") if p.get("peak_offset_val") not in (None, "") else 5.0)
                     for rn, avg in avgs_map.items():
                         sem = avg.sem_voltage_v if np.any(avg.sem_voltage_v > 0) else None
+                        eff_rng = _range_for_run(rn, is_time_ns=True)
+                        if peak_rel and len(avg.time_axis_s) > 2:
+                            pk_idx = int(np.argmax(avg.mean_voltage_v))
+                            if off_mode == "samples":
+                                st_idx = min(len(avg.time_axis_s) - 2, max(0, pk_idx + int(round(off_val))))
+                                t_start_s = float(avg.time_axis_s[st_idx])
+                            else:
+                                t_start_s = float(avg.time_axis_s[pk_idx]) + off_val * 1e-9
+                            t_end_s = eff_rng[1] if (eff_rng is not None and eff_rng[1] > t_start_s) else float(avg.time_axis_s[-1])
+                            eff_rng = (t_start_s, t_end_s)
                         fits_map[rn] = _fit_1d_arrays(
-                            avg.time_axis_s, avg.mean_voltage_v, sem, p, fit_range=_range_for_run(rn, is_time_ns=True)
+                            avg.time_axis_s, avg.mean_voltage_v, sem, p, fit_range=eff_rng
                         )
 
                     if len(fits_map) == 1:
@@ -3867,84 +4275,155 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
             elif btype == "light_yield":
                 cname = str(p.get("calib_name") or "").strip()
                 calib_var = _lookup_calibration_var(session, tab, cname)
-                in_feats: pl.FeatureCollection = scoped_val
                 legacy_rn = str(p.get("run_name") or "").strip()
-                target_names = [legacy_rn] if (legacy_rn and legacy_rn in in_feats and blk.scope_mode != "subset") else list(in_feats.names)
-                if not target_names:
-                    raise ValueError("No feature runs available for Light Yield (WIP).")
-
-                fmin, fmax = _opt_float(p.get("fit_min")), _opt_float(p.get("fit_max"))
-                fit_range = (fmin, fmax) if (fmin is not None and fmax is not None) else None
                 pde = _opt_float(p.get("pde")) if p.get("use_pde") else None
                 pde_val = pde if (pde is not None and 0 < pde <= 1.0) else None
                 energy_kev = float(p.get("energy_kev") or 511.0)
-                with_bg = bool(p.get("with_linear_bg", True))
-                n_bins = max(20, int(p.get("bins") or 120))
+                geom_factor = max(1e-6, float(p.get("geometric_factor") if p.get("geometric_factor") not in (None, "") else 1.0))
+                tfac_col = str(p.get("sipm_temp_factor_col") or "").strip()
+                tfac_const = max(1e-6, float(p.get("sipm_temp_factor_const") if p.get("sipm_temp_factor_const") not in (None, "") else 1.0))
+                syst_rel = max(0.0, float(p.get("systematic_rel_pct") if p.get("systematic_rel_pct") not in (None, "") else 0.0)) / 100.0
                 disp_mode = p.get("display_mode") or "overlay"
+
+                def _resolve_sipm_tfac(rn_key: str) -> float:
+                    if tfac_col:
+                        raw_t = _opt_float(session.run_metadata.get(rn_key, {}).get(tfac_col))
+                        if raw_t is not None and raw_t > 0:
+                            return float(raw_t)
+                    return tfac_const
 
                 ly_map: dict[str, pl.LightYieldResult] = {}
                 hists_ly: dict[str, pl.HistogramResult] = {}
                 fits_ly: dict[str, pl.FitResult] = {}
                 calib_pairs: dict[str, str] = {}
 
-                for rn in target_names:
-                    calib_rn, calib_src = _resolve_calib_for_run(session, calib_var, rn)
-                    calib_pairs[rn] = calib_src
-                    feat_target = in_feats[rn]
-                    if p.get("add_pe_column", True):
-                        feat_target = pl.add_photoelectron_column(feat_target, calib_rn)
-                    ly_rn, hist_rn, fit_rn = pl.compute_light_yield_from_photopeak(
-                        feat_target,
-                        single_cell_calibration=calib_rn,
-                        photopeak_fit_range=fit_range,
-                        energy_kev=energy_kev,
-                        with_linear_background=with_bg,
-                        bins=n_bins,
-                        photon_detection_efficiency=pde_val,
-                    )
-                    ly_map[rn] = ly_rn
-                    hists_ly[rn] = hist_rn
-                    fits_ly[rn] = fit_rn
+                if in_var.kind in ("fit", "fit_collection"):
+                    # Direct calculation from already-fitted peaks (zero hidden re-fit!)
+                    fit_param = str(p.get("fit_param") or "mean")
+                    if in_var.kind == "fit":
+                        rn_single = str(in_var.metadata.get("run_name") or in_var.name)
+                        fit_pairs = [(rn_single, in_var.value)]
+                    else:
+                        fit_pairs = list(scoped_val.items())
+                    if not fit_pairs:
+                        raise ValueError("No fitted peaks available for Light Yield (WIP).")
+                    for rn, fr_in in fit_pairs:
+                        if fit_param not in fr_in.parameters:
+                            raise ValueError(f"Fit for '{rn}' has no parameter '{fit_param}'.")
+                        calib_rn, calib_src = _resolve_calib_for_run(session, calib_var, rn)
+                        calib_pairs[rn] = calib_src
+                        ly_map[rn] = pl.compute_light_yield(
+                            total_signal_value=float(fr_in.parameters[fit_param]),
+                            total_signal_uncertainty=float(fr_in.uncertainties.get(fit_param, 0.0)),
+                            single_cell_calibration=calib_rn,
+                            energy_kev=energy_kev,
+                            photon_detection_efficiency=pde_val,
+                            run_name=rn,
+                            geometric_factor=geom_factor,
+                            sipm_temp_factor=_resolve_sipm_tfac(rn),
+                            systematic_rel_uncertainty=syst_rel,
+                        )
+                        fits_ly[rn] = fr_in
+                    target_names = [rn for rn, _ in fit_pairs]
+                    all_count = len(target_names)
+                    sc_lbl = "SINGLE RUN" if len(target_names) == 1 else "BATCH"
+                    tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
+                else:
+                    in_feats: pl.FeatureCollection = scoped_val
+                    target_names = [legacy_rn] if (legacy_rn and legacy_rn in in_feats and blk.scope_mode != "subset") else list(in_feats.names)
+                    if not target_names:
+                        raise ValueError("No feature runs available for Light Yield (WIP).")
 
-                all_count = len(in_var.value.names)
-                sc_lbl = "SINGLE RUN" if len(target_names) == 1 else ("BATCH" if len(target_names) == all_count else f"{len(target_names)} RUNS")
-                tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
+                    fmin, fmax = _opt_float(p.get("fit_min")), _opt_float(p.get("fit_max"))
+                    fit_range = (fmin, fmax) if (fmin is not None and fmax is not None) else None
+                    with_bg = bool(p.get("with_linear_bg", True))
+                    with_exp_bg = bool(p.get("with_exp_bg", False))
+                    n_bins = max(20, int(p.get("bins") or 120))
+
+                    for rn in target_names:
+                        calib_rn, calib_src = _resolve_calib_for_run(session, calib_var, rn)
+                        calib_pairs[rn] = calib_src
+                        feat_target = in_feats[rn]
+                        if p.get("add_pe_column", True):
+                            feat_target = pl.add_photoelectron_column(feat_target, calib_rn)
+                        ly_rn, hist_rn, fit_rn = pl.compute_light_yield_from_photopeak(
+                            feat_target,
+                            single_cell_calibration=calib_rn,
+                            photopeak_fit_range=fit_range,
+                            energy_kev=energy_kev,
+                            with_linear_background=with_bg and not with_exp_bg,
+                            with_exponential_background=with_exp_bg,
+                            bins=n_bins,
+                            photon_detection_efficiency=pde_val,
+                            geometric_factor=geom_factor,
+                            sipm_temp_factor=_resolve_sipm_tfac(rn),
+                            systematic_rel_uncertainty=syst_rel,
+                        )
+                        ly_map[rn] = ly_rn
+                        hists_ly[rn] = hist_rn
+                        fits_ly[rn] = fit_rn
+
+                    all_count = len(in_var.value.names)
+                    sc_lbl = "SINGLE RUN" if len(target_names) == 1 else ("BATCH" if len(target_names) == all_count else f"{len(target_names)} RUNS")
+                    tab.resolved_scopes[blk.block_id] = (sc_lbl, target_names)
 
                 if len(ly_map) == 1:
                     rn0 = next(iter(ly_map))
                     ly0 = ly_map[rn0]
-                    fig = pl.plot_histogram(hists_ly[rn0], fit_result=fits_ly[rn0])
+                    if rn0 in hists_ly:
+                        fig = pl.plot_histogram(hists_ly[rn0], fit_result=fits_ly[rn0])
+                    else:
+                        fr0 = fits_ly[rn0]
+                        fig = go.Figure(go.Scatter(x=fr0.x_curve, y=fr0.y_curve, mode="lines", name=f"Fit {rn0}"))
+                        fig.update_layout(title=f"Light Yield — {rn0} ({ly0.photoelectrons:.1f} p.e.)", template="plotly_white")
                     fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 48}, uirevision=f"{tab_id}:{blk.block_id}")
-                    blk.last_summary = f"[WIP] {ly0.photoelectrons:.1f} p.e."
+                    blk.last_summary = f"[WIP] {ly0.photoelectrons:.1f} p.e." + (f" ({ly0.photons_per_mev:.0f} ph/MeV)" if ly0.photons_per_mev else "")
                     produced_var = _store_var(session, tab, blk, "light_yield", ly0, metadata={"run_name": rn0, "calib_source": calib_pairs[rn0]})
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         figure=fig,
-                        summary_text="[WIP — pending manual physics review]\n" + ly0.summary_text(),
+                        summary_text="[WIP — pending SiPM non-linearity curve]\n" + ly0.summary_text(),
                         metadata={"light_yield": ly0},
                     )
                 else:
                     insp = p.get("inspect_run") if p.get("inspect_run") in ly_map else next(iter(ly_map))
-                    if disp_mode == "single":
-                        fig = pl.plot_histogram(hists_ly[insp], fit_result=fits_ly[insp])
-                    else:
-                        fig = pl.plot_multi_run_histograms(hists_ly, normalize_area=False)
-                        for rn, fr in fits_ly.items():
-                            fig.add_trace(
-                                go.Scatter(
-                                    x=fr.x_curve,
-                                    y=fr.y_curve,
-                                    mode="lines",
-                                    name=f"Fit {rn} ({ly_map[rn].photoelectrons:.0f} p.e.)",
-                                    line={"width": 2.2, "dash": "dash"},
+                    if hists_ly:
+                        if disp_mode == "single":
+                            fig = pl.plot_histogram(hists_ly[insp], fit_result=fits_ly[insp])
+                        else:
+                            fig = pl.plot_multi_run_histograms(hists_ly, normalize_area=False)
+                            for rn, fr in fits_ly.items():
+                                fig.add_trace(
+                                    go.Scatter(
+                                        x=fr.x_curve,
+                                        y=fr.y_curve,
+                                        mode="lines",
+                                        name=f"Fit {rn} ({ly_map[rn].photoelectrons:.0f} p.e.)",
+                                        line={"width": 2.2, "dash": "dash"},
+                                    )
                                 )
+                    else:
+                        rns_ly = list(ly_map.keys())
+                        y_ly = [ly_map[r].photons_per_mev if ly_map[r].photons_per_mev is not None else (ly_map[r].light_yield_pe_per_mev or ly_map[r].photoelectrons) for r in rns_ly]
+                        ye_ly = [ly_map[r].photons_per_mev_uncertainty if ly_map[r].photons_per_mev is not None else (ly_map[r].light_yield_uncertainty_pe_per_mev or ly_map[r].photoelectrons_uncertainty) for r in rns_ly]
+                        y_lbl_ly = "Intrinsic Yield [ph/MeV]" if any(ly_map[r].photons_per_mev is not None for r in rns_ly) else "Light Yield [p.e./MeV]"
+                        fig = go.Figure(
+                            go.Scatter(
+                                x=rns_ly,
+                                y=y_ly,
+                                error_y={"type": "data", "array": ye_ly, "visible": True},
+                                mode="markers+lines",
+                                marker={"size": 8},
+                                name=y_lbl_ly,
                             )
+                        )
+                        fig.update_layout(title=f"Batch Light Yield ({len(ly_map)} runs)", xaxis_title="Run", yaxis_title=y_lbl_ly, template="plotly_white")
                     fig.update_layout(height=380, margin={"l": 55, "r": 20, "t": 55, "b": 60}, uirevision=f"{tab_id}:{blk.block_id}")
                     produced_var = _store_var(session, tab, blk, "light_yield_collection", ly_map, metadata={"calib_pairs": calib_pairs})
                     thead_ly, trows_ly = (produced_var.table_head, produced_var.table_rows) if produced_var else ([], [])
                     blk.last_summary = f"[WIP] Batch LY ({len(ly_map)} runs)"
                     tab.block_results[blk.block_id] = BlockExecutionResult(
                         figure=fig,
-                        summary_text=f"[WIP — pending manual physics review] Computed Light Yield across {len(ly_map)} runs.",
+                        summary_text=f"[WIP — pending SiPM non-linearity curve] Computed Light Yield across {len(ly_map)} runs.",
                         table_head=thead_ly,
                         table_rows=trows_ly,
                         metadata={"light_yield_count": len(ly_map), "calib_pairs": calib_pairs},

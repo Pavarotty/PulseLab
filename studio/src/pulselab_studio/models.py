@@ -202,7 +202,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "baseline_subtraction": {
         "category": "Processing",
         "label": "Baseline Subtraction",
-        "description": "Subtract per-acquisition pre-trigger baseline over [start, end] ns.",
+        "description": "Subtract per-acquisition pre-trigger baseline over a time window or leading record fraction.",
         "produces_plot": False,
         "has_range_picker": True,
         "supports_batch": True,
@@ -212,9 +212,13 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "output_kind": "runs",
         "output_prefix": "runs_bl",
         "default_params": {
+            "window_mode": "time",  # "time" | "fraction"
             "window_start_ns": -140.0,
             "window_end_ns": -20.0,
+            "fraction": 0.05,
             "method": "median",
+            "clamp_to_axis": False,
+            "anomaly_threshold_mv": 5.0,
         },
     },
     "invert_polarity": {
@@ -253,7 +257,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "time_alignment": {
         "category": "Processing",
         "label": "Time Alignment",
-        "description": "Align waveforms in time on peak or leading-edge crossing.",
+        "description": "Align waveforms in time on peak or leading-edge crossing (with optional sub-sample t=0).",
         "produces_plot": False,
         "has_range_picker": False,
         "supports_batch": True,
@@ -266,6 +270,9 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "method": "leading_edge",
             "threshold_fraction": 0.5,
             "polarity": "positive",
+            "set_zero_at_crossing": False,
+            "subsample_interpolation": False,
+            "pre_trigger_fraction": 0.10,
         },
     },
     "crop_time_window": {
@@ -283,6 +290,30 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "default_params": {
             "start_ns": -100.0,
             "end_ns": 220.0,
+            "clamp_to_axis": False,
+        },
+    },
+    "resample_grid": {
+        "category": "Processing",
+        "label": "Resample / Standardize Grid",
+        "description": "Explicitly resample runs onto a common time grid (dt & window) and standardize vertical units/scale.",
+        "produces_plot": False,
+        "has_range_picker": False,
+        "supports_batch": True,
+        "default_scope": "batch",
+        "badge_code": "SIG",
+        "input_kinds": ("runs",),
+        "output_kind": "runs",
+        "output_prefix": "runs_grid",
+        "default_params": {
+            "dt_mode": "coarsest",  # "coarsest" | "finest" | "explicit"
+            "target_dt_ns": 1.0,
+            "range_mode": "intersection",  # "intersection" | "union" | "explicit"
+            "range_start_ns": None,
+            "range_end_ns": None,
+            "fill_value": 0.0,
+            "normalize_units": True,
+            "scale_factor": 1.0,
         },
     },
     # Features & Transforms
@@ -325,6 +356,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "output_kind": "auto",
         "output_prefix": "features",
         "default_params": {
+            "gate_mode": "window",  # "window" | "full_record"
             "peak_start_ns": -10.0,
             "peak_end_ns": 80.0,
             "gate_start_ns": -10.0,
@@ -333,6 +365,8 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "integration_method": "trapezoid",
             "impedance_ohm": None,
             "include_timing": False,
+            "clamp_windows": True,
+            "include_baseline_deviation": False,
         },
     },
     "split_runs": {
@@ -369,19 +403,22 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "merge_runs": {
         "category": "Features & Transforms",
         "label": "Merge Runs",
-        "description": "Combine selected runs into one run (or rename/duplicate a single run) added to the RunCollection, with optional replace, .npz save, or standalone variable export.",
+        "description": "Combine selected runs (waveforms or features) into one pooled run, with optional explicit resampling, replace, .npz save, or standalone variable.",
         "produces_plot": False,
         "has_range_picker": False,
         "supports_batch": False,
         "default_scope": "batch",
         "badge_code": "TRF",
-        "input_kinds": ("runs",),
-        "output_kind": "runs",
-        "output_prefix": "runs_merged",
+        "input_kinds": ("runs", "features"),
+        "output_kind": "auto",
+        "output_prefix": "merged",
         "default_params": {
             "source_runs": [],
             "merged_run_name": "merged_run",
             "replace_originals": False,
+            "resample_mode": "none",  # "none" | "coarsest" | "finest"
+            "range_mode": "intersection",  # "intersection" | "union"
+            "fill_value": 0.0,
             "save_npz": False,
             "emit_standalone_var": False,
             "standalone_var": "",
@@ -390,7 +427,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "visual_cut": {
         "category": "Features & Transforms",
         "label": "Visual Cut",
-        "description": "Unified visual cut (Peak, Trigger, Stay Inside, In Region, Crop) on Waveforms, Features, or Average Waveforms.",
+        "description": "Unified visual cut (Peak, Trigger, Stay Inside, In Region, Fit-Guided Relative, Crop) on Waveforms, Features, or Average Waveforms.",
         "produces_plot": False,
         "has_range_picker": True,
         "supports_batch": True,
@@ -402,6 +439,11 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "default_params": {
             "cut_mode": "auto",  # runs/avg: "peak"|"trigger"|"stay_inside"|"crop"; features: "in_region"|"trigger_run"
             "feature_axes": "1d_x",  # for features: "1d_x" | "1d_y" | "2d_box"
+            "relative_mode": "absolute",  # "absolute" | "fit_multiplier" | "fit_sigma"
+            "ref_fit_var": "",
+            "ref_param": "mean",
+            "rel_lo": 0.98,
+            "rel_hi": 1.10,
             "keep_inside": True,
             "use_x_min": False,
             "use_x_max": False,
@@ -468,6 +510,8 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "time_unit": "ns",
             "normalize_peak": False,
             "show_std_band": True,
+            "highlight_anomalous_baseline": False,
+            "anomaly_threshold_mv": 5.0,
         },
     },
     "histogram_view": {
@@ -568,6 +612,8 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "legend_pos": "bottom",
             "show_grid": True,
             "pub_frame": False,
+            "paper_mode_enabled": False,
+            "paper_spec": {},
         },
     },
     # Fitting & Calibration
@@ -591,14 +637,19 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "y_column": "",
             "y_err_column": "",
             "bins": 120,
-            "model_choice": "gaussian",  # linear|gaussian|gaussian_linear|multi_gaussian|exponential|double_exponential|custom
+            "model_choice": "gaussian",  # linear|gaussian|gaussian_linear|gaussian_exp|multi_gaussian|exponential|double_exponential|custom
             "num_peaks": 4,
             "with_linear_bg": False,
+            "show_background": True,
             "auto_guess": True,
             "initial_guess": "",
             "bounds_text": "",
             "use_errors": True,
             "rebin_to_fit_range": True,
+            "peak_relative_start": False,
+            "peak_offset_mode": "samples",  # "samples" | "ns"
+            "peak_offset_val": 5.0,
+            "multi_start": True,
             "fit_min": None,
             "fit_max": None,
             "per_run_ranges": False,
@@ -636,13 +687,13 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
     "light_yield": {
         "category": "Fitting & Calibration",
         "label": "Light Yield (WIP)",
-        "description": "[WIP] Single-run or batch photoelectron conversion & crystal light yield using a saved 1 p.e. calibration.",
+        "description": "[WIP] Single-run or batch photoelectron conversion & crystal light yield from Features or pre-fitted peaks, with all physical factors explicit.",
         "produces_plot": True,
         "has_range_picker": False,
         "supports_batch": True,
         "default_scope": "batch",
         "badge_code": "CAL",
-        "input_kinds": ("features",),
+        "input_kinds": ("features", "fit", "fit_collection"),
         "output_kind": "light_yield",
         "output_prefix": "ly",
         "default_params": {
@@ -651,9 +702,15 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "energy_kev": 511.0,
             "pde": 0.40,
             "use_pde": True,
+            "geometric_factor": 1.0,
+            "sipm_temp_factor_col": "",
+            "sipm_temp_factor_const": 1.0,
+            "systematic_rel_pct": 0.0,
+            "fit_param": "mean",
             "fit_min": None,
             "fit_max": None,
             "with_linear_bg": True,
+            "with_exp_bg": False,
             "bins": 120,
             "add_pe_column": True,
             "display_mode": "overlay",
@@ -708,6 +765,7 @@ class PipelineBlock:
     block_type: str
     label: str
     enabled: bool = True
+    comment: str = ""
     params: dict[str, Any] = field(default_factory=dict)
     input_var: str = ""  # empty => auto-chain from previous compatible step
     output_var: str = ""
@@ -800,6 +858,7 @@ class BlockExecutionResult:
 
     figure: go.Figure | None = None
     picker_figure: go.Figure | None = None
+    paper_preview_uri: str | None = None
     summary_text: str = ""
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
@@ -885,6 +944,32 @@ class AnalysisTab:
                 return idx
         return -1
 
+    def find_downstream_fit_for_viewer(self, viewer_block_id: str) -> PipelineBlock | None:
+        """Return an existing downstream ``curve_fit`` block targeting ``viewer_block_id`` (or None)."""
+        src_idx = self.block_index(viewer_block_id)
+        if src_idx < 0:
+            return None
+        src_resolved_in = self.resolved_inputs.get(viewer_block_id, "")
+        matches: list[PipelineBlock] = []
+        for j in range(src_idx + 1, len(self.blocks)):
+            cand = self.blocks[j]
+            if cand.block_type != "curve_fit":
+                continue
+            cand_src = str(cand.params.get("source_plot_id") or "")
+            cand_in = cand.input_var or self.resolved_inputs.get(cand.block_id, "")
+            if (
+                cand_src == viewer_block_id
+                or j == src_idx + 1
+                or (src_resolved_in and cand_in == src_resolved_in)
+            ):
+                matches.append(cand)
+        if not matches:
+            return None
+        for m in matches:
+            if m.block_id == self.selected_block_id:
+                return m
+        return matches[0]
+
 
 @dataclass
 class StudioSession:
@@ -909,9 +994,42 @@ class StudioSession:
     last_cache_hits: int = 0
     suggested_colab_data_dir: str = "/content/drive/MyDrive/PulseLabData"
     restored_project_name: str | None = None
+    restored_project_path: str | None = None
     restored_project_title: str = "PulseLab Analysis"
     needs_data_reimport: bool = False
     active_theme: dict[str, Any] = field(default_factory=dict)
+    folder_catalog: list[dict[str, Any]] = field(default_factory=list)
+    excluded_catalog_files: list[str] = field(default_factory=list)
+    catalog_edit_mode: bool = False
+    catalog_override_open: bool = False
+    catalog_warning_rules: dict[str, Any] = field(
+        default_factory=lambda: {
+            "group_by_type": True,
+            "check_duration": True,
+            "check_dt": True,
+            "check_unit": True,
+            "check_pretrigger": True,
+            "expected_duration_ns": "",
+            "expected_dt_ns": "",
+            "expected_unit": "",
+        }
+    )
+    catalog_status_overrides: dict[str, str] = field(default_factory=dict)
+    catalog_metadata_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pt1000_params: dict[str, Any] = field(
+        default_factory=lambda: {
+            "mode": "iec60751",  # "iec60751" | "linear"
+            "source_col": "resistance_ohm",
+            "r0": 1000.0,
+            "a": 3.9083e-3,
+            "b": -5.775e-7,
+            "c": -4.183e-12,
+            "linear_slope": 0.2597,
+            "linear_offset": -259.7,
+        }
+    )
+    active_figure_studio_block_id: str | None = None
+    figure_studio_active_panel: int = 0
 
     tabs: dict[str, AnalysisTab] = field(default_factory=dict)
     tab_order: list[str] = field(default_factory=list)
@@ -1123,6 +1241,65 @@ class StudioSession:
         if changed:
             self.rebuild_effective_run_metadata(bump_version=True)
 
+    def convert_pt1000_metadata(self, params: dict[str, Any] | None = None) -> int:
+        """Convert PT1000 resistance column into ``temperature_c`` and ``temperature_k`` using editable constants."""
+        cfg = dict(self.pt1000_params)
+        if params:
+            cfg.update({k: v for k, v in params.items() if v is not None and v != ""})
+            self.pt1000_params = cfg
+
+        mode = str(cfg.get("mode") or "iec60751")
+        src_col = str(cfg.get("source_col") or "resistance_ohm")
+        r0 = float(cfg.get("r0") or 1000.0)
+        a_coef = float(cfg.get("a") if cfg.get("a") is not None else 3.9083e-3)
+        b_coef = float(cfg.get("b") if cfg.get("b") is not None else -5.775e-7)
+        c_coef = float(cfg.get("c") if cfg.get("c") is not None else -4.183e-12)
+        lin_slope = float(cfg.get("linear_slope") if cfg.get("linear_slope") is not None else 0.2597)
+        lin_offset = float(cfg.get("linear_offset") if cfg.get("linear_offset") is not None else -259.7)
+
+        def _r_to_c(r_val: float) -> float:
+            if mode == "linear":
+                return float(lin_slope * r_val + lin_offset)
+            if r_val >= r0 and abs(b_coef) > 1e-18:
+                disc = a_coef**2 - 4.0 * b_coef * (1.0 - r_val / r0)
+                if disc >= 0.0:
+                    return float((-a_coef + np.sqrt(disc)) / (2.0 * b_coef))
+            t_cur = (r_val - r0) / (r0 * a_coef) if abs(r0 * a_coef) > 1e-18 else 0.0
+            for _ in range(10):
+                f_val = r0 * (1.0 + a_coef * t_cur + b_coef * t_cur**2 + c_coef * (t_cur - 100.0) * t_cur**3) - r_val
+                df_val = r0 * (a_coef + 2.0 * b_coef * t_cur + c_coef * (4.0 * t_cur**3 - 300.0 * t_cur**2))
+                if abs(df_val) < 1e-18:
+                    break
+                t_cur -= f_val / df_val
+            return float(t_cur)
+
+        converted = 0
+        for col in ("temperature_c", "temperature_k"):
+            if col not in self.base_run_metadata_columns:
+                self.base_run_metadata_columns.append(col)
+
+        targets = list(self.raw_runs.names) or list(self.run_metadata.keys())
+        for rn in targets:
+            raw_r = self.run_metadata.get(rn, {}).get(src_col)
+            if raw_r is None or str(raw_r).strip() == "":
+                continue
+            try:
+                r_num = float(raw_r)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(r_num):
+                continue
+            t_c = round(_r_to_c(r_num), 4)
+            t_k = round(t_c + 273.15, 4)
+            entry = self.base_run_metadata.setdefault(rn, {})
+            entry["temperature_c"] = t_c
+            entry["temperature_k"] = t_k
+            converted += 1
+
+        if converted > 0:
+            self.rebuild_effective_run_metadata(bump_version=True)
+        return converted
+
     def set_run_metadata_value(self, run_name: str, col_name: str, raw_val: Any) -> None:
         if col_name not in self.base_run_metadata_columns:
             self.base_run_metadata_columns.append(col_name)
@@ -1169,6 +1346,208 @@ class StudioSession:
                     changed = True
         if changed:
             self.rebuild_effective_run_metadata(bump_version=True)
+
+    @staticmethod
+    def _parse_allowed_floats(raw: Any) -> list[float]:
+        out: list[float] = []
+        for tok in str(raw or "").split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            try:
+                v = float(s)
+                if np.isfinite(v):
+                    out.append(v)
+            except ValueError:
+                continue
+        return out
+
+    @staticmethod
+    def _parse_allowed_strings(raw: Any) -> list[str]:
+        return [tok.strip() for tok in str(raw or "").split(",") if tok.strip()]
+
+    def evaluate_catalog_warnings(self) -> list[dict[str, Any]]:
+        """Apply metadata edits, configurable warning rules, and per-row status overrides to ``folder_catalog``."""
+        rows = self.folder_catalog
+        if not rows:
+            return []
+
+        rules = dict(self.catalog_warning_rules or {})
+        group_by_type = bool(rules.get("group_by_type", True))
+        chk_dur = bool(rules.get("check_duration", True))
+        chk_dt = bool(rules.get("check_dt", True))
+        chk_unit = bool(rules.get("check_unit", True))
+        chk_pre = bool(rules.get("check_pretrigger", True))
+        allowed_durs = self._parse_allowed_floats(rules.get("expected_duration_ns"))
+        allowed_dts = self._parse_allowed_floats(rules.get("expected_dt_ns"))
+        allowed_units = self._parse_allowed_strings(rules.get("expected_unit"))
+
+        # 1. Apply any pre-load metadata edits cleanly without mutating original parsed fields
+        for r in rows:
+            fn = r["filename"]
+            ov = self.catalog_metadata_overrides.get(fn) or {}
+            orig_rn = str(r.get("orig_run_name") or r.get("run_name") or fn)
+            r["run_name"] = str(ov.get("run_name") or orig_rn).strip() or orig_rn
+            r["run_type"] = str(ov["run_type"]) if "run_type" in ov else str(r.get("orig_run_type") or "")
+            r["resistance_ohm"] = ov["resistance_ohm"] if "resistance_ohm" in ov else r.get("orig_resistance_ohm")
+            r["voltage_v"] = ov["voltage_v"] if "voltage_v" in ov else r.get("orig_voltage_v")
+            r["sources"] = str(ov["sources"]) if "sources" in ov else str(r.get("orig_sources") or "")
+
+        # 2. Build modal geometry defaults per group (e.g. 'SC' vs 'normal')
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            if r.get("status") != "ok":
+                continue
+            gkey = (str(r.get("run_type") or "other").strip().lower() or "other") if group_by_type else "all"
+            groups.setdefault(gkey, []).append(r)
+
+        def _modal_num(vals: list[float], ndigits: int = 4) -> float | None:
+            if not vals:
+                return None
+            counts: dict[float, int] = {}
+            for v in vals:
+                rv = round(float(v), ndigits)
+                counts[rv] = counts.get(rv, 0) + 1
+            return max(counts, key=lambda k: counts[k])
+
+        def _modal_str(vals: list[str]) -> str | None:
+            if not vals:
+                return None
+            counts: dict[str, int] = {}
+            for v in vals:
+                counts[v] = counts.get(v, 0) + 1
+            return max(counts, key=lambda k: counts[k])
+
+        group_modes: dict[str, dict[str, Any]] = {}
+        for gkey, grows in groups.items():
+            durs = [float(x["duration_ns"]) for x in grows if x.get("duration_ns") is not None]
+            dts = [float(x["sample_interval_ns"]) for x in grows if x.get("sample_interval_ns") is not None]
+            units = [str(x.get("vertical_unit") or "") for x in grows if x.get("vertical_unit")]
+            group_modes[gkey] = {
+                "dur": _modal_num(durs, 2),
+                "multi_dur": len({round(v, 2) for v in durs}) > 1,
+                "dt": _modal_num(dts, 5),
+                "multi_dt": len({round(v, 5) for v in dts}) > 1,
+                "unit": _modal_str(units),
+                "multi_unit": len(set(units)) > 1,
+            }
+
+        # 3. Compute auto warnings + apply explicit per-row status overrides
+        for r in rows:
+            fn = r["filename"]
+            if r.get("status") != "ok":
+                r["auto_warnings"] = str(r.get("orig_warnings") or r.get("status") or "unreadable header")
+                r["warnings"] = r["auto_warnings"]
+                r["status_override"] = ""
+                continue
+
+            gkey = (str(r.get("run_type") or "other").strip().lower() or "other") if group_by_type else "all"
+            gm = group_modes.get(gkey, {})
+            warns: list[str] = []
+
+            dur = r.get("duration_ns")
+            if chk_dur and dur is not None:
+                if allowed_durs:
+                    if not any(np.isclose(dur, ref, rtol=1e-3, atol=1e-6) for ref in allowed_durs):
+                        exp_txt = "/".join(f"{v:g}" for v in allowed_durs)
+                        warns.append(f"diff duration ({dur:g} ns vs {exp_txt} ns)")
+                elif gm.get("multi_dur") and gm.get("dur") is not None and not np.isclose(dur, gm["dur"], rtol=1e-3):
+                    warns.append(f"diff duration ({dur:g} ns vs {gm['dur']:g} ns)")
+
+            dt_v = r.get("sample_interval_ns")
+            if chk_dt and dt_v is not None:
+                if allowed_dts:
+                    if not any(np.isclose(dt_v, ref, rtol=1e-3, atol=1e-9) for ref in allowed_dts):
+                        exp_txt = "/".join(f"{v:g}" for v in allowed_dts)
+                        warns.append(f"diff dt ({dt_v:.3g} ns vs {exp_txt} ns)")
+                elif gm.get("multi_dt") and gm.get("dt") is not None and not np.isclose(dt_v, gm["dt"], rtol=1e-3):
+                    warns.append(f"diff dt ({dt_v:.3g} ns vs {gm['dt']:.3g} ns)")
+
+            u_v = str(r.get("vertical_unit") or "")
+            if chk_unit and u_v:
+                if allowed_units:
+                    if u_v not in allowed_units:
+                        warns.append(f"diff unit ({u_v} vs {'/'.join(allowed_units)})")
+                elif gm.get("multi_unit") and gm.get("unit") and u_v != gm["unit"]:
+                    warns.append(f"diff unit ({u_v} vs {gm['unit']})")
+
+            pre_v = r.get("pretrigger_ns")
+            if chk_pre and pre_v is not None and float(pre_v) <= 0.0:
+                warns.append("no pre-trigger (XStart >= 0)")
+
+            auto_w = "; ".join(warns)
+            r["auto_warnings"] = auto_w
+            st_ov = str(self.catalog_status_overrides.get(fn) or "")
+            r["status_override"] = st_ov
+            if st_ov == "ok":
+                r["warnings"] = ""
+            elif st_ov == "warn":
+                r["warnings"] = auto_w or "flagged manually"
+            else:
+                r["warnings"] = auto_w
+        return rows
+
+    def scan_folder_catalog(
+        self,
+        directory: str | Path,
+        pattern: str = "*",
+        folder_layout: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Header-only scan of all recognized files in ``directory`` with auto-parsed metadata & configurable warnings."""
+        root = Path(directory).expanduser()
+        layout = folder_layout or self.folder_layout or "auto"
+        df = pl.catalog_folder(root, pattern=pattern or "*", folder_layout=layout)
+        rows: list[dict[str, Any]] = []
+        for _, r in df.iterrows():
+            rn = str(r["run_name"])
+            parsed = parse_metadata_from_run_name(rn)
+            rows.append(
+                {
+                    "run_name": rn,
+                    "orig_run_name": rn,
+                    "filename": str(r["filename"]),
+                    "path": str(r["path"]),
+                    "num_acquisitions": int(r["num_acquisitions"]),
+                    "record_length": int(r["record_length"]),
+                    "sample_interval_ns": float(r["sample_interval_s"] * 1e9) if np.isfinite(r["sample_interval_s"]) else None,
+                    "duration_ns": float(r["duration_s"] * 1e9) if np.isfinite(r["duration_s"]) else None,
+                    "pretrigger_ns": float(r["pretrigger_s"] * 1e9) if np.isfinite(r["pretrigger_s"]) else None,
+                    "vertical_unit": str(r["vertical_unit"]),
+                    "status": str(r["status"]),
+                    "orig_warnings": str(r["warnings"]),
+                    "auto_warnings": str(r["warnings"]),
+                    "warnings": str(r["warnings"]),
+                    "status_override": "",
+                    "resistance_ohm": parsed.get("resistance_ohm"),
+                    "orig_resistance_ohm": parsed.get("resistance_ohm"),
+                    "voltage_v": parsed.get("voltage_v"),
+                    "orig_voltage_v": parsed.get("voltage_v"),
+                    "sources": parsed.get("sources", ""),
+                    "orig_sources": parsed.get("sources", ""),
+                    "run_type": parsed.get("run_type", ""),
+                    "orig_run_type": parsed.get("run_type", ""),
+                }
+            )
+        self.folder_catalog = rows
+        return self.evaluate_catalog_warnings()
+
+    def get_loaded_geometry_warnings(self) -> list[str]:
+        """Return compact non-intrusive warnings if loaded runs differ in duration, dt, or vertical units."""
+        if len(self.raw_runs) <= 1:
+            return []
+        durs = sorted({round(ds.metadata.duration_s * 1e9, 1) for ds in self.raw_runs.values()})
+        dts = sorted({round(ds.metadata.sample_interval_s * 1e9, 4) for ds in self.raw_runs.values()})
+        units = sorted({str(ds.metadata.vertical_unit) for ds in self.raw_runs.values()})
+        warns: list[str] = []
+        if len(durs) > 1:
+            d_txt = ", ".join(f"{d:g} ns" for d in durs[:4]) + ("…" if len(durs) > 4 else "")
+            warns.append(f"Mixed durations ({len(durs)}): {d_txt}")
+        if len(dts) > 1:
+            dt_txt = ", ".join(f"{d:g} ns" for d in dts[:4]) + ("…" if len(dts) > 4 else "")
+            warns.append(f"Mixed sampling steps dt ({len(dts)}): {dt_txt}")
+        if len(units) > 1:
+            warns.append(f"Mixed vertical units: {', '.join(units)}")
+        return warns
 
     # ------------------------------------------------------------------
     # Shared DataPool management
@@ -1223,19 +1602,62 @@ class StudioSession:
         folder_layout: str | None = None,
         processed_dir: str | Path | None = None,
         prefer_processed_cache: bool | None = None,
+        exclude_files: set[str] | list[str] | None = None,
     ) -> list[str]:
         root = Path(directory).expanduser()
         layout = folder_layout or self.folder_layout or "auto"
         use_cache = self.prefer_processed_cache if prefer_processed_cache is None else bool(prefer_processed_cache)
         pdir = (processed_dir if processed_dir is not None else self.processed_dir) if use_cache else None
-        loaded = pl.load_folder(
-            root,
-            pattern=pattern,
-            recursive=recursive,
-            max_acquisitions=max_acquisitions,
-            folder_layout=layout,
-            processed_dir=pdir or None,
-        )
+        excl_set = set(exclude_files) if exclude_files is not None else set(self.excluded_catalog_files)
+        meta_ov_map = dict(self.catalog_metadata_overrides or {})
+        has_custom_names = any(bool((ov or {}).get("run_name")) for ov in meta_ov_map.values())
+
+        if excl_set or has_custom_names:
+            # Load selectively skipping excluded catalog filenames/run names & honoring pre-load run_name edits
+            all_files = pl.discover_run_files(root, pattern=pattern, recursive=recursive, folder_layout=layout)
+            is_nested = layout != "flat" and any(p.parent != root for p in all_files)
+            from pulselab.io.registry import _find_cached_npz, _infer_clean_run_name
+
+            proc_root = Path(pdir).expanduser() if pdir else None
+            loaded = pl.RunCollection()
+            seen_names: set[str] = set()
+            loaded_rel_by_name: dict[str, str] = {}
+            for fpath in all_files:
+                rel_fn = str(fpath.relative_to(root)).replace("\\", "/") if root in fpath.parents else fpath.name
+                rn_base = _infer_clean_run_name(root, fpath, recursive=is_nested)
+                ov_entry = meta_ov_map.get(rel_fn) or meta_ov_map.get(fpath.name) or {}
+                desired_base = str(ov_entry.get("run_name") or rn_base).strip() or rn_base
+                rn_u = desired_base
+                suf = 2
+                while rn_u in seen_names:
+                    rn_u = f"{desired_base}_{suf}"
+                    suf += 1
+                seen_names.add(rn_u)
+                if rel_fn in excl_set or fpath.name in excl_set or rn_base in excl_set or rn_u in excl_set or str(fpath) in excl_set:
+                    continue
+                cached = _find_cached_npz(rn_base, fpath, proc_root) or _find_cached_npz(rn_u, fpath, proc_root)
+                src_p = cached if cached is not None else fpath
+                ds = pl.load_waveforms(src_p, run_name=rn_u, max_acquisitions=max_acquisitions)
+                if src_p != fpath:
+                    from dataclasses import replace as _dc_replace
+
+                    rm = dict(ds.metadata.raw_metadata)
+                    rm["raw_source_path"] = str(fpath)
+                    ds = _dc_replace(ds, metadata=_dc_replace(ds.metadata, raw_metadata=rm))
+                loaded.add(ds, name=rn_u)
+                loaded_rel_by_name[rn_u] = rel_fn
+            if len(loaded) == 0:
+                raise FileNotFoundError("All discovered runs in this folder are currently excluded in the Catalog.")
+        else:
+            loaded_rel_by_name = {}
+            loaded = pl.load_folder(
+                root,
+                pattern=pattern,
+                recursive=recursive,
+                max_acquisitions=max_acquisitions,
+                folder_layout=layout,
+                processed_dir=pdir or None,
+            )
         self.loaded_folder = str(root)
         drive_sub = self._detect_drive_mount_subpath(root)
         if drive_sub is not None:
@@ -1266,6 +1688,28 @@ class StudioSession:
         self.raw_version += 1
         self.needs_data_reimport = False
         self.auto_parse_run_metadata(added)
+        # Apply any pre-load metadata edits made inside the Folder Catalog modal
+        if meta_ov_map:
+            meta_changed = False
+            for name in added:
+                rec = self.run_records.get(name)
+                rel_fn = loaded_rel_by_name.get(name) or (rec.filename if rec else "")
+                ov = meta_ov_map.get(rel_fn) or (meta_ov_map.get(Path(rel_fn).name) if rel_fn else None)
+                if not isinstance(ov, dict):
+                    continue
+                entry = self.base_run_metadata.setdefault(name, {})
+                for col in ("run_type", "resistance_ohm", "voltage_v", "sources"):
+                    if col in ov:
+                        if col not in self.base_run_metadata_columns:
+                            self.base_run_metadata_columns.append(col)
+                        val_ov = ov[col]
+                        if val_ov is None or str(val_ov).strip() == "":
+                            entry.pop(col, None)
+                        else:
+                            entry[col] = val_ov
+                        meta_changed = True
+            if meta_changed:
+                self.rebuild_effective_run_metadata(bump_version=True)
         return added
 
     def sync_and_load_gdrive(
@@ -1840,16 +2284,22 @@ class StudioSession:
             src_resolved_in = tab.resolved_inputs.get(card_block_id, "")
             src_scoped_runs = (tab.resolved_scopes.get(card_block_id) or ("", []))[1]
 
-            if action == "fit_range":
+            if action in ("fit_range", "new_fit"):
                 fit_blk: PipelineBlock | None = None
-                if 0 <= src_idx + 1 < len(tab.blocks) and tab.blocks[src_idx + 1].block_type == "curve_fit":
-                    fit_blk = tab.blocks[src_idx + 1]
+                if action == "fit_range":
+                    fit_blk = tab.find_downstream_fit_for_viewer(card_block_id)
                 if fit_blk is None:
+                    # Insert right after any consecutive curve_fit blocks already following this viewer
+                    insert_at = src_idx + 1 if src_idx >= 0 else len(tab.blocks)
+                    if action == "new_fit" and src_idx >= 0:
+                        while insert_at < len(tab.blocks) and tab.blocks[insert_at].block_type == "curve_fit":
+                            insert_at += 1
                     fit_blk = self.add_block(tab_id, "curve_fit", input_var=src_resolved_in)
                     if src_idx >= 0 and tab.blocks[-1].block_id == fit_blk.block_id:
                         tab.blocks.pop()
-                        tab.blocks.insert(src_idx + 1, fit_blk)
+                        tab.blocks.insert(insert_at, fit_blk)
                 fit_blk.enabled = True
+                fit_blk.params["source_plot_id"] = card_block_id
                 if src_resolved_in:
                     fit_blk.input_var = src_resolved_in
                 if src_blk and src_blk.block_type == "scatter_view":
@@ -1869,7 +2319,8 @@ class StudioSession:
                 elif src_scoped_runs:
                     fit_blk.params["run_name"] = src_scoped_runs[0]
                 tab.selected_block_id = fit_blk.block_id
-                return f"Set Fit Function range to [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
+                verb = "Created new Fit Function with" if action == "new_fit" else "Set Fit Function"
+                return f"{verb} range [{payload['x_min']:.4g}, {payload['x_max']:.4g}]."
 
             if action == "ly_range":
                 ly_blk: PipelineBlock | None = None

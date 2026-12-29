@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from pulselab.io.base import BaseOscilloscopeParser
 from pulselab.io.parsers.npz_cache import PulseLabNpzParser
@@ -224,6 +225,114 @@ def discover_run_files(
         if sub.is_dir() and not sub.name.startswith("."):
             sub_candidates.extend(sub.glob(pattern))
     return _scan_paths(sub_candidates)
+
+
+def catalog_folder(
+    directory: str | Path,
+    pattern: str = "*",
+    recursive: bool = False,
+    folder_layout: str = "auto",
+) -> pd.DataFrame:
+    """Scan headers of every recognized run in ``directory`` without loading waveform matrices.
+
+    Returns a tidy DataFrame with acquisition geometry (``num_acquisitions``, ``record_length``,
+    ``sample_interval_s``, ``duration_s``, ``pretrigger_s``, ``vertical_unit``, ``impedance_ohm``)
+    and a ``warnings`` column flagging mismatched durations, sampling intervals, or vertical units
+    across the discovered files.
+    """
+    root = Path(directory)
+    files = discover_run_files(root, pattern=pattern, recursive=recursive, folder_layout=folder_layout)
+    effective_layout = "recursive" if (recursive and folder_layout == "auto") else folder_layout
+    is_nested = effective_layout != "flat" and any(p.parent != root for p in files)
+
+    rows: list[dict[str, object]] = []
+    seen_names: set[str] = set()
+    for file_path in files:
+        base_name = _infer_clean_run_name(root, file_path, recursive=is_nested)
+        unique_name = base_name
+        suffix = 2
+        while unique_name in seen_names:
+            unique_name = f"{base_name}_{suffix}"
+            suffix += 1
+        seen_names.add(unique_name)
+
+        rel_filename = str(file_path.relative_to(root)).replace("\\", "/")
+        try:
+            meta = inspect_metadata(file_path)
+            rows.append(
+                {
+                    "run_name": unique_name,
+                    "filename": rel_filename,
+                    "path": str(file_path),
+                    "format_name": meta.source_format,
+                    "num_acquisitions": int(meta.num_acquisitions),
+                    "record_length": int(meta.record_length),
+                    "sample_interval_s": float(meta.sample_interval_s),
+                    "duration_s": float(meta.duration_s),
+                    "pretrigger_s": float(-meta.time_start_s),
+                    "time_start_s": float(meta.time_start_s),
+                    "time_stop_s": float(meta.time_stop_s),
+                    "vertical_unit": str(meta.vertical_unit),
+                    "impedance_ohm": float(meta.impedance_ohm) if meta.impedance_ohm is not None else np.nan,
+                    "status": "ok",
+                    "warnings": "",
+                }
+            )
+        except Exception as exc:
+            rows.append(
+                {
+                    "run_name": unique_name,
+                    "filename": rel_filename,
+                    "path": str(file_path),
+                    "format_name": "",
+                    "num_acquisitions": 0,
+                    "record_length": 0,
+                    "sample_interval_s": np.nan,
+                    "duration_s": np.nan,
+                    "pretrigger_s": np.nan,
+                    "time_start_s": np.nan,
+                    "time_stop_s": np.nan,
+                    "vertical_unit": "",
+                    "impedance_ohm": np.nan,
+                    "status": f"error: {exc}",
+                    "warnings": f"unreadable header: {exc}",
+                }
+            )
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    ok = df[df["status"] == "ok"]
+    if len(ok) > 1:
+        # Compare against modal (most common) acquisition geometry to flag outliers transparently
+        dur_ns = ok["duration_s"].round(12)
+        dt_ns = ok["sample_interval_s"].round(15)
+        units = ok["vertical_unit"].astype(str)
+
+        modal_dur = float(dur_ns.mode().iloc[0]) if not dur_ns.mode().empty else np.nan
+        modal_dt = float(dt_ns.mode().iloc[0]) if not dt_ns.mode().empty else np.nan
+        modal_unit = str(units.mode().iloc[0]) if not units.mode().empty else "V"
+
+        has_multi_dur = dur_ns.nunique(dropna=True) > 1
+        has_multi_dt = dt_ns.nunique(dropna=True) > 1
+        has_multi_unit = units.nunique(dropna=True) > 1
+
+        for idx, row in df.iterrows():
+            if row["status"] != "ok":
+                continue
+            warns: list[str] = []
+            if has_multi_dur and np.isfinite(row["duration_s"]) and not np.isclose(row["duration_s"], modal_dur, rtol=1e-3):
+                warns.append(f"diff duration ({row['duration_s']*1e9:.0f} ns vs {modal_dur*1e9:.0f} ns)")
+            if has_multi_dt and np.isfinite(row["sample_interval_s"]) and not np.isclose(row["sample_interval_s"], modal_dt, rtol=1e-3):
+                warns.append(f"diff dt ({row['sample_interval_s']*1e9:.3g} ns vs {modal_dt*1e9:.3g} ns)")
+            if has_multi_unit and str(row["vertical_unit"]) != modal_unit:
+                warns.append(f"diff unit ({row['vertical_unit']} vs {modal_unit})")
+            if np.isfinite(row["pretrigger_s"]) and row["pretrigger_s"] <= 0:
+                warns.append("no pre-trigger (XStart >= 0)")
+            df.at[idx, "warnings"] = "; ".join(warns)
+
+    return df
 
 
 def load_folder(

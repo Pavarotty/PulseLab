@@ -35,6 +35,57 @@ def filter_by_feature_range(
     return mask
 
 
+def filter_by_relative_reference(
+    features: PulseFeatures,
+    column_name: str,
+    reference_value: float,
+    *,
+    low_factor: float | None = None,
+    high_factor: float | None = None,
+    sigma_value: float | None = None,
+    low_sigma: float | None = None,
+    high_sigma: float | None = None,
+    invert: bool = False,
+    respect_existing_mask: bool = True,
+) -> np.ndarray:
+    """Select events around a per-run reference value (e.g. a fitted photopeak ``mu``).
+
+    Supports two transparent modes:
+    - **Multiplicative** (``low_factor`` / ``high_factor``): keeps events in
+      ``[low_factor * reference_value, high_factor * reference_value]`` (e.g. ``[0.98, 1.10] * mu``).
+    - **Sigma-based** (``sigma_value`` + ``low_sigma`` / ``high_sigma``): keeps events in
+      ``[reference_value - low_sigma * sigma_value, reference_value + high_sigma * sigma_value]``.
+    """
+    ref = float(reference_value)
+    if not np.isfinite(ref):
+        raise ValueError(f"reference_value must be finite, got {reference_value}.")
+
+    min_val: float | None = None
+    max_val: float | None = None
+    if sigma_value is not None and (low_sigma is not None or high_sigma is not None):
+        sig = abs(float(sigma_value))
+        if low_sigma is not None:
+            min_val = ref - float(low_sigma) * sig
+        if high_sigma is not None:
+            max_val = ref + float(high_sigma) * sig
+    else:
+        if low_factor is not None:
+            min_val = float(low_factor) * ref
+        if high_factor is not None:
+            max_val = float(high_factor) * ref
+        if min_val is not None and max_val is not None and min_val > max_val:
+            min_val, max_val = max_val, min_val
+
+    return filter_by_feature_range(
+        features,
+        column_name=column_name,
+        min_value=min_val,
+        max_value=max_val,
+        invert=invert,
+        respect_existing_mask=respect_existing_mask,
+    )
+
+
 def filter_by_2d_box(
     features: PulseFeatures,
     x_column: str,

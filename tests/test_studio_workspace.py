@@ -2300,3 +2300,632 @@ def test_v36_output_overlay_scale_match_palettes_batch_scc_ly_badges_and_drag_sn
     execute_tab_pipeline(warn_session, tw.tab_id)
     assert scc_w.last_error is None
     assert tw.block_results[scc_w.block_id].figure is not None
+
+
+# ---------------------------------------------------------------------------
+# 10. Studio v3.7 Tests: Multi-Window Handling, Folder Catalog, PT1000 Converter,
+#     Gaussian+Exp / Peak-Relative Fit, Relative Cut, Transparent LY,
+#     Figure Studio (Paper Mode), .pulselab Persistence & Zero Duplicate DOM IDs
+# ---------------------------------------------------------------------------
+
+
+def test_v37_multiwindow_catalog_pt1000_analysis_figure_studio_and_zero_dup_ids(tmp_path: Path) -> None:
+    from pulselab_studio.figure_studio import (
+        collect_figure_data_sources,
+        ensure_paper_spec,
+        export_figure_studio_bytes,
+        render_figure_studio_controls,
+        render_figure_studio_preview,
+    )
+    from pulselab_studio.layout import render_catalog_modal_body
+    from pulselab_studio.pipeline import collect_output_source_vars
+
+    rng = np.random.default_rng(3700)
+    data_dir = tmp_path / "hetero_runs"
+    data_dir.mkdir()
+
+    # Build 3 runs on disk:
+    # - 2 crystal runs with DIFFERENT acquisition windows/dt (500 ns @ 1 ns vs 900 ns @ 2 ns),
+    #   one with 10% anomalous pre-trigger pile-up baselines
+    # - 1 single-cell run (_SC) with its own window
+    specs = [
+        ("2026-12-22_CTC_PT802_50.1V_241Am", -80e-9, 1e-9, 500, 140, 0.22, 16),
+        ("2026-12-22_CTC_PT1000_52.0V_241Am", -120e-9, 2e-9, 450, 140, 0.17, 0),
+        ("2026-12-22_CTC_PT802_50.1V_SC", -60e-9, 1e-9, 300, 120, 0.015, 0),
+    ]
+    for rname, t0, dt, n_pts, n_acq, mean_amp, n_anom in specs:
+        t = t0 + np.arange(n_pts, dtype=np.float64) * dt
+        wfms = np.zeros((n_acq, n_pts), dtype=np.float32)
+        for i in range(n_acq):
+            amp = max(0.002, float(rng.normal(mean_amp, mean_amp * 0.06)))
+            shape = np.where(t >= 0.0, np.exp(-t / 40e-9) - np.exp(-t / 5e-9), 0.0)
+            shape = shape / max(float(np.max(shape)), 1e-12)
+            bl = 0.004 + (0.045 if i < n_anom else 0.0)
+            wfms[i] = (bl + amp * shape + rng.normal(0.0, 3e-4, size=n_pts)).astype(np.float32)
+        meta = pl.AcquisitionMetadata(dt, n_pts, n_acq, float(t[0]), float(t[-1] + dt), 50.0)
+        pl.save_dataset_cache(pl.WaveformDataset(rname, t, wfms, meta), data_dir / f"{rname}.npz")
+
+    # 1. Header-only Folder Catalog scan detects mismatched durations/dt & renders modal body cleanly
+    session = StudioSession(session_id="v37-full")
+    cat_rows = session.scan_folder_catalog(data_dir)
+    assert len(cat_rows) == 3
+    assert any(r["warnings"] for r in cat_rows)
+    cat_ui = _to_json_tree(render_catalog_modal_body(session))
+    cat_ids: list[str] = []
+    _collect_all_ids(cat_ui, cat_ids)
+    assert len(cat_ids) == len(set(cat_ids))
+
+    # Exclude none and load all 3 runs
+    loaded_names = session.load_folder(data_dir)
+    assert len(loaded_names) == 3
+    assert len(session.get_loaded_geometry_warnings()) >= 1
+
+    # 2. Built-in editable PT1000 -> Temperature converter (IEC 60751 and Linear)
+    n_conv = session.convert_pt1000_metadata()
+    assert n_conv == 3
+    assert "temperature_c" in session.run_metadata_columns
+    assert "temperature_k" in session.run_metadata_columns
+    assert np.isclose(session.run_metadata["2026-12-22_CTC_PT1000_52.0V_241Am"]["temperature_c"], 0.0, atol=0.1)
+    assert session.run_metadata["2026-12-22_CTC_PT802_50.1V_241Am"]["temperature_c"] < -45.0
+
+    # 3. Tab 1: Calibration with pooled features (Merge Runs on features!)
+    tab1 = session.active_tab
+    session.rename_tab(tab1.tab_id, "Calib SC")
+    tab1.selected_runs = ["2026-12-22_CTC_PT802_50.1V_SC"]
+    session.add_block(
+        tab1.tab_id,
+        "baseline_subtraction",
+        output_var="sc_bl",
+        params={"window_mode": "fraction", "fraction": 0.08, "method": "median"},
+    )
+    session.add_block(
+        tab1.tab_id,
+        "extract_features",
+        input_var="sc_bl",
+        output_var="sc_feats",
+        params={"gate_mode": "full_record", "include_baseline_deviation": True},
+    )
+    m_feat_blk = session.add_block(
+        tab1.tab_id,
+        "merge_runs",
+        input_var="sc_feats",
+        output_var="sc_feats_pooled",
+        params={
+            "source_runs": ["2026-12-22_CTC_PT802_50.1V_SC"],
+            "merged_run_name": "SC_global",
+            "replace_originals": True,
+        },
+    )
+    scc_blk = session.add_block(
+        tab1.tab_id,
+        "single_cell_calibration",
+        input_var="sc_feats_pooled",
+        output_var="calib_global",
+        params={"mode": "feature_mean", "metric": "area_vs"},
+    )
+    execute_tab_pipeline(session, tab1.tab_id)
+    assert m_feat_blk.last_error is None
+    assert scc_blk.last_error is None
+    assert tab1.variables["sc_feats_pooled"].kind == "features"
+    assert tab1.variables["calib_global"].kind == "calibration"
+
+    # 4. Tab 2: Multi-window Crystal analysis (fractional BL + anomaly warning + Resample Grid +
+    #    Full-record Extract Features + Gaussian+Exp batch fit + Fit-guided Relative Cut +
+    #    Peak-relative Double-Exp tail fit + Transparent Light Yield from fit_collection + Figure Studio)
+    tab2 = session.create_tab(
+        "Crystal Analysis",
+        selected_runs=["2026-12-22_CTC_PT802_50.1V_241Am", "2026-12-22_CTC_PT1000_52.0V_241Am"],
+    )
+    bl_blk = session.add_block(
+        tab2.tab_id,
+        "baseline_subtraction",
+        output_var="cr_bl",
+        params={"window_mode": "fraction", "fraction": 0.08, "method": "median", "anomalous_threshold_mv": 15.0},
+    )
+    rs_blk = session.add_block(
+        tab2.tab_id,
+        "resample_grid",
+        input_var="cr_bl",
+        output_var="cr_std",
+        params={"dt_mode": "coarsest", "range_mode": "intersection", "normalize_units": True},
+    )
+    ef_blk = session.add_block(
+        tab2.tab_id,
+        "extract_features",
+        input_var="cr_std",
+        output_var="cr_feats",
+        params={"gate_mode": "full_record", "include_baseline_deviation": True},
+    )
+    fit_gexp = session.add_block(
+        tab2.tab_id,
+        "curve_fit",
+        input_var="cr_feats",
+        output_var="fit_photopeaks",
+        params={"metric": "area_vs", "model_choice": "gaussian_exp", "bins": 60},
+    )
+    rel_cut = session.add_block(
+        tab2.tab_id,
+        "visual_cut",
+        input_var="cr_feats",
+        output_var="cr_sel",
+        params={
+            "relative_mode": "fit_multiplier",
+            "ref_fit_var": "fit_photopeaks",
+            "ref_param": "mean",
+            "rel_lo": 0.7,
+            "rel_hi": 1.3,
+            "x_column": "area_vs",
+            "sync_masked_runs": True,
+        },
+    )
+    avg_blk = session.add_block(tab2.tab_id, "compute_average_waveform", input_var="cr_sel_runs", output_var="cr_avgs")
+    fit_tail = session.add_block(
+        tab2.tab_id,
+        "curve_fit",
+        input_var="cr_avgs",
+        output_var="fit_tails",
+        params={
+            "model_choice": "double_exponential",
+            "peak_relative_start": True,
+            "peak_offset_mode": "samples",
+            "peak_offset_val": 4.0,
+        },
+    )
+    ly_blk = session.add_block(
+        tab2.tab_id,
+        "light_yield",
+        input_var="fit_photopeaks",
+        output_var="ly_direct",
+        params={
+            "calib_name": "calib_global",
+            "fit_param": "mean",
+            "energy_kev": 59.5,
+            "use_pde": True,
+            "pde": 0.40,
+            "geometric_factor": 0.85,
+            "sipm_temp_factor_const": 1.0,
+            "systematic_rel_pct": 5.0,
+        },
+    )
+    out_blk = session.add_block(
+        tab2.tab_id,
+        "output_view",
+        output_var="paper_out",
+        params={
+            "output_mode": "overlay",
+            "source_vars": ["cr_feats", "fit_photopeaks"],
+            "paper_mode_enabled": True,
+        },
+    )
+    execute_tab_pipeline(session, tab2.tab_id)
+
+    for b in (bl_blk, rs_blk, ef_blk, fit_gexp, rel_cut, avg_blk, fit_tail, ly_blk, out_blk):
+        assert b.last_error is None, f"Block {b.block_type} failed: {b.last_error}"
+
+    # Verify baseline anomaly warning fired on PT802 run
+    assert tab2.block_results[bl_blk.block_id].warnings
+    assert "PT802" in tab2.block_results[bl_blk.block_id].warnings[0]
+
+    # Verify Resample Grid unified both runs to identical time_axis_s
+    std_rc = tab2.variables["cr_std"].value
+    assert std_rc["2026-12-22_CTC_PT802_50.1V_241Am"].record_length == std_rc["2026-12-22_CTC_PT1000_52.0V_241Am"].record_length
+
+    # Verify fit-guided relative cut produced synced waveforms & Light Yield ran directly from fit_collection
+    assert "cr_sel_runs" in tab2.variables
+    assert tab2.variables["ly_direct"].kind == "light_yield_collection"
+    assert len(tab2.variables["ly_direct"].value) == 2
+
+    # 5. Figure Studio (Paper Mode): multi-panel overview_zoom_2 spec, live preview, controls & PDF/PNG/SVG export
+    src_vars = collect_output_source_vars(session, tab2, out_blk, tab2.variables)
+    spec = ensure_paper_spec(out_blk, src_vars, session)
+    spec["layout"] = "overview_zoom_2"
+    out_blk.params["paper_spec"] = spec
+    spec = ensure_paper_spec(out_blk, src_vars, session)
+    out_blk.params["paper_spec"] = spec
+    out_blk.invalidate_cache()
+    execute_tab_pipeline(session, tab2.tab_id)
+
+    res_out = tab2.block_results[out_blk.block_id]
+    assert res_out.paper_preview_uri and res_out.paper_preview_uri.startswith("data:image/png;base64,")
+
+    uri_fs, err_fs = render_figure_studio_preview(session, tab2, out_blk, src_vars, dpi=120)
+    assert err_fs is None and uri_fs is not None
+    pdf_bytes, pdf_name = export_figure_studio_bytes(session, tab2, out_blk, src_vars, fmt="pdf")
+    assert pdf_name.endswith(".pdf") and pdf_bytes[:4] == b"%PDF"
+
+    ds_fs = collect_figure_data_sources(session, tab2, out_blk, src_vars)
+    fs_ctrl_tree = _to_json_tree(render_figure_studio_controls(session, tab2, out_blk, spec, ds_fs, ["area_vs"]))
+    fs_ids: list[str] = []
+    _collect_all_ids(fs_ctrl_tree, fs_ids)
+    assert len(fs_ids) == len(set(fs_ids)), "Duplicate IDs in Figure Studio controls"
+
+    # 6. .pulselab save/load preserves paper_spec, paper_preview_uri, excluded_catalog_files, pt1000_params
+    session.excluded_catalog_files = ["dummy_excluded.csv"]
+    proj_bytes = serialize_session_to_project_bytes(session, title="v37 Paper Project", include_previews=True)
+    restored = StudioSession(session_id="v37-restored")
+    load_project_bytes(restored, proj_bytes, filename="v37.pulselab")
+    assert restored.excluded_catalog_files == ["dummy_excluded.csv"]
+    assert restored.pt1000_params.get("mode") == "iec60751"
+    r_tab2 = restored.tabs[restored.tab_order[1]]
+    assert r_tab2.block_results[out_blk.block_id].paper_preview_uri is not None
+    assert r_tab2.get_block(out_blk.block_id).params["paper_spec"]["layout"] == "overview_zoom_2"
+
+    # 7. Exported multi-tab Python script & Colab notebook compile, validate, and execute cleanly in CodeRunner!
+    script, nb = build_multi_tab_export(
+        session,
+        session.tab_order,
+        title="v37 End-to-End",
+        execution_mode="local",
+        data_dir=str(data_dir),
+    )
+    compile(script, "<v37_export>", "exec")
+    nbformat.validate(nb)
+    assert "pl.standardize_run_grid" in script
+    assert "pl.merge_features" in script
+    assert "pl.filter_by_relative_reference" in script
+    assert "pl.build_matplotlib_figure" in script
+    assert "with_exponential_background=True" in script
+
+    # Replace .show() calls only for headless CodeRunner verification and execute the whole script!
+    headless_script = "\n".join(
+        line for line in script.splitlines() if not line.strip().endswith(".show()")
+    )
+    outcome = pl.CodeRunner().execute(headless_script)
+    assert outcome.success, f"Exported script failed in CodeRunner:\n{outcome.error_traceback}"
+
+    # 8. Zero duplicate DOM IDs across ALL 20 block inspectors + canvas + data panel + Figure Studio modal!
+    all_blk_session = StudioSession(session_id="v37-all-20-blocks")
+    _populate_lab_runs(all_blk_session)
+    t_all = all_blk_session.active_tab
+    for btype in BLOCK_CATALOG:
+        all_blk_session.add_block(t_all.tab_id, btype)
+    execute_tab_pipeline(all_blk_session, t_all.tab_id)
+
+    app_v37 = create_app()
+    assert app_v37.server.test_client().get("/").status_code == 200
+    root_ids: list[str] = []
+    _collect_all_ids(_to_json_tree(app_v37.layout), root_ids)
+    assert len(root_ids) == len(set(root_ids)), "Duplicate static IDs in root layout"
+
+    canvas_ids: list[str] = []
+    _collect_all_ids(_to_json_tree(render_center_canvas(t_all, session=all_blk_session)), canvas_ids)
+    assert len(canvas_ids) == len(set(canvas_ids)), "Duplicate IDs in center canvas"
+
+    data_ids: list[str] = []
+    _collect_all_ids(_to_json_tree(render_loaded_data_panel(all_blk_session, t_all)), data_ids)
+    assert len(data_ids) == len(set(data_ids)), "Duplicate IDs in Loaded Data panel"
+
+    for blk in t_all.blocks:
+        t_all.selected_block_id = blk.block_id
+        insp_ids: list[str] = []
+        _collect_all_ids(_to_json_tree(render_settings_inspector(all_blk_session, t_all)), insp_ids)
+        assert len(insp_ids) == len(set(insp_ids)), f"Duplicate IDs in inspector for {blk.block_type}"
+        overlap = set(canvas_ids) & set(insp_ids)
+        assert not overlap, f"DOM ID collision between canvas and {blk.block_type} inspector: {overlap}"
+
+
+def test_v38_catalog_edit_overrides_block_comments_project_path_and_microvolt_thresholds(tmp_path: Path) -> None:
+    from pulselab_studio.layout import render_catalog_modal_body
+
+    rng = np.random.default_rng(3800)
+    data_dir = tmp_path / "cat_runs"
+    data_dir.mkdir()
+
+    # Create 2 normal runs (10 us and 4 us) + 1 SC run (1 us, 0.8 ns dt) — mirrors real mixed lab campaign!
+    specs = [
+        ("2026-12-22_CTC_PT842_50.7V_241Am", -1440e-9, 10e-9, 1000, 30),   # 10000 ns normal
+        ("2026-12-21_CTC_PT924_51.8V_241Am", -432e-9, 2e-9, 2000, 30),     # 4000 ns normal
+        ("2026-12-22_CTC_PT762_49.5V_SC", -363e-9, 0.8e-9, 1250, 30),      # 1000 ns SC
+    ]
+    for rn, t0, dt, n_pts, n_acq in specs:
+        t = t0 + np.arange(n_pts, dtype=np.float64) * dt
+        wfms = rng.normal(0.0, 2e-4, size=(n_acq, n_pts)).astype(np.float32)
+        meta = pl.AcquisitionMetadata(dt, n_pts, n_acq, float(t[0]), float(t[-1] + dt), 50.0)
+        pl.save_dataset_cache(pl.WaveformDataset(rn, t, wfms, meta), data_dir / f"{rn}.npz")
+
+    session = StudioSession(session_id="v38-cat")
+    rows = session.scan_folder_catalog(data_dir)
+    assert len(rows) == 3
+
+    # 1. Group-by-type (default ON): SC run is in its own group -> zero false warning against normal runs!
+    sc_row = next(r for r in rows if r["run_type"] == "SC")
+    assert sc_row["warnings"] == ""
+
+    # 2. Catalog UI: every row has EXACTLY 12 TableTd matching 12 TableTh, run names visible, ZERO `"c": null`!
+    session.catalog_override_open = True
+    cat_tree = _to_json_tree(render_catalog_modal_body(session))
+    cat_json = json.dumps(cat_tree)
+    assert '"c": null' not in cat_json
+    for rn, *_ in specs:
+        assert rn in cat_json
+    cat_ids: list[str] = []
+    _collect_all_ids(cat_tree, cat_ids)
+    assert len(cat_ids) == len(set(cat_ids))
+
+    # 3. Allowed defaults override (expected_duration_ns="4000, 10000", expected_dt_ns="2, 10") clears all warnings!
+    session.catalog_warning_rules["expected_duration_ns"] = "4000, 10000, 1000"
+    session.catalog_warning_rules["expected_dt_ns"] = "0.8, 2, 10"
+    session.evaluate_catalog_warnings()
+    assert all(r["warnings"] == "" for r in session.folder_catalog)
+
+    # Reset rules -> re-flag normal mismatch, then manually override status to OK
+    session.catalog_warning_rules["expected_duration_ns"] = ""
+    session.catalog_warning_rules["expected_dt_ns"] = ""
+    session.evaluate_catalog_warnings()
+    flagged = [r for r in session.folder_catalog if r["warnings"]]
+    assert len(flagged) >= 1
+    flagged_fn = flagged[0]["filename"]
+    session.catalog_status_overrides[flagged_fn] = "ok"
+    session.evaluate_catalog_warnings()
+    assert next(r for r in session.folder_catalog if r["filename"] == flagged_fn)["warnings"] == ""
+
+    # 4. Pre-load Edit Metadata mode renders cleanly & applies edits on load_folder!
+    session.catalog_edit_mode = True
+    sc_fn = sc_row["filename"]
+    session.catalog_metadata_overrides[sc_fn] = {
+        "run_name": "SC_PT762_fixed",
+        "run_type": "SC",
+        "resistance_ohm": 765.0,
+        "voltage_v": 49.6,
+    }
+    edit_tree = _to_json_tree(render_catalog_modal_body(session))
+    edit_ids: list[str] = []
+    _collect_all_ids(edit_tree, edit_ids)
+    assert len(edit_ids) == len(set(edit_ids))
+
+    loaded = session.load_folder(data_dir)
+    assert "SC_PT762_fixed" in loaded
+    assert session.run_metadata["SC_PT762_fixed"]["resistance_ohm"] == 765.0
+    assert session.run_metadata["SC_PT762_fixed"]["voltage_v"] == 49.6
+
+    # 5. Per-block Comment: shown on operation & plot cards as 'Note: ...', exported at top of cell, persisted in .pulselab!
+    tab = session.active_tab
+    bl = session.add_block(
+        tab.tab_id,
+        "baseline_subtraction",
+        output_var="runs_bl",
+        params={"window_mode": "fraction", "fraction": 0.05, "anomaly_threshold_mv": 0.0005},
+    )
+    bl.comment = "Check pre-trigger stability for single-cell pulses"
+    wv = session.add_block(
+        tab.tab_id,
+        "waveform_view",
+        input_var="runs_bl",
+        params={"highlight_anomalous_baseline": True, "anomaly_threshold_mv": 0.0005},
+    )
+    wv.comment = "Microvolt threshold test"
+    note = session.add_block(tab.tab_id, "section_note", params={"title": "Header", "text": "Body"})
+    execute_tab_pipeline(session, tab.tab_id)
+    assert bl.last_error is None
+    assert wv.last_error is None
+
+    canvas_json = json.dumps(_to_json_tree(render_center_canvas(tab, session=session)))
+    assert "Note: Check pre-trigger stability for single-cell pulses" in canvas_json
+    assert "Note: Microvolt threshold test" in canvas_json
+
+    # Section/Note must NOT show the per-block __comment__ input, while other blocks MUST
+    tab.selected_block_id = note.block_id
+    assert "__comment__" not in json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    tab.selected_block_id = wv.block_id
+    wv_insp_json = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "__comment__" in wv_insp_json
+    assert '"min": 0.5' not in wv_insp_json  # microvolt floor unlocked!
+
+    # Exported script & notebook contain '# Note: ...' at top of the cell
+    script, nb = build_multi_tab_export(session, [tab.tab_id], title="Comments Export", execution_mode="local", data_dir=str(data_dir))
+    assert "# Note: Check pre-trigger stability for single-cell pulses" in script
+    assert "# Note: Microvolt threshold test" in script
+    assert any(cell.cell_type == "code" and cell.source.startswith("# Note: Check pre-trigger stability") for cell in nb.cells)
+
+    # 6. Project save/load preserves comments, catalog rules/overrides, AND auto-fills local save path!
+    proj_file = save_project_file(session, tmp_path / "saved_v38.pulselab", title="v38 Test")
+    restored = StudioSession(session_id="v38-restored")
+    load_project_file(restored, proj_file)
+    assert restored.restored_project_path == str(proj_file.resolve())
+    r_tab = restored.tabs[restored.tab_order[0]]
+    assert r_tab.get_block(bl.block_id).comment == "Check pre-trigger stability for single-cell pulses"
+    assert r_tab.get_block(wv.block_id).comment == "Microvolt threshold test"
+    assert restored.catalog_status_overrides.get(flagged_fn) == "ok"
+
+    # Startup with --project pre-fills input-project-save-path with the opened file's path
+    app_p = create_app(default_project_path=str(proj_file))
+    layout_json = json.dumps(_to_json_tree(app_p.layout))
+    assert str(proj_file.resolve()) in layout_json
+
+
+def test_v39_figure_studio_dynamic_grid_contextual_series_and_ui_polish(tmp_path: Path) -> None:
+    from pulselab_studio.figure_studio import (
+        add_panel_to_spec,
+        apply_grid_template,
+        build_figure_studio_modal,
+        collect_figure_data_sources,
+        ensure_paper_spec,
+        move_panel_in_spec,
+        remove_panel_from_spec,
+        render_figure_studio_controls,
+        shift_panel_row_in_spec,
+    )
+    from pulselab_studio.output_builder import OUTPUT_COLOR_PALETTES
+
+    # 1. Redundant 'Temperature (Hot Red -> Cold Blue)' removed from Output palettes
+    assert "temperature_red_blue" not in OUTPUT_COLOR_PALETTES
+
+    session = StudioSession(session_id="v39-polish")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+
+    bl = session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    avg = session.add_block(tab.tab_id, "compute_average_waveform", input_var="runs_bl", output_var="avgs")
+    ft = session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    out = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="out_fig",
+        params={"source_vars": ["feats", "avgs"], "output_mode": "overlay"},
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+    assert out.last_error is None
+
+    # 2. Comment setting has clean label 'Comment' (no parentheses) and is at the very bottom of the inspector
+    tab.selected_block_id = bl.block_id
+    insp_tree = _to_json_tree(render_settings_inspector(session, tab))
+    insp_json = json.dumps(insp_tree)
+    assert '"label": "Comment"' in insp_json
+    assert "shown on card" not in insp_json
+    # Verify __comment__ is the last child of the inspector Stack
+    stack_children = insp_tree["props"]["children"]
+    assert "__comment__" in json.dumps(stack_children[-1])
+
+    # 3. Saved .pulselab bytes embed last_saved_path so upload-based reopen restores local save path too!
+    proj_file = save_project_file(session, tmp_path / "my_run_analysis.pulselab", title="v39 Path")
+    restored_from_upload = StudioSession(session_id="v39-upload")
+    load_project_bytes(restored_from_upload, proj_file.read_bytes(), filename="my_run_analysis.pulselab")
+    assert restored_from_upload.restored_project_path == str(proj_file.resolve())
+
+    # 4. Clean 'Figure Studio' naming (no 'Paper Mode' / 'Paper Figure' in UI text)
+    modal_json = json.dumps(_to_json_tree(build_figure_studio_modal()))
+    assert "Paper Mode" not in modal_json and "Paper Figure" not in modal_json
+    tab.selected_block_id = out.block_id
+    out_insp_json = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Paper Mode" not in out_insp_json and "Paper Figure" not in out_insp_json
+
+    # 5. Dynamic GridSpec Composer: templates, add same/new row, move, shift row, delete + zero duplicate IDs
+    src_vars = [tab.variables["feats"], tab.variables["avgs"]]
+    spec = ensure_paper_spec(out, src_vars, session)
+    assert spec["layout"] == "dynamic_grid"
+
+    apply_grid_template(spec, "overview_zoom_2")
+    assert len(spec["panels"]) == 3
+    assert [p["row"] for p in spec["panels"]] == [0, 1, 1]
+
+    new_idx = add_panel_to_spec(spec, new_row=True, clone_from=0)
+    assert new_idx == 3 and len(spec["panels"]) == 4 and spec["panels"][3]["row"] == 2
+
+    moved_idx = move_panel_in_spec(spec, 1, +1)
+    assert moved_idx == 2
+
+    shift_panel_row_in_spec(spec, 3, -1)
+    assert spec["panels"][3]["row"] == 1
+
+    rem_idx = remove_panel_from_spec(spec, 3)
+    assert len(spec["panels"]) == 3 and 0 <= rem_idx < 3
+
+    data_sources = collect_figure_data_sources(session, tab, out, src_vars)
+    ctrl_tree = _to_json_tree(render_figure_studio_controls(session, tab, out, spec, data_sources, ["area_vs", "peak_amplitude_v"]))
+    ctrl_ids: list[str] = []
+    _collect_all_ids(ctrl_tree, ctrl_ids)
+    assert len(ctrl_ids) == len(set(ctrl_ids)), "Duplicate DOM IDs in Dynamic GridSpec Figure Studio controls"
+    assert "Paper Mode" not in json.dumps(ctrl_tree)
+
+    # 6. Contextual Series tab: ±1σ wfm band hidden when only features selected, shown when waveforms selected
+    spec["panels"][0]["source_vars"] = ["feats"]
+    session.figure_studio_active_panel = 0
+    feats_only_json = json.dumps(_to_json_tree(render_figure_studio_controls(session, tab, out, spec, data_sources, ["area_vs"])), ensure_ascii=False)
+    assert "show_std_band" not in feats_only_json and "±1σ wfm band" not in feats_only_json
+
+    spec["panels"][0]["source_vars"] = ["avgs"]
+    wfm_json = json.dumps(_to_json_tree(render_figure_studio_controls(session, tab, out, spec, data_sources, ["area_vs"])), ensure_ascii=False)
+    assert "show_std_band" in wfm_json and "±1σ wfm band" in wfm_json
+
+
+def test_v310_versions_readonly_save_section_divider_and_update_new_fit(tmp_path: Path) -> None:
+    import pytest
+    from pulselab import CORE_VERSION, FIGURE_STUDIO_VERSION
+    from pulselab_studio import (
+        STUDIO_VERSION,
+        PendingVisualEdit,
+        is_directory_writable,
+        resolve_writable_project_dir,
+    )
+    from pulselab_studio.layout import render_card_footer
+
+    # 1. Project modal displays all 3 installed component versions cleanly
+    app = create_app()
+    layout_json = json.dumps(_to_json_tree(app.layout))
+    assert "Installed Versions" in layout_json
+    assert CORE_VERSION in layout_json
+    assert STUDIO_VERSION in layout_json
+    assert FIGURE_STUDIO_VERSION in layout_json
+
+    # 2. Read-only directory detection & fallback avoids failing when loaded_folder is read-only
+    ro_dir = tmp_path / "ro_mount"
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    try:
+        assert is_directory_writable(ro_dir) is False
+        resolved = resolve_writable_project_dir(ro_dir)
+        assert resolved != ro_dir
+        assert is_directory_writable(resolved) is True
+    finally:
+        ro_dir.chmod(0o755)
+
+    # 3. Section / Note card stands out cleanly as a section divider (indigo left accent & SECTION badge)
+    session = StudioSession(session_id="v310-ux")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    note = session.add_block(tab.tab_id, "section_note", params={"title": "Calibration Stage", "text": "Prepare cuts."})
+    bl = session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    ft = session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    hist = session.add_block(tab.tab_id, "histogram_view", input_var="feats", params={"metric": "area_vs"})
+    execute_tab_pipeline(session, tab.tab_id)
+
+    canvas_json = json.dumps(_to_json_tree(render_center_canvas(tab, session=session)))
+    assert "SECTION" in canvas_json
+    assert "#6366f1" in canvas_json
+
+    # 4. Viewer selection footer: NO 'LY Range'; shows 'Fit Range' initially, then 'Update Fit' + 'New Fit' once a fit targets it!
+    edit1 = PendingVisualEdit(
+        card_block_id=hist.block_id,
+        kind="selection_1d",
+        summary="X: [1e-9, 5e-9]",
+        payload={"input_kind": "features", "x_column": "area_vs", "x_min": 1e-9, "x_max": 5e-9},
+    )
+    session.stage_visual_edit(tab.tab_id, hist.block_id, edit1)
+    footer_before = json.dumps(_to_json_tree(render_card_footer(hist.block_id, edit1, "", tab=tab)))
+    assert "LY Range" not in footer_before
+    assert "Fit Range" in footer_before
+    assert "Update Fit" not in footer_before
+    assert "New Fit" not in footer_before
+
+    # Apply Fit Range -> creates first downstream curve_fit pointing at hist
+    session.apply_visual_edit(tab.tab_id, hist.block_id, target_action="fit_range")
+    execute_tab_pipeline(session, tab.tab_id)
+    fits_after_first = [b for b in tab.blocks if b.block_type == "curve_fit"]
+    assert len(fits_after_first) == 1
+    assert fits_after_first[0].params.get("source_plot_id") == hist.block_id
+
+    # Stage a second selection on the same histogram -> now offers 'Update Fit' + 'New Fit' (still no 'LY Range')!
+    edit2 = PendingVisualEdit(
+        card_block_id=hist.block_id,
+        kind="selection_1d",
+        summary="X: [6e-9, 9e-9]",
+        payload={"input_kind": "features", "x_column": "area_vs", "x_min": 6e-9, "x_max": 9e-9},
+    )
+    session.stage_visual_edit(tab.tab_id, hist.block_id, edit2)
+    footer_after = json.dumps(_to_json_tree(render_card_footer(hist.block_id, edit2, "", tab=tab)))
+    assert "LY Range" not in footer_after
+    assert "Update Fit" in footer_after
+    assert "New Fit" in footer_after
+
+    # Clicking 'Update Fit' updates existing fit in place (still 1 fit)
+    session.apply_visual_edit(tab.tab_id, hist.block_id, target_action="fit_range")
+    assert len([b for b in tab.blocks if b.block_type == "curve_fit"]) == 1
+    assert fits_after_first[0].params["fit_min"] == pytest.approx(6e-9)
+
+    # Clicking 'New Fit' creates a second curve_fit right after the first without overwriting the first!
+    edit3 = PendingVisualEdit(
+        card_block_id=hist.block_id,
+        kind="selection_1d",
+        summary="X: [1e-8, 2e-8]",
+        payload={"input_kind": "features", "x_column": "area_vs", "x_min": 1e-8, "x_max": 2e-8},
+    )
+    session.stage_visual_edit(tab.tab_id, hist.block_id, edit3)
+    session.apply_visual_edit(tab.tab_id, hist.block_id, target_action="new_fit")
+    fits_after_new = [b for b in tab.blocks if b.block_type == "curve_fit"]
+    assert len(fits_after_new) == 2
+    assert fits_after_new[0].params["fit_min"] == pytest.approx(6e-9)
+    assert fits_after_new[1].params["fit_min"] == pytest.approx(1e-8)
+
+
+
+

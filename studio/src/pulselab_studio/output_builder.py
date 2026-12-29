@@ -52,17 +52,6 @@ OUTPUT_COLOR_PALETTES: dict[str, dict[str, Any]] = {
             (1.00, (220, 38, 38)),   # Hot red
         ],
     },
-    "temperature_red_blue": {
-        "label": "Temperature (Hot Red → Cold Blue)",
-        "kind": "continuous",
-        "stops": [
-            (0.00, (220, 38, 38)),
-            (0.26, (251, 146, 60)),
-            (0.50, (226, 232, 240)),
-            (0.72, (56, 189, 248)),
-            (1.00, (37, 99, 235)),
-        ],
-    },
     "paper_okabe_ito": {
         "label": "Paper Colorblind-Safe (Okabe–Ito)",
         "kind": "discrete",
@@ -819,6 +808,26 @@ def build_output_inspector_controls(
     ]
 
     controls: list[Any] = [
+        dmc.Group(
+            [
+                dmc.Button(
+                    "Open Figure Studio",
+                    id={"type": "btn-open-figure-studio", "block_id": blk.block_id, "src": "inspector"},
+                    size="xs",
+                    color="indigo",
+                    variant="filled",
+                    style={"flex": 1},
+                ),
+            ],
+            gap=4,
+        ),
+        dmc.Switch(
+            id={"type": "param-switch-instant", "key": "paper_mode_enabled"},
+            label="Show Figure Studio preview on card",
+            checked=bool(p.get("paper_mode_enabled", False)),
+            size="xs",
+        ),
+        dmc.Divider(),
         dmc.SegmentedControl(
             id={"type": "param-instant", "key": "output_mode"},
             value=omode,

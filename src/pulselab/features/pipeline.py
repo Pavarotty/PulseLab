@@ -15,7 +15,7 @@ from pulselab.models.dataset import RunCollection, WaveformDataset
 from pulselab.models.features import FeatureCollection, PulseFeatures
 from pulselab.models.metadata import AcquisitionMetadata
 from pulselab.models.results import AverageWaveform
-from pulselab.processing.baseline import estimate_baseline
+from pulselab.processing.baseline import detect_anomalous_baselines, estimate_baseline
 
 
 def extract_standard_features(
@@ -28,27 +28,52 @@ def extract_standard_features(
     impedance_ohm: float | None = None,
     include_timing: bool = False,
     tot_threshold_v: float | None = None,
+    *,
+    baseline_fraction: float | None = None,
+    clamp_windows: bool = False,
+    include_baseline_deviation: bool = False,
 ) -> PulseFeatures:
     """Compose atomic extractors into a standardized PulseFeatures table.
 
-    Note: If baseline subtraction has not already been performed on ``dataset``,
-    ``baseline_v`` and ``baseline_std_v`` are still recorded when ``baseline_window_s``
-    is provided. For accurate peak and area extraction, call ``subtract_baseline`` first.
+    Supports both fixed time windows and leading-fraction baselines (``baseline_fraction``),
+    optional ``clamp_windows=True`` for heterogeneous-duration batches, and an optional
+    ``baseline_deviation_v`` diagnostic column (deviation from clean 5th/95th percentile).
     """
     data: dict[str, np.ndarray] = {
         "acquisition_id": np.arange(dataset.num_acquisitions, dtype=np.int64),
     }
 
-    if baseline_window_s is not None:
+    if baseline_fraction is not None:
         baseline_v, baseline_std_v = estimate_baseline(
-            dataset, window_start_s=baseline_window_s[0], window_end_s=baseline_window_s[1]
+            dataset, window_mode="fraction", fraction=float(baseline_fraction)
         )
         data["baseline_v"] = baseline_v
         data["baseline_std_v"] = baseline_std_v
+    elif baseline_window_s is not None:
+        baseline_v, baseline_std_v = estimate_baseline(
+            dataset,
+            window_start_s=baseline_window_s[0],
+            window_end_s=baseline_window_s[1],
+            clamp_to_axis=clamp_windows,
+        )
+        data["baseline_v"] = baseline_v
+        data["baseline_std_v"] = baseline_std_v
+    else:
+        baseline_v = None
+
+    if include_baseline_deviation:
+        if baseline_v is None:
+            baseline_v, _ = estimate_baseline(dataset, window_mode="fraction", fraction=0.05)
+        _, bl_dev = detect_anomalous_baselines(baseline_v, polarity=polarity)
+        data["baseline_deviation_v"] = bl_dev
 
     peak_start, peak_end = peak_window_s if peak_window_s is not None else (None, None)
     peak_amp, peak_time = _compute_peak_amplitude_and_time(
-        dataset, search_start_s=peak_start, search_end_s=peak_end, polarity=polarity
+        dataset,
+        search_start_s=peak_start,
+        search_end_s=peak_end,
+        polarity=polarity,
+        clamp_to_axis=clamp_windows,
     )
     data["peak_amplitude_v"] = peak_amp
     data["peak_time_s"] = peak_time
@@ -60,6 +85,7 @@ def extract_standard_features(
         gate_end_s=gate_end,
         method=integration_method,
         polarity=polarity,
+        clamp_to_axis=clamp_windows,
     )
     data["area_vs"] = area_vs
 
@@ -78,6 +104,7 @@ def extract_standard_features(
 
     extraction_params = {
         "baseline_window_s": baseline_window_s,
+        "baseline_fraction": baseline_fraction,
         "peak_window_s": peak_window_s,
         "integration_gate_s": integration_gate_s,
         "polarity": polarity,
@@ -85,6 +112,8 @@ def extract_standard_features(
         "impedance_ohm": effective_impedance,
         "include_timing": include_timing,
         "tot_threshold_v": tot_threshold_v,
+        "clamp_windows": clamp_windows,
+        "include_baseline_deviation": include_baseline_deviation,
     }
 
     return PulseFeatures(

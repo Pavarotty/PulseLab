@@ -18,9 +18,11 @@ from dash import ALL, Input, Output, Patch, State, ctx, dcc, no_update
 
 import pulselab as pl
 from pulselab_studio.codegen_export import build_multi_tab_export
+from pulselab_studio.figure_studio import register_figure_studio_callbacks
 from pulselab_studio.layout import (
     list_immediate_subfolders,
     render_card_footer,
+    render_catalog_modal_body,
     render_center_canvas,
     render_loaded_data_panel,
     render_pipeline_list,
@@ -29,7 +31,7 @@ from pulselab_studio.layout import (
     render_top_tab_strip,
     render_variables_inspector,
 )
-from pulselab_studio.models import COMPUTE_PRESETS, SessionStore
+from pulselab_studio.models import COMPUTE_PRESETS, SessionStore, StudioSession
 from pulselab_studio.pipeline import (
     compute_settings_status,
     execute_tab_pipeline,
@@ -39,9 +41,11 @@ from pulselab_studio.pipeline import (
     selection_changes_hybrid_lines,
 )
 from pulselab_studio.project_io import (
+    is_directory_writable,
     load_project_bytes,
     load_project_file,
     reimport_project_data,
+    resolve_writable_project_dir,
     save_project_file,
     serialize_session_to_project_bytes,
 )
@@ -153,6 +157,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
     @app.callback(
         Output("download-project", "data"),
         Output("project-io-status", "children", allow_duplicate=True),
+        Output("input-project-save-path", "value", allow_duplicate=True),
         Input("btn-download-project", "n_clicks"),
         Input("btn-save-project-path", "n_clicks"),
         State("input-project-filename", "value"),
@@ -172,7 +177,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         session_id: str,
     ):
         if not _has_real_click():
-            return no_update, no_update
+            return no_update, no_update, no_update
         session = store.get_or_create(session_id)
         trig = ctx.triggered_id
         try:
@@ -181,11 +186,27 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             prev_note = "with interactive previews" if include_previews else "structure only (no previews)"
 
             if trig == "btn-save-project-path":
+                redirected_from_ro = False
                 if not save_path_raw or not save_path_raw.strip():
-                    base_dir = Path(session.loaded_folder).expanduser() if session.loaded_folder else Path.cwd()
+                    base_dir = resolve_writable_project_dir(session.loaded_folder)
                     target_path = base_dir / fname
                 else:
                     target_path = Path(save_path_raw.strip()).expanduser()
+                    if target_path.exists() and target_path.is_dir():
+                        target_path = target_path / fname
+                    if not is_directory_writable(target_path.parent):
+                        # Never fail just because loaded_folder / mount is a read-only rclone Drive!
+                        in_ro_data = False
+                        if session.loaded_folder:
+                            try:
+                                lf = Path(session.loaded_folder).expanduser().resolve()
+                                tp = target_path.parent.resolve()
+                                in_ro_data = (tp == lf) or (lf in tp.parents)
+                            except OSError:
+                                in_ro_data = False
+                        if in_ro_data or StudioSession._detect_drive_mount_subpath(target_path.parent) is not None:
+                            target_path = resolve_writable_project_dir() / (target_path.name or fname)
+                            redirected_from_ro = True
                 saved = save_project_file(
                     session,
                     target_path,
@@ -193,7 +214,16 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     include_previews=bool(include_previews),
                 )
                 kb = saved.stat().st_size / 1024.0
-                return no_update, _alert(f"Saved directly to '{saved}' ({kb:.1f} KB, {prev_note}).", "teal")
+                if redirected_from_ro:
+                    return (
+                        no_update,
+                        _alert(
+                            f"Data mount is read-only — saved project locally to '{saved}' ({kb:.1f} KB, {prev_note}).",
+                            "teal",
+                        ),
+                        str(saved),
+                    )
+                return no_update, _alert(f"Saved directly to '{saved}' ({kb:.1f} KB, {prev_note}).", "teal"), str(saved)
 
             data_bytes = serialize_session_to_project_bytes(
                 session,
@@ -204,9 +234,10 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             return (
                 dcc.send_bytes(data_bytes, fname, type="application/octet-stream"),
                 _alert(f"Saved '{fname}' ({kb:.1f} KB, {prev_note}).", "teal"),
+                no_update,
             )
         except Exception as exc:
-            return no_update, _alert(str(exc), "red", title="Project Save Error")
+            return no_update, _alert(str(exc), "red", title="Project Save Error"), no_update
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
@@ -219,6 +250,8 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("switch-prefer-cache", "checked", allow_duplicate=True),
         Output("input-colab-data-dir", "value", allow_duplicate=True),
         Output("input-proj-title", "value", allow_duplicate=True),
+        Output("input-project-save-path", "value", allow_duplicate=True),
+        Output("input-project-filename", "value", allow_duplicate=True),
         Input("upload-project-file", "contents"),
         Input("btn-open-project-path", "n_clicks"),
         State("upload-project-file", "filename"),
@@ -238,12 +271,19 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         trig = ctx.triggered_id
         session = store.get_or_create(session_id)
         try:
+            opened_save_path: Any = no_update
             if trig == "upload-project-file":
                 if not upload_contents:
-                    return (no_update,) * 10
+                    return (no_update,) * 12
                 _header, b64_payload = upload_contents.split(",", 1) if "," in upload_contents else ("", upload_contents)
                 raw_bytes = base64.b64decode(b64_payload)
-                info = load_project_bytes(session, raw_bytes, filename=upload_filename or "project.pulselab")
+                fname_up = upload_filename or "project.pulselab"
+                info = load_project_bytes(session, raw_bytes, filename=fname_up)
+                if session.restored_project_path and is_directory_writable(Path(session.restored_project_path).parent):
+                    opened_save_path = session.restored_project_path
+                else:
+                    base_dir = resolve_writable_project_dir(session.loaded_folder)
+                    opened_save_path = str(base_dir / fname_up)
             elif trig == "btn-open-project-path":
                 if not _has_real_click() or not local_path or not local_path.strip():
                     return (
@@ -257,33 +297,37 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                         no_update,
                         no_update,
                         no_update,
+                        no_update,
+                        no_update,
                     )
                 info = load_project_file(session, local_path.strip())
+                cand_path = Path(session.restored_project_path or local_path.strip()).expanduser()
+                if is_directory_writable(cand_path.parent):
+                    opened_save_path = str(cand_path)
+                else:
+                    opened_save_path = str(resolve_writable_project_dir() / cand_path.name)
             else:
-                return (no_update,) * 10
+                return (no_update,) * 12
 
-            prev_txt = "with saved plot/table previews" if info["has_previews"] else "(structure only)"
-            notice = _alert(
-                f"Opened '{info['filename']}' ({info['num_tabs']} tab(s), {info['num_blocks']} block(s)) {prev_txt}. "
-                "Re-import the underlying data to edit settings or recompute.",
-                "orange",
-                title="Project Loaded — Data Re-import Required",
-            )
+            opened_stem = Path(str(info.get("filename") or "pulselab_project")).stem
+            # Keep re-import UI clean: only the top center banner & the Data tab 'Saved Project Data' card show it
             return (
                 _bump(rev),
-                notice,
+                "",
                 False,
-                notice,
+                "",
                 session.loaded_folder or no_update,
                 session.processed_dir or no_update,
                 session.folder_layout or "auto",
                 bool(session.prefer_processed_cache),
                 session.suggested_colab_data_dir or no_update,
                 info["title"] or no_update,
+                opened_save_path,
+                opened_stem or no_update,
             )
         except Exception as exc:
             err = _alert(str(exc), "red", title="Project Load Error")
-            return no_update, err, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update
+            return no_update, err, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update
 
     @app.callback(
         Output("rev-store", "data", allow_duplicate=True),
@@ -418,25 +462,228 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("select-discovered-file", "data"),
         Output("select-discovered-file", "value"),
         Output("data-status-alert", "children", allow_duplicate=True),
+        Output("folder-catalog-body", "children", allow_duplicate=True),
+        Output("modal-folder-catalog", "opened", allow_duplicate=True),
         Input("btn-scan-folder", "n_clicks"),
+        State("session-id-store", "data"),
         State("input-folder-path", "value"),
         State("input-folder-pattern", "value"),
         State("select-folder-layout", "value"),
         prevent_initial_call=True,
     )
-    def scan_folder_cb(_n, folder_path: str, pattern: str, folder_layout: str | None):
+    def scan_folder_cb(_n, session_id: str, folder_path: str, pattern: str, folder_layout: str | None):
+        session = store.get_or_create(session_id)
         try:
-            files = pl.discover_run_files(
+            rows = session.scan_folder_catalog(
                 folder_path or ".",
                 pattern=pattern or "*",
                 folder_layout=folder_layout or "auto",
             )
-            if not files:
-                return [], None, _alert("No supported oscilloscope or .npz files found.", "yellow")
-            opts = [{"value": str(p), "label": p.name} for p in files]
-            return opts, str(files[0]), _alert(f"Discovered {len(files)} run file(s).", "teal")
+            if not rows:
+                return [], None, _alert("No supported oscilloscope or .npz files found.", "yellow"), render_catalog_modal_body(session), False
+            opts = [{"value": r["path"], "label": r["filename"]} for r in rows]
+            n_warn = sum(1 for r in rows if r.get("warnings"))
+            warn_note = f" ({n_warn} flagged)" if n_warn else ""
+            return (
+                opts,
+                rows[0]["path"],
+                _alert(f"Scanned {len(rows)} run file(s){warn_note}. Review in Folder Catalog.", "teal"),
+                render_catalog_modal_body(session),
+                True,
+            )
         except Exception as exc:
-            return [], None, _alert(str(exc), "red", title="Scan Error")
+            return [], None, _alert(str(exc), "red", title="Scan Error"), no_update, False
+
+    @app.callback(
+        Output("folder-catalog-body", "children", allow_duplicate=True),
+        Output("modal-folder-catalog", "opened", allow_duplicate=True),
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("data-status-alert", "children", allow_duplicate=True),
+        Output("input-colab-data-dir", "value", allow_duplicate=True),
+        Input({"type": "chk-catalog-include", "filename": ALL}, "checked"),
+        Input({"type": "btn-catalog-action", "action": ALL}, "n_clicks"),
+        Input({"type": "btn-catalog-override", "filename": ALL}, "n_clicks"),
+        Input({"type": "cat-rule-switch", "key": ALL}, "checked"),
+        Input({"type": "cat-rule-input", "key": ALL}, "value"),
+        Input({"type": "cat-edit-field", "filename": ALL, "field": ALL}, "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        State("input-folder-path", "value"),
+        State("input-folder-pattern", "value"),
+        State("select-folder-layout", "value"),
+        State("input-processed-dir", "value"),
+        State("switch-prefer-cache", "checked"),
+        State("input-max-acquisitions", "value"),
+        prevent_initial_call=True,
+    )
+    def catalog_modal_actions_cb(
+        _chk_vals,
+        _btn_clicks,
+        _ov_clicks,
+        _rule_sw,
+        _rule_in,
+        _edit_vals,
+        session_id: str,
+        rev: dict[str, Any],
+        folder_path: str,
+        pattern: str,
+        folder_layout: str | None,
+        processed_dir: str | None,
+        prefer_cache: bool,
+        max_acq: Any,
+    ):
+        if not ctx.triggered or not isinstance(ctx.triggered_id, dict):
+            return no_update, no_update, no_update, no_update, no_update
+        trig = ctx.triggered_id
+        ttype = trig.get("type")
+        session = store.get_or_create(session_id)
+
+        if ttype == "chk-catalog-include":
+            fn = str(trig.get("filename") or "")
+            checked = bool(ctx.triggered[0].get("value"))
+            excl = set(session.excluded_catalog_files)
+            changed = False
+            if checked and fn in excl:
+                excl.discard(fn)
+                changed = True
+            elif not checked and fn not in excl:
+                excl.add(fn)
+                changed = True
+            if not changed:
+                return no_update, no_update, no_update, no_update, no_update
+            session.excluded_catalog_files = sorted(excl)
+            return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+
+        if ttype == "btn-catalog-override":
+            if not _has_real_click():
+                return no_update, no_update, no_update, no_update, no_update
+            fn = str(trig.get("filename") or "")
+            cur_ov = str(session.catalog_status_overrides.get(fn) or "")
+            if cur_ov in ("ok", "warn"):
+                session.catalog_status_overrides.pop(fn, None)
+            else:
+                row_match = next((r for r in session.folder_catalog if r.get("filename") == fn), None)
+                has_w = bool(row_match and row_match.get("warnings"))
+                session.catalog_status_overrides[fn] = "ok" if has_w else "warn"
+            return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+
+        if ttype == "cat-rule-switch":
+            rkey = str(trig.get("key") or "")
+            bval = bool(ctx.triggered[0].get("value"))
+            if bool(session.catalog_warning_rules.get(rkey)) == bval:
+                return no_update, no_update, no_update, no_update, no_update
+            session.catalog_warning_rules[rkey] = bval
+            return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+
+        if ttype == "cat-rule-input":
+            rkey = str(trig.get("key") or "")
+            sval = str(ctx.triggered[0].get("value") or "").strip()
+            if str(session.catalog_warning_rules.get(rkey) or "") == sval:
+                return no_update, no_update, no_update, no_update, no_update
+            session.catalog_warning_rules[rkey] = sval
+            return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+
+        if ttype == "cat-edit-field":
+            fn = str(trig.get("filename") or "")
+            fld = str(trig.get("field") or "")
+            raw_v = ctx.triggered[0].get("value")
+            txt = "" if raw_v is None else str(raw_v).strip()
+            ov = session.catalog_metadata_overrides.setdefault(fn, {})
+            if fld in ("resistance_ohm", "voltage_v"):
+                if not txt:
+                    parsed_v: Any = None
+                else:
+                    try:
+                        parsed_v = float(txt)
+                    except ValueError:
+                        return no_update, no_update, no_update, no_update, no_update
+            else:
+                parsed_v = txt
+            if ov.get(fld) == parsed_v and fld in ov:
+                return no_update, no_update, no_update, no_update, no_update
+            ov[fld] = parsed_v
+            session.evaluate_catalog_warnings()
+            # Only re-render when run_type changes (can affect grouping warnings) so typing never loses focus
+            if fld == "run_type":
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            return no_update, no_update, no_update, no_update, no_update
+
+        if ttype == "btn-catalog-action":
+            if not _has_real_click():
+                return no_update, no_update, no_update, no_update, no_update
+            action = str(trig.get("action") or "")
+            if action == "toggle_edit":
+                session.catalog_edit_mode = not bool(session.catalog_edit_mode)
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "toggle_rules":
+                session.catalog_override_open = not bool(session.catalog_override_open)
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "ack_all_warn":
+                session.evaluate_catalog_warnings()
+                for r in session.folder_catalog:
+                    if r.get("status") == "ok" and r.get("warnings"):
+                        session.catalog_status_overrides[r["filename"]] = "ok"
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "reset_overrides":
+                session.catalog_status_overrides.clear()
+                session.catalog_warning_rules.update(
+                    {
+                        "group_by_type": True,
+                        "check_duration": True,
+                        "check_dt": True,
+                        "check_unit": True,
+                        "check_pretrigger": True,
+                        "expected_duration_ns": "",
+                        "expected_dt_ns": "",
+                        "expected_unit": "",
+                    }
+                )
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "select_all":
+                session.excluded_catalog_files = []
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "exclude_warn":
+                session.evaluate_catalog_warnings()
+                session.excluded_catalog_files = sorted(
+                    {r["filename"] for r in session.folder_catalog if r.get("warnings") or r.get("status") != "ok"}
+                )
+                return render_catalog_modal_body(session), no_update, no_update, no_update, no_update
+            if action == "load_selected":
+                if processed_dir and processed_dir.strip():
+                    session.processed_dir = processed_dir.strip()
+                session.prefer_processed_cache = bool(prefer_cache)
+                session.folder_layout = folder_layout or "auto"
+                max_acq_int = int(max_acq) if max_acq not in (None, "") else None
+                try:
+                    was_restored = session.needs_data_reimport
+                    names = session.load_folder(
+                        folder_path or ".",
+                        pattern=pattern or "*",
+                        max_acquisitions=max_acq_int,
+                        folder_layout=session.folder_layout,
+                        processed_dir=session.processed_dir,
+                        prefer_processed_cache=session.prefer_processed_cache,
+                        exclude_files=session.excluded_catalog_files,
+                    )
+                    if was_restored:
+                        for tid in session.tab_order:
+                            execute_tab_pipeline(session, tid)
+                    else:
+                        execute_tab_pipeline(session, session.active_tab_id)
+                    hits = session.last_cache_hits
+                    hit_note = f" ({hits} from .npz cache, {len(names) - hits} raw)" if hits else ""
+                    excl_note = f" · skipped {len(session.excluded_catalog_files)} excluded" if session.excluded_catalog_files else ""
+                    return (
+                        no_update,
+                        False,
+                        _bump(rev),
+                        _alert(f"Loaded {len(names)} run(s){hit_note}{excl_note}.", "teal"),
+                        session.suggested_colab_data_dir,
+                    )
+                except Exception as exc:
+                    return no_update, no_update, no_update, _alert(str(exc), "red", title="Catalog Load Error"), no_update
+
+        return no_update, no_update, no_update, no_update, no_update
 
     @app.callback(
         Output("metadata-preview-code", "children"),
@@ -644,6 +891,74 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             session.set_run_metadata_value(rn, col, val)
             execute_tab_pipeline(session, session.active_tab_id)
             return _bump(rev, targets=["canvas", "inspector", "vars"]), no_update
+
+        return no_update, no_update
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("data-status-alert", "children", allow_duplicate=True),
+        Input({"type": "pt1000-param", "key": ALL}, "value"),
+        Input({"type": "btn-convert-pt1000", "idx": ALL}, "n_clicks"),
+        State({"type": "pt1000-param", "key": ALL}, "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def pt1000_converter_cb(_param_vals, _btn_clicks, _state_vals, session_id: str, rev: dict[str, Any]):
+        if not ctx.triggered or not isinstance(ctx.triggered_id, dict):
+            return no_update, no_update
+        trig = ctx.triggered_id
+        ttype = trig.get("type")
+        session = store.get_or_create(session_id)
+
+        if ttype == "pt1000-param":
+            key = str(trig.get("key") or "")
+            raw = ctx.triggered[0].get("value")
+            if key in ("source_col", "mode"):
+                val: Any = str(raw or "")
+                if session.pt1000_params.get(key) == val:
+                    return no_update, no_update
+                session.pt1000_params[key] = val
+                if key == "mode":
+                    return _bump(rev, targets=["data"]), no_update
+                return no_update, no_update
+            try:
+                num = float(str(raw).strip())
+            except (TypeError, ValueError):
+                return no_update, no_update
+            session.pt1000_params[key] = num
+            return no_update, no_update
+
+        if ttype == "btn-convert-pt1000":
+            if not _has_real_click():
+                return no_update, no_update
+            for item in ctx.states_list[0]:
+                k = str(item["id"]["key"])
+                v = item.get("value")
+                if k in ("source_col", "mode") and v is not None:
+                    session.pt1000_params[k] = str(v)
+                elif v not in (None, ""):
+                    try:
+                        session.pt1000_params[k] = float(str(v).strip())
+                    except ValueError:
+                        pass
+            try:
+                n_conv = session.convert_pt1000_metadata()
+                execute_tab_pipeline(session, session.active_tab_id)
+                if n_conv == 0:
+                    return no_update, _alert(
+                        f"No numeric resistance values found in column '{session.pt1000_params.get('source_col', 'resistance_ohm')}'.",
+                        "yellow",
+                    )
+                return (
+                    _bump(rev, targets=["data", "canvas", "inspector", "vars"]),
+                    _alert(
+                        f"Converted PT1000 → temperature_c & temperature_k for {n_conv} run(s) ({session.pt1000_params.get('mode', 'iec60751')}).",
+                        "teal",
+                    ),
+                )
+            except Exception as exc:
+                return no_update, _alert(str(exc), "red", title="PT1000 Conversion Error")
 
         return no_update, no_update
 
@@ -956,6 +1271,12 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         elif key == "__output_var__":
             if not session.rename_block_output_var(tab.tab_id, blk.block_id, str(val or "")):
                 return no_update, no_update
+        elif key == "__comment__":
+            new_c = str(val or "")
+            if new_c == blk.comment:
+                return no_update, no_update
+            blk.comment = new_c
+            return _bump(rev, targets=["canvas"]), no_update
         elif key == "__pin_output__":
             bval = bool(val)
             if bval == blk.pin_output:
@@ -993,7 +1314,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         else:
             if trig.get("type") == "param-switch-instant":
                 val = bool(val)
-            elif val is None and key in ("run_name", "calib_name", "x_column", "y_column", "y_err_column", "inspect_run", "active_edit_run"):
+            elif val is None and key in ("run_name", "calib_name", "x_column", "y_column", "y_err_column", "inspect_run", "active_edit_run", "ref_fit_var", "sipm_temp_factor_col"):
                 val = ""
             elif val is None and key in ("source_vars", "y_series", "y2_series", "metrics", "selected_names", "source_runs"):
                 val = []
@@ -1102,6 +1423,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     "window_samples": "Window [samples]",
                     "cutoff_mhz": "Low-Pass Cutoff [MHz]",
                     "threshold_fraction": "Threshold fraction",
+                    "fraction": "Leading baseline fraction",
                     "max_traces": "Max overlay traces",
                     "bins": "Histogram bins" if blk.block_type == "curve_fit" else "Bins",
                     "overlay_bins": "Histogram bins",
@@ -1201,7 +1523,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         if blk is None:
             return no_update, render_settings_status_bar("idle", "gray", "No block selected")
 
-        numeric_keys = {"x_min", "x_max", "y_min", "y_max", "fit_min", "fit_max"}
+        numeric_keys = {"x_min", "x_max", "y_min", "y_max", "fit_min", "fit_max", "range_start_ns", "range_end_ns", "impedance_ohm"}
         updates: dict[str, Any] = {}
         per_run_updates: dict[str, list[float | None]] = {}
 
@@ -1296,7 +1618,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
 
         session.stage_visual_edit(tab.tab_id, block_id, edit)
         if block_id in footer_ids:
-            footer_out[footer_ids.index(block_id)] = render_card_footer(block_id, edit, "")
+            footer_out[footer_ids.index(block_id)] = render_card_footer(block_id, edit, "", tab=tab)
 
         sel_blk = tab.get_block(tab.selected_block_id)
         status_ui = no_update
@@ -1309,13 +1631,13 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("rev-store", "data", allow_duplicate=True),
         Input({"type": "btn-card-apply", "block_id": ALL}, "n_clicks"),
         Input({"type": "btn-card-apply-fit", "block_id": ALL}, "n_clicks"),
-        Input({"type": "btn-card-apply-ly", "block_id": ALL}, "n_clicks"),
+        Input({"type": "btn-card-new-fit", "block_id": ALL}, "n_clicks"),
         Input({"type": "btn-card-discard", "block_id": ALL}, "n_clicks"),
         State("session-id-store", "data"),
         State("rev-store", "data"),
         prevent_initial_call=True,
     )
-    def commit_or_discard_card_visual_cb(_a, _af, _al, _d, session_id: str, rev: dict[str, Any]):
+    def commit_or_discard_card_visual_cb(_a, _af, _anf, _d, session_id: str, rev: dict[str, Any]):
         if not _has_real_click() or not isinstance(ctx.triggered_id, dict):
             return no_update
         session = store.get_or_create(session_id)
@@ -1331,7 +1653,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         action_map = {
             "btn-card-apply": "cut",
             "btn-card-apply-fit": "fit_range",
-            "btn-card-apply-ly": "ly_range",
+            "btn-card-new-fit": "new_fit",
         }
         session.apply_visual_edit(tab.tab_id, bid, target_action=action_map.get(ttype, "cut"))
         execute_tab_pipeline(session, tab.tab_id)
@@ -1429,10 +1751,16 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                         "borderColor": "#228be6",
                         "borderWidth": "2px",
                         "borderLeft": "4px solid #228be6",
-                        "backgroundColor": "var(--pl-bg-subtle)",
+                        "backgroundColor": "rgba(99, 102, 241, 0.13)",
+                        "marginTop": "6px",
                     }
                     if is_sel
-                    else {"borderLeft": "4px solid #868e96", "backgroundColor": "var(--pl-bg-subtle)"}
+                    else {
+                        "borderColor": "rgba(99, 102, 241, 0.36)",
+                        "borderLeft": "4px solid #6366f1",
+                        "backgroundColor": "rgba(99, 102, 241, 0.08)",
+                        "marginTop": "6px",
+                    }
                 )
             elif blk and not blk.produces_plot:
                 bg = "var(--pl-bg-error)" if blk.last_error else "var(--pl-bg-subtle)"
@@ -1810,3 +2138,6 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                 "yellow",
             ),
         )
+
+    # 10. Figure Studio modal callbacks
+    register_figure_studio_callbacks(app, store)

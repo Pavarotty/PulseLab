@@ -12,6 +12,7 @@ from pulselab.models.results import HistogramResult
 DEFAULT_FEATURE_UNITS: dict[str, str] = {
     "baseline_v": "V",
     "baseline_std_v": "V",
+    "baseline_deviation_v": "V",
     "peak_amplitude_v": "V",
     "peak_time_s": "s",
     "area_vs": "V·s",

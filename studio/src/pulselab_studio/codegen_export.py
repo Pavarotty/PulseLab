@@ -142,6 +142,8 @@ def _model_fn_expr(model_choice: str, num_peaks: int, with_lin_bg: bool) -> str:
         return "pl.gaussian_model"
     if model_choice == "gaussian_linear":
         return "pl.gaussian_plus_linear_model"
+    if model_choice == "gaussian_exp":
+        return "pl.gaussian_plus_exponential_model"
     if model_choice == "multi_gaussian":
         return f"pl.make_multi_gaussian_model({num_peaks}, with_linear_background={with_lin_bg!r})[0]"
     if model_choice == "exponential":
@@ -181,8 +183,13 @@ def _emit_tab_chunks(
     local_vars["raw_runs"] = (raw_py_var, "runs")
     latest_runs_py = raw_py_var
 
-    def _emit_code_cell(cell_lines: list[str]) -> None:
-        body = "\n".join(cell_lines).strip()
+    def _emit_code_cell(cell_lines: list[str], comment: str = "") -> None:
+        prefix_lines: list[str] = []
+        clean_comment = str(comment or "").strip()
+        if clean_comment:
+            for idx_c, cline in enumerate(clean_comment.splitlines()):
+                prefix_lines.append(f"# Note: {cline}" if idx_c == 0 else f"#       {cline}")
+        body = "\n".join([*prefix_lines, *cell_lines]).strip()
         if body:
             chunks.append(("code", body))
 
@@ -261,7 +268,7 @@ def _emit_tab_chunks(
                     shared_var_map[blk.output_var] = (out_py, out_kind)
                 if out_kind == "runs":
                     latest_runs_py = out_py
-            _emit_code_cell(lines)
+            _emit_code_cell(lines, comment=blk.comment)
             continue
 
         # Output cell (consumes multiple variables)
@@ -413,11 +420,39 @@ def _emit_tab_chunks(
                         lines.append(f"    {fig_var}.add_trace(go.Scatter(x=_avg.time_axis_s * 1e9, y=_avg.mean_voltage_v, mode='lines', name=f'{sv}:{{_rn}}'))")
                 lines.append(f"{fig_var}.show()")
 
+            if bool(p.get("paper_mode_enabled", False)) and isinstance(p.get("paper_spec"), dict) and p["paper_spec"]:
+                paper_var = f"paper_fig_{slug}_{fig_idx}"
+                spec_var = f"_paper_spec_{slug}_{fig_idx}"
+                src_map_var = f"_paper_sources_{slug}_{fig_idx}"
+                # Collect all variables referenced in paper_spec panels + Output source_vars
+                ref_vars: list[str] = list(src_names)
+                for pcfg in (p["paper_spec"].get("panels") or []):
+                    for sv in (pcfg.get("source_vars") or []):
+                        if sv not in ref_vars and (sv in local_vars or sv in shared_var_map):
+                            ref_vars.append(sv)
+                if blk.output_var and blk.output_var not in ref_vars:
+                    ref_vars.append(blk.output_var)
+                lines.append("")
+                lines.append("# Figure Studio")
+                lines.append(f"{spec_var} = {p['paper_spec']!r}")
+                lines.append(f"{src_map_var} = {{")
+                for sv in ref_vars:
+                    if sv == blk.output_var:
+                        lines.append(f"    {sv!r}: {{'kind': 'table', 'value': {out_py or '_out_df'}, 'metadata': {{}}}},")
+                    elif sv in local_vars or sv in shared_var_map:
+                        sv_py, sv_kind = local_vars.get(sv) or shared_var_map[sv]
+                        lines.append(f"    {sv!r}: {{'kind': {sv_kind!r}, 'value': {sv_py}, 'metadata': {{}}}},")
+                lines.append("}")
+                lines.append(
+                    f"{paper_var} = pl.build_matplotlib_figure({spec_var}, {src_map_var}, run_metadata=run_metadata)"
+                )
+                lines.append(f"# pl.export_matplotlib_figure({paper_var}, '{paper_var}.pdf', dpi=300)")
+
             if blk.output_var:
                 local_vars[blk.output_var] = (out_py, "table")
                 if blk.pin_output:
                     shared_var_map[blk.output_var] = (out_py, "table")
-            _emit_code_cell(lines)
+            _emit_code_cell(lines, comment=blk.comment)
             continue
 
         in_py, in_kind = _resolve_py_input(blk)
@@ -437,15 +472,28 @@ def _emit_tab_chunks(
         emitted_out_kind = blk.output_kind
 
         if btype == "baseline_subtraction":
+            wmode = str(p.get("window_mode") or "time")
+            clamp_ax = bool(p.get("clamp_to_axis", True))
             lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
-            lines.append(
-                f"{out_py} = {in_py}.apply(\n"
-                f"    pl.subtract_baseline,\n"
-                f"    window_start_s={_ns_expr(p.get('window_start_ns'))},\n"
-                f"    window_end_s={_ns_expr(p.get('window_end_ns'))},\n"
-                f"    method={p.get('method', 'median')!r},\n"
-                ")"
-            )
+            if wmode == "fraction":
+                lines.append(
+                    f"{out_py} = {in_py}.apply(\n"
+                    f"    pl.subtract_baseline,\n"
+                    f"    window_mode='fraction',\n"
+                    f"    fraction={float(p.get('fraction') or 0.05)!r},\n"
+                    f"    method={p.get('method', 'median')!r},\n"
+                    ")"
+                )
+            else:
+                lines.append(
+                    f"{out_py} = {in_py}.apply(\n"
+                    f"    pl.subtract_baseline,\n"
+                    f"    window_start_s={_ns_expr(p.get('window_start_ns'))},\n"
+                    f"    window_end_s={_ns_expr(p.get('window_end_ns'))},\n"
+                    f"    method={p.get('method', 'median')!r},\n"
+                    f"    clamp_to_axis={clamp_ax!r},\n"
+                    ")"
+                )
             latest_runs_py = out_py
 
         elif btype == "invert_polarity":
@@ -473,6 +521,9 @@ def _emit_tab_chunks(
                 f"    method={p.get('method', 'leading_edge')!r},\n"
                 f"    threshold_fraction={float(p.get('threshold_fraction') or 0.5)!r},\n"
                 f"    polarity={p.get('polarity', 'positive')!r},\n"
+                f"    set_zero_at_crossing={bool(p.get('set_zero_at_crossing', False))!r},\n"
+                f"    subsample_interpolation={bool(p.get('subsample_interpolation', False))!r},\n"
+                f"    pre_trigger_fraction={float(p.get('pre_trigger_fraction') or 0.10)!r},\n"
                 ")"
             )
             latest_runs_py = out_py
@@ -484,6 +535,32 @@ def _emit_tab_chunks(
                 f"    pl.crop_time_window,\n"
                 f"    start_s={_ns_expr(p.get('start_ns'))},\n"
                 f"    end_s={_ns_expr(p.get('end_ns'))},\n"
+                f"    clamp_to_axis={bool(p.get('clamp_to_axis', False))!r},\n"
+                ")"
+            )
+            latest_runs_py = out_py
+
+        elif btype == "resample_grid":
+            dt_mode = str(p.get("dt_mode") or "coarsest")
+            rng_mode = str(p.get("range_mode") or "intersection")
+            tdt = _ns_expr(p.get("target_dt_ns")) if (dt_mode == "explicit" and p.get("target_dt_ns") not in (None, "")) else "None"
+            rs, re_ = p.get("range_start_ns"), p.get("range_end_ns")
+            tr_expr = (
+                f"({_ns_expr(rs)}, {_ns_expr(re_)})"
+                if (rng_mode == "explicit" and (rs not in (None, "") or re_ not in (None, "")))
+                else "None"
+            )
+            lines.append(f"# [{blk.label}] {in_py} -> {out_py}")
+            lines.append(
+                f"{out_py} = pl.standardize_run_grid(\n"
+                f"    {in_py},\n"
+                f"    dt_mode={dt_mode!r},\n"
+                f"    target_dt_s={tdt},\n"
+                f"    range_mode={rng_mode!r},\n"
+                f"    time_range_s={tr_expr},\n"
+                f"    fill_value={float(p.get('fill_value') if p.get('fill_value') is not None else 0.0)!r},\n"
+                f"    normalize_units={bool(p.get('normalize_units', True))!r},\n"
+                f"    scale_factor={float(p.get('scale_factor') if p.get('scale_factor') not in (None, '') else 1.0)!r},\n"
                 ")"
             )
             latest_runs_py = out_py
@@ -497,12 +574,19 @@ def _emit_tab_chunks(
                 lines.append(f"{out_py} = pl.compute_multi_run_average_waveforms({in_py})")
 
         elif btype == "extract_features":
+            gmode = str(p.get("gate_mode") or "window")
             bl_blk = tab.find_first_block("baseline_subtraction")
+            bl_is_frac = bool(bl_blk and bl_blk.params.get("window_mode") == "fraction")
+            bl_frac_expr = repr(float(bl_blk.params.get("fraction") or 0.05)) if bl_is_frac else "None"
             bl_expr = (
                 f"({_ns_expr(bl_blk.params.get('window_start_ns'))}, {_ns_expr(bl_blk.params.get('window_end_ns'))})"
-                if bl_blk
+                if (bl_blk and not bl_is_frac)
                 else "None"
             )
+            pk_expr = "None" if gmode == "full_record" else f"({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))})"
+            gt_expr = "None" if gmode == "full_record" else f"({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))})"
+            imp_val = p.get("impedance_ohm")
+            imp_expr = repr(float(imp_val)) if imp_val not in (None, "") else "None"
             lines.append(f"# [{blk.label} ({in_kind})] {in_py} -> {out_py}")
             if in_kind == "runs":
                 emitted_out_kind = "features"
@@ -510,11 +594,15 @@ def _emit_tab_chunks(
                     f"{out_py} = pl.extract_features_for_runs(\n"
                     f"    {in_py},\n"
                     f"    baseline_window_s={bl_expr},\n"
-                    f"    peak_window_s=({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))}),\n"
-                    f"    integration_gate_s=({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))}),\n"
+                    f"    baseline_fraction={bl_frac_expr},\n"
+                    f"    peak_window_s={pk_expr},\n"
+                    f"    integration_gate_s={gt_expr},\n"
                     f"    polarity={p.get('polarity', 'positive')!r},\n"
                     f"    integration_method={p.get('integration_method', 'trapezoid')!r},\n"
+                    f"    impedance_ohm={imp_expr},\n"
                     f"    include_timing={bool(p.get('include_timing', False))!r},\n"
+                    f"    clamp_windows={bool(p.get('clamp_windows', True))!r},\n"
+                    f"    include_baseline_deviation={bool(p.get('include_baseline_deviation', False))!r},\n"
                     ")"
                 )
             elif in_kind == "average_waveforms":
@@ -523,8 +611,8 @@ def _emit_tab_chunks(
                     f"{out_py} = pl.extract_average_waveform_features(\n"
                     f"    {in_py},\n"
                     f"    baseline_window_s={bl_expr},\n"
-                    f"    peak_window_s=({_ns_expr(p.get('peak_start_ns'))}, {_ns_expr(p.get('peak_end_ns'))}),\n"
-                    f"    integration_gate_s=({_ns_expr(p.get('gate_start_ns'))}, {_ns_expr(p.get('gate_end_ns'))}),\n"
+                    f"    peak_window_s={pk_expr},\n"
+                    f"    integration_gate_s={gt_expr},\n"
                     f"    polarity={p.get('polarity', 'positive')!r},\n"
                     f"    integration_method={p.get('integration_method', 'trapezoid')!r},\n"
                     f"    include_timing={bool(p.get('include_timing', False))!r},\n"
@@ -622,19 +710,58 @@ def _emit_tab_chunks(
                     shared_var_map[excl_logical] = (excl_py, in_kind)
 
         elif btype == "merge_runs":
+            emitted_out_kind = in_kind
             src_runs = list(p.get("source_runs") or [])
             merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
             replace_orig = bool(p.get("replace_originals", False))
             save_npz = bool(p.get("save_npz", False))
             emit_standalone = bool(p.get("emit_standalone_var", False))
-            lines.append(f"# [Merge Runs] {src_runs!r} -> {merged_name!r} in {out_py}")
+            lines.append(f"# [Merge Runs ({in_kind})] {src_runs!r} -> {merged_name!r} in {out_py}")
             if not src_runs:
                 lines.append(f"{out_py} = {in_py}  # Select runs in Merge Runs")
-            else:
+            elif in_kind == "features":
                 lines.extend(
                     [
                         f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
-                        f"_merged_ds = pl.merge_datasets([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True)",
+                        f"_merged_ft = pl.merge_features([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True)",
+                        "_merge_set = set(_merge_src)",
+                        f"{out_py} = pl.FeatureCollection()",
+                        "_inserted = False",
+                        f"for _rn, _ft in {in_py}.items():",
+                        f"    if {replace_orig!r} and _rn in _merge_set:",
+                        "        if not _inserted:",
+                        f"            {out_py}.add(_merged_ft, name={merged_name!r})",
+                        "            _inserted = True",
+                        "        continue",
+                        f"    if _rn == {merged_name!r}:",
+                        "        continue",
+                        f"    {out_py}.add(_ft, name=_rn)",
+                        "if not _inserted:",
+                        f"    {out_py}.add(_merged_ft, name={merged_name!r})",
+                    ]
+                )
+                if emit_standalone:
+                    raw_sv = str(p.get("standalone_var") or "").strip()
+                    sv_logical = (
+                        slugify_identifier(raw_sv, default="")
+                        if raw_sv
+                        else slugify_identifier(merged_name, default="merged_features")
+                    )
+                    if sv_logical == blk.output_var:
+                        sv_logical = f"{sv_logical}_single"
+                    sv_py = _py_out(sv_logical, blk.pin_output)
+                    lines.append(f"{sv_py} = pl.FeatureCollection({{{merged_name!r}: _merged_ft}})")
+                    local_vars[sv_logical] = (sv_py, "features")
+                    if blk.pin_output:
+                        shared_var_map[sv_logical] = (sv_py, "features")
+            else:
+                resamp_mode = str(p.get("resample_mode") or "none")
+                rng_mode = str(p.get("range_mode") or "intersection")
+                fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+                lines.extend(
+                    [
+                        f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
+                        f"_merged_ds = pl.merge_datasets([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True, resample={resamp_mode!r}, range_mode={rng_mode!r}, fill_value={fill_val!r})",
                         "_merge_set = set(_merge_src)",
                         f"{out_py} = pl.RunCollection()",
                         "_inserted = False",
@@ -668,7 +795,7 @@ def _emit_tab_chunks(
                     local_vars[sv_logical] = (sv_py, "runs")
                     if blk.pin_output:
                         shared_var_map[sv_logical] = (sv_py, "runs")
-            latest_runs_py = out_py
+                latest_runs_py = out_py
 
         elif btype == "visual_cut":
             cmode = resolve_visual_cut_mode(in_kind, p.get("cut_mode"))
@@ -697,6 +824,11 @@ def _emit_tab_chunks(
                 latest_runs_py = out_py
             elif in_kind == "features":
                 faxes = resolve_visual_cut_axes(p.get("feature_axes"), p.get("cut_mode"))
+                rel_mode = str(p.get("relative_mode") or "absolute")
+                ref_fit_name = str(p.get("ref_fit_var") or "").strip()
+                ref_param = str(p.get("ref_param") or "mean")
+                rel_lo = p.get("rel_lo")
+                rel_hi = p.get("rel_hi")
                 xc, yc = p.get("x_column", "area_vs"), p.get("y_column", "peak_amplitude_v")
                 x_min = p.get("x_min") if p.get("use_x_min", False) else None
                 x_max = p.get("x_max") if p.get("use_x_max", False) else None
@@ -708,7 +840,24 @@ def _emit_tab_chunks(
                 if sync_runs:
                     lines.append(f"{runs_out_py} = pl.RunCollection()")
                 lines.append(f"for _rn, _ft in {in_py}.items():")
-                if faxes == "2d_box":
+                if rel_mode in ("fit_multiplier", "fit_sigma") and ref_fit_name and (ref_fit_name in local_vars or ref_fit_name in shared_var_map):
+                    rf_py, rf_kind = local_vars.get(ref_fit_name) or shared_var_map[ref_fit_name]
+                    lines.append(f"    _fr_ref = {rf_py}.get(_rn) if {rf_kind == 'fit_collection'!r} else {rf_py}")
+                    lines.append(f"    if _fr_ref is None or {ref_param!r} not in _fr_ref.parameters:")
+                    lines.append("        continue")
+                    if rel_mode == "fit_sigma":
+                        lines.append(
+                            f"    _raw_m = pl.filter_by_relative_reference(_ft, {xc!r}, _fr_ref.parameters[{ref_param!r}], "
+                            f"sigma_value=_fr_ref.parameters['sigma'], low_sigma={float(rel_lo) if rel_lo is not None else 1.0!r}, "
+                            f"high_sigma={float(rel_hi) if rel_hi is not None else 1.0!r}, invert=False)"
+                        )
+                    else:
+                        lines.append(
+                            f"    _raw_m = pl.filter_by_relative_reference(_ft, {xc!r}, _fr_ref.parameters[{ref_param!r}], "
+                            f"low_factor={float(rel_lo) if rel_lo is not None else None!r}, "
+                            f"high_factor={float(rel_hi) if rel_hi is not None else None!r}, invert=False)"
+                        )
+                elif faxes == "2d_box":
                     lines.append(f"    _raw_m = pl.filter_by_2d_box(_ft, {xc!r}, {yc!r}, ({x_min!r}, {x_max!r}), ({y_min!r}, {y_max!r}), invert=False)")
                 elif faxes == "1d_y":
                     lines.append(f"    _raw_m = pl.filter_by_feature_range(_ft, {yc!r}, min_value={y_min!r}, max_value={y_max!r}, invert=False)")
@@ -900,6 +1049,8 @@ def _emit_tab_chunks(
                         lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_linear_background=False, use_poisson_errors={use_err!r})")
                     elif mchoice == "gaussian_linear":
                         lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_linear_background=True, use_poisson_errors={use_err!r})")
+                    elif mchoice == "gaussian_exp":
+                        lines.append(f"    {out_py}[_rn] = pl.fit_gaussian_peak(_h, fit_range=_rng, with_exponential_background=True, use_poisson_errors={use_err!r})")
                     elif mchoice == "multi_gaussian":
                         lines.append(f"    {out_py}[_rn] = pl.fit_multi_gaussian_peaks(_h, num_peaks={num_peaks}, fit_range=_rng, with_linear_background={with_bg!r}, use_poisson_errors={use_err!r})")
                     else:
@@ -922,6 +1073,8 @@ def _emit_tab_chunks(
                         lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background=False, use_poisson_errors={use_err!r})")
                     elif mchoice == "gaussian_linear":
                         lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_linear_background=True, use_poisson_errors={use_err!r})")
+                    elif mchoice == "gaussian_exp":
+                        lines.append(f"{out_py} = pl.fit_gaussian_peak(fit_hist_{fig_idx}, fit_range={fr_expr}, with_exponential_background=True, use_poisson_errors={use_err!r})")
                     elif mchoice == "multi_gaussian":
                         lines.append(f"{out_py} = pl.fit_multi_gaussian_peaks(fit_hist_{fig_idx}, num_peaks={num_peaks}, fit_range={fr_expr}, with_linear_background={with_bg!r}, use_poisson_errors={use_err!r})")
                     else:
@@ -944,15 +1097,33 @@ def _emit_tab_chunks(
                 # Average waveforms / runs
                 fr_s = f"({_ns_expr(fmin)}, {_ns_expr(fmax)})" if (fmin is not None and fmax is not None) else "None"
                 avg_src = in_py if in_kind == "average_waveforms" else f"pl.compute_multi_run_average_waveforms({in_py})"
+                peak_rel = bool(p.get("peak_relative_start", False))
+                off_mode = str(p.get("peak_offset_mode") or "samples")
+                off_val = float(p.get("peak_offset_val") if p.get("peak_offset_val") not in (None, "") else 5.0)
+                pk_kw = ""
+                if peak_rel:
+                    if off_mode == "samples":
+                        pk_kw = f", start_after_peak_samples={int(round(off_val))}"
+                    else:
+                        pk_kw = f", start_after_peak_s={round(off_val * 1e-9, 13)!r}"
+                guess_expr = (
+                    "pl.estimate_double_exponential_guess(_avg.time_axis_s, _avg.mean_voltage_v)[0]"
+                    if mchoice == "double_exponential"
+                    else "{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}"
+                )
                 if is_batch_fit:
                     lines.append(f"_avgs_{fig_idx} = {avg_src}")
-                    lines.append(f"{out_py} = {{_rn: pl.fit_average_waveform(_avg, model_fn={mfn}, initial_guess={{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}}, fit_range={fr_s}, use_sem_errors={use_err!r}) for _rn, _avg in _avgs_{fig_idx}.items()}}")
+                    lines.append(
+                        f"{out_py} = {{_rn: pl.fit_average_waveform(_avg, model_fn={mfn}, initial_guess={guess_expr}, fit_range={fr_s}, use_sem_errors={use_err!r}{pk_kw}) for _rn, _avg in _avgs_{fig_idx}.items()}}"
+                    )
                 else:
                     lines.append(f"_avgs_{fig_idx} = {avg_src}")
-                    lines.append(f"_avg0 = next(iter(_avgs_{fig_idx}.values()))")
-                    lines.append(f"{out_py} = pl.fit_average_waveform(_avg0, model_fn={mfn}, initial_guess={{'amplitude': 0.03, 'tau': 40e-9, 'offset': 0.0}}, fit_range={fr_s}, use_sem_errors={use_err!r})")
+                    lines.append(f"_avg = next(iter(_avgs_{fig_idx}.values()))")
+                    lines.append(
+                        f"{out_py} = pl.fit_average_waveform(_avg, model_fn={mfn}, initial_guess={guess_expr}, fit_range={fr_s}, use_sem_errors={use_err!r}{pk_kw})"
+                    )
                     lines.append(f"print({out_py}.summary_text())")
-                    lines.append(f"{fig_var} = pl.plot_average_waveform(_avg0, fit_result={out_py})")
+                    lines.append(f"{fig_var} = pl.plot_average_waveform(_avg, fit_result={out_py})")
                     lines.append(f"{fig_var}.show()")
 
         elif btype == "single_cell_calibration":
@@ -1016,8 +1187,59 @@ def _emit_tab_chunks(
             fmin, fmax = p.get("fit_min"), p.get("fit_max")
             fr_expr = repr((float(fmin), float(fmax))) if (fmin is not None and fmax is not None) else "None"
             pde = float(p["pde"]) if (p.get("use_pde") and p.get("pde")) else None
+            energy_kev = float(p.get("energy_kev") or 511.0)
+            geom_factor = float(p.get("geometric_factor") if p.get("geometric_factor") not in (None, "") else 1.0)
+            tfac_col = str(p.get("sipm_temp_factor_col") or "").strip()
+            tfac_const = float(p.get("sipm_temp_factor_const") if p.get("sipm_temp_factor_const") not in (None, "") else 1.0)
+            syst_rel = max(0.0, float(p.get("systematic_rel_pct") if p.get("systematic_rel_pct") not in (None, "") else 0.0)) / 100.0
+            with_exp_bg = bool(p.get("with_exp_bg", False))
+            with_lin_bg = bool(p.get("with_linear_bg", True)) and not with_exp_bg
+            tfac_expr = (
+                f"float(run_metadata.get(_rn, {{}}).get({tfac_col!r}, {tfac_const!r}))"
+                if tfac_col
+                else repr(tfac_const)
+            )
             lines.append("# [WIP] Photoelectron conversion & crystal light yield")
-            if is_batch_ly:
+            if in_kind in ("fit", "fit_collection"):
+                fit_param = str(p.get("fit_param") or "mean")
+                if in_kind == "fit_collection":
+                    lines.extend(
+                        [
+                            f"{out_py} = {{}}",
+                            f"for _rn, _fr in {in_py}.items():",
+                            f"    _cal = {cvar}.get(_rn, next(iter({cvar}.values()))) if isinstance({cvar}, dict) else {cvar}",
+                            f"    {out_py}[_rn] = pl.compute_light_yield(",
+                            f"        total_signal_value=float(_fr.parameters[{fit_param!r}]),",
+                            f"        total_signal_uncertainty=float(_fr.uncertainties.get({fit_param!r}, 0.0)),",
+                            "        single_cell_calibration=_cal,",
+                            f"        energy_kev={energy_kev!r},",
+                            f"        photon_detection_efficiency={pde!r},",
+                            "        run_name=_rn,",
+                            f"        geometric_factor={geom_factor!r},",
+                            f"        sipm_temp_factor={tfac_expr},",
+                            f"        systematic_rel_uncertainty={syst_rel!r},",
+                            "    )",
+                        ]
+                    )
+                else:
+                    lines.extend(
+                        [
+                            f"_rn = {in_py}.model_name",
+                            f"_cal = next(iter({cvar}.values())) if isinstance({cvar}, dict) else {cvar}",
+                            f"{out_py} = pl.compute_light_yield(",
+                            f"    total_signal_value=float({in_py}.parameters[{fit_param!r}]),",
+                            f"    total_signal_uncertainty=float({in_py}.uncertainties.get({fit_param!r}, 0.0)),",
+                            "    single_cell_calibration=_cal,",
+                            f"    energy_kev={energy_kev!r},",
+                            f"    photon_detection_efficiency={pde!r},",
+                            f"    geometric_factor={geom_factor!r},",
+                            f"    sipm_temp_factor={tfac_const!r},",
+                            f"    systematic_rel_uncertainty={syst_rel!r},",
+                            ")",
+                            f"print({out_py}.summary_text())",
+                        ]
+                    )
+            elif is_batch_ly:
                 lines.extend(
                     [
                         f"{out_py} = {{}}",
@@ -1027,10 +1249,14 @@ def _emit_tab_chunks(
                         "        _ft,",
                         "        single_cell_calibration=_cal,",
                         f"        photopeak_fit_range={fr_expr},",
-                        f"        energy_kev={float(p.get('energy_kev') or 511.0)!r},",
-                        f"        with_linear_background={bool(p.get('with_linear_bg', True))!r},",
+                        f"        energy_kev={energy_kev!r},",
+                        f"        with_linear_background={with_lin_bg!r},",
+                        f"        with_exponential_background={with_exp_bg!r},",
                         f"        bins={int(p.get('bins') or 120)},",
                         f"        photon_detection_efficiency={pde!r},",
+                        f"        geometric_factor={geom_factor!r},",
+                        f"        sipm_temp_factor={tfac_expr},",
+                        f"        systematic_rel_uncertainty={syst_rel!r},",
                         "    )",
                         f"    {out_py}[_rn] = _ly",
                     ]
@@ -1038,17 +1264,22 @@ def _emit_tab_chunks(
             else:
                 rn = p.get("run_name")
                 rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
+                lines.append(f"_rn = {rn_expr}")
                 if p.get("add_pe_column", True):
-                    lines.append(f"{in_py}.add(pl.add_photoelectron_column({in_py}[{rn_expr}], {cvar}), name={rn_expr})")
+                    lines.append(f"{in_py}.add(pl.add_photoelectron_column({in_py}[_rn], {cvar}), name=_rn)")
                 lines.append(
                     f"{out_py}, ly_hist_{fig_idx}, ly_fit_{fig_idx} = pl.compute_light_yield_from_photopeak(\n"
-                    f"    {in_py}[{rn_expr}],\n"
+                    f"    {in_py}[_rn],\n"
                     f"    single_cell_calibration={cvar},\n"
                     f"    photopeak_fit_range={fr_expr},\n"
-                    f"    energy_kev={float(p.get('energy_kev') or 511.0)!r},\n"
-                    f"    with_linear_background={bool(p.get('with_linear_bg', True))!r},\n"
+                    f"    energy_kev={energy_kev!r},\n"
+                    f"    with_linear_background={with_lin_bg!r},\n"
+                    f"    with_exponential_background={with_exp_bg!r},\n"
                     f"    bins={int(p.get('bins') or 120)},\n"
                     f"    photon_detection_efficiency={pde!r},\n"
+                    f"    geometric_factor={geom_factor!r},\n"
+                    f"    sipm_temp_factor={tfac_expr},\n"
+                    f"    systematic_rel_uncertainty={syst_rel!r},\n"
                     ")"
                 )
                 lines.append(f"print({out_py}.summary_text())")
@@ -1060,7 +1291,7 @@ def _emit_tab_chunks(
             if blk.pin_output:
                 shared_var_map[blk.output_var] = (out_py, emitted_out_kind)
 
-        _emit_code_cell(lines)
+        _emit_code_cell(lines, comment=blk.comment)
 
     return chunks
 

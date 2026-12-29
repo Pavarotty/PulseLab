@@ -278,24 +278,42 @@ def compute_light_yield(
     photon_detection_efficiency: float | None = None,
     subtract_pedestal: bool = False,
     run_name: str = "",
+    *,
+    geometric_factor: float = 1.0,
+    sipm_temp_factor: float = 1.0,
+    systematic_rel_uncertainty: float = 0.0,
 ) -> LightYieldResult:
-    """[WIP] Compute fired photoelectrons and crystal light yield (p.e./MeV) with error propagation.
+    """[WIP] Compute fired photoelectrons and crystal light yield with transparent factors and error propagation.
 
-    Note: Work in progress — formulas and uncertainty propagation are pending manual physics review.
+    Explicit formula:
+    - ``sigma_tot = hypot(total_signal_uncertainty, systematic_rel_uncertainty * |total_signal_value|)``
+    - ``N_pe = (S - S_ped) / A_1pe``
+    - ``LY_pe = N_pe / E_MeV``
+    - ``LY_ph = LY_pe * geometric_factor / (PDE * sipm_temp_factor)``
     """
     cell_val = single_cell_calibration.single_cell_value
     cell_err = single_cell_calibration.single_cell_uncertainty
     if cell_val == 0:
         raise ValueError("Single-cell calibration value must be non-zero.")
+    if geometric_factor <= 0:
+        raise ValueError(f"geometric_factor must be positive, got {geometric_factor}")
+    if sipm_temp_factor <= 0:
+        raise ValueError(f"sipm_temp_factor must be positive, got {sipm_temp_factor}")
+    if systematic_rel_uncertainty < 0:
+        raise ValueError(f"systematic_rel_uncertainty must be >= 0, got {systematic_rel_uncertainty}")
+
+    stat_err = abs(float(total_signal_uncertainty))
+    syst_err = abs(float(total_signal_value)) * float(systematic_rel_uncertainty)
+    combined_signal_err = float(np.hypot(stat_err, syst_err))
 
     if subtract_pedestal:
         numerator = total_signal_value - single_cell_calibration.pedestal_offset
         num_err = float(
-            np.hypot(total_signal_uncertainty, single_cell_calibration.pedestal_uncertainty)
+            np.hypot(combined_signal_err, single_cell_calibration.pedestal_uncertainty)
         )
     else:
         numerator = total_signal_value
-        num_err = float(total_signal_uncertainty)
+        num_err = combined_signal_err
 
     n_pe = numerator / cell_val
     rel_err_num = (num_err / abs(numerator)) if numerator != 0 else 0.0
@@ -319,13 +337,14 @@ def compute_light_yield(
                 raise ValueError(
                     f"photon_detection_efficiency must be in (0, 1], got {photon_detection_efficiency}"
                 )
-            photons_per_mev = ly_pe_per_mev / photon_detection_efficiency
-            photons_err = ly_err / photon_detection_efficiency
+            corr = float(geometric_factor) / (float(photon_detection_efficiency) * float(sipm_temp_factor))
+            photons_per_mev = ly_pe_per_mev * corr
+            photons_err = ly_err * corr
 
     return LightYieldResult(
         run_name=run_name,
         total_signal_value=float(total_signal_value),
-        total_signal_uncertainty=float(total_signal_uncertainty),
+        total_signal_uncertainty=float(combined_signal_err),
         signal_unit=single_cell_calibration.unit,
         single_cell_calibration=single_cell_calibration,
         photoelectrons=float(n_pe),
@@ -336,6 +355,11 @@ def compute_light_yield(
         photon_detection_efficiency=photon_detection_efficiency,
         photons_per_mev=photons_per_mev,
         photons_per_mev_uncertainty=photons_err,
+        geometric_factor=float(geometric_factor),
+        sipm_temp_factor=float(sipm_temp_factor),
+        systematic_rel_uncertainty=float(systematic_rel_uncertainty),
+        total_signal_stat_uncertainty=float(stat_err),
+        total_signal_syst_uncertainty=float(syst_err),
     )
 
 
@@ -346,9 +370,14 @@ def compute_light_yield_from_photopeak(
     photopeak_fit_range: tuple[float, float] | None = None,
     energy_kev: float | None = 511.0,
     with_linear_background: bool = True,
+    with_exponential_background: bool = False,
     bins: int = 150,
     photon_detection_efficiency: float | None = None,
     subtract_pedestal: bool = False,
+    *,
+    geometric_factor: float = 1.0,
+    sipm_temp_factor: float = 1.0,
+    systematic_rel_uncertainty: float = 0.0,
 ) -> tuple[LightYieldResult, HistogramResult, FitResult]:
     """End-to-end crystal light yield helper: histogram -> photopeak Gaussian fit -> ratio to 1-cell."""
     col = metric_column or single_cell_calibration.metric_name
@@ -361,7 +390,8 @@ def compute_light_yield_from_photopeak(
     fit_res = fit_gaussian_peak(
         hist,
         fit_range=photopeak_fit_range,
-        with_linear_background=with_linear_background,
+        with_linear_background=with_linear_background and not with_exponential_background,
+        with_exponential_background=with_exponential_background,
     )
     ly_res = compute_light_yield(
         total_signal_value=fit_res.parameters["mean"],
@@ -371,5 +401,8 @@ def compute_light_yield_from_photopeak(
         photon_detection_efficiency=photon_detection_efficiency,
         subtract_pedestal=subtract_pedestal,
         run_name=features.run_name,
+        geometric_factor=geometric_factor,
+        sipm_temp_factor=sipm_temp_factor,
+        systematic_rel_uncertainty=systematic_rel_uncertainty,
     )
     return ly_res, hist, fit_res
