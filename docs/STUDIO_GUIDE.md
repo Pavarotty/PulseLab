@@ -1,4 +1,4 @@
-# PulseLab Studio (v3.7) — User Guide
+# PulseLab Studio (v3.8) — User Guide
 
 > **A human-first handbook for `pulselab-studio`**: how the visual workbench is organized, how data and variables flow across blocks and tabs, a practical guide to every addable block, worked end-to-end physics examples with concrete outputs, and how to turn your interactive session into a clean Python script or Google Colab notebook.
 >
@@ -79,8 +79,8 @@ Then open `http://127.0.0.1:8050` in your browser. Studio opens on a clean, empt
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────────┐
-│ ☰ Left | PulseLab Studio [N runs] [Working…] | [1. Analysis 1 (0)] +New Dup ◀ ▶ × │
-│                              | Project | </>Code | Rename | 1Col/2Col | Right ☰   │
+│ ☰ | ● PulseLab Studio [N runs] | [ 1. Analysis 1 (0) | +Tab Dup ‹ › × | Rename ]  │
+│                                | [ 1Col|2Col | Theme ] [ Project | </>Code ] | ☰  │
 ├─────────────────────┬───────────────────────────────────────┬─────────────────────┤
 │   LEFT SIDEBAR      │            CENTER CANVAS              │    RIGHT SIDEBAR    │
 │                     │                                       │                     │
@@ -214,7 +214,7 @@ Studio never surprises you with sudden layout jumps or heavy recomputations whil
 
 In **Right Sidebar → Settings**, every block separates always-visible **Basic Settings** (the core controls you need 90% of the time) from a collapsible **`Advanced Settings`** accordion (closed by default, displaying an active badge whenever non-default expert options are set). Every non-Markdown block also includes a **`Comment`** field displayed in italics as *`Note: ...`* directly inside its canvas card and emitted as `# Note: ...` at the top of its exported code cell. Controls fall into two intuitive categories:
 - **Instant controls** (switches, dropdowns, segmented toggles, `Input variable`, `Output variable name`): take effect immediately so the Settings form dynamically adapts (for instance, switching Fit model to *Custom Python* reveals the code editor; toggling a Visual Cut bound switch adds/removes its draggable line).
-- **Deferred controls** (sliders, range sliders, numeric/text boxes, Python code editors): let you tweak multiple values freely without triggering intermediate recomputes. Click **`Apply Settings`** when ready.
+- **Deferred controls** (sliders, range sliders, numeric/text boxes, Python code editors, `Bins` slider + manual override): let you tweak multiple values freely without triggering intermediate recomputes. Click **`Apply Settings`** (or press **`Enter`** while editing any single-line field; **`Ctrl+Enter`** inside multiline code/note editors) when ready. When the active tab has no blocks, the **`Apply Settings`** button is hidden automatically.
 
 Right below **`Apply Settings`**, the permanent **Settings Status Indicator** always tells you the exact state of the selected block:
 - **`● All settings applied`** (teal): every control matches the last executed state.
@@ -238,7 +238,9 @@ Click **`Project`** in the top bar whenever you want to save your work and resum
 - **Reopening a `.pulselab` file**:
   - Drag-and-drop (or browse) a `.pulselab` file inside **`Project`**, paste a local path and click **`Open`**, or launch directly from the terminal via `pulselab-studio --project my_work.pulselab`.
   - Studio restores every tab, block, variable summary, table, and interactive Plotly figure immediately so you can inspect results right away like a saved notebook (and even export `.ipynb` / `.py` immediately!).
-  - **Re-import Notification & One-Click Reload**: a clear orange banner at the top of the canvas (and in the **Data** tab) notifies you that you are viewing saved previews and must **re-import the underlying data** before editing parameters or recomputing the pipeline. Click **`Re-import Original Data`** to reload the saved runs automatically (hitting your `.npz` cache first when available!), or browse to a moved folder in **Data** and click **`Load Folder`**. All saved manual Run Metadata edits are preserved automatically when data is re-imported.
+  - **Re-import Notification & Cross-Machine Portability**: a clear orange banner at the top of the canvas (and in the **Data** tab) notifies you that you are viewing saved previews and must **re-import the underlying data** before editing parameters or recomputing the pipeline.
+    - When opening a collaborator's `.pulselab` file whose saved **Processed (`.npz`) cache folder** does not exist on your machine, Studio preserves your own local default cache (e.g. `~/.cache/pulselab/npz`) instead of overwriting it with an invalid remote path.
+    - Click **`Re-import Original Data`** to reload the saved runs automatically: Studio checks your current **Folder / Drive path** and **Processed (`.npz`) cache** fields in the **Data** tab *first* (so collaborators on a different machine can simply point to their local data or `.npz` cache folder and click **`Re-import Original Data`**), while respecting saved `max_acquisitions` limits, Folder Catalog exclusions, Catalog metadata overrides, and manual Run Metadata edits.
 
 ---
 
@@ -324,11 +326,14 @@ All Processing blocks take a `runs` variable (`RunCollection`), return a new non
 
 #### Merge Runs (`merge_runs`)
 - **Badge**: `TRF` · **Input**: `runs` or `features` · **Output**: same kind as input (`runs_merged_*`, plus optional standalone variable and `.npz` cache)
-- **What it does**: Combines selected runs into a single merged run and **adds it directly into the input collection**:
+- **What it does**: Combines selected runs into one or more merged runs and inserts them directly into the input collection:
   - **On `runs` (`RunCollection`)**: concatenates waveforms via `pl.merge_datasets`. If runs have mismatched time axes, expand **Advanced Settings** to choose explicit resampling (`Coarsest` / `Finest`, `Intersection` / `Union`, `Fill value`). Also supports single-run renaming/duplication and `.npz` caching.
   - **On `features` (`FeatureCollection`)**: pools extracted event feature tables via `pl.merge_features` **even when source runs had different waveform windows** (for example, pooling multiple single-cell runs before calibration!).
+- **Two Modes**:
+  - **`Single Merge`** (default): pick `Runs to merge / pool` and set a single `Merged run name`.
+  - **`Multi-Group / Auto`**: click the opt-in **`Auto-detect similar`** button to automatically detect replicate runs sharing the same base name with trailing numbers (e.g. `..._long_n`, `..._long_n2`, `..._long_n3` or `run_1`, `run_2` — while keeping distinct physical tags like `PT842` / `PT843` or `Ch1` / `Ch2` separate). Every detected group appears as an editable review card before anything is merged: you can **enable/disable** individual groups, **edit every output run name**, **add/remove/reassign runs**, click **`+ Add group`** for custom groups, and review ungrouped singletons or overlap alerts before clicking **`Apply Settings`**.
 - **Settings**:
-  - `Runs to merge`, `Merged run name`, `Replace original runs in collection` (`replace_originals`).
+  - `Mode` (`Single Merge` / `Multi-Group / Auto`), `Auto-detect similar`, `Replace original runs in collection` (`replace_originals`).
   - **Advanced Settings**: `Grid resampling (for mismatched runs)`, `Save merged run as .npz cache` (`save_npz`), and `Export merged run as separate variable` (`emit_standalone_var`).
 
 #### Visual Cut (`visual_cut`)
@@ -385,7 +390,7 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
   - **`Multi-Run Overlay`**: overlays the same metric across all runs in scope (step histograms, with optional **`Normalize area`**).
   - **`Single Run`**: single histogram for one chosen run.
   - **`Side-by-Side Metrics`**: multi-panel figure comparing several metrics (e.g. `peak_amplitude_v` and `area_vs`) for one run.
-- **Settings**: `Histogram mode`, `Run`, `Metric` / `Metrics`, `Log Y axis`, `Normalize area`, `Bins` (20–600).
+- **Settings**: `Histogram mode`, `Run`, `Metric` / `Metrics`, `Log Y axis`, `Normalize area`, `Bins` (synced `10–1000` slider, default `200`, paired with a manual numeric input for exact counts or values above `1000` — when manually set above `1000`, the slider visually dims to signal manual override while staying interactive to drag back anytime).
 - **Interactions**: Drag an X-range selection to stage a 1D **Visual Cut** (`Apply`), or send the range straight into a **Fit Function** (`Fit Range` — or **`Update Fit`** / **`New Fit`** once a fit already targets this plot)!
 
 #### 2D Scatter / Density (`scatter_view`)
@@ -404,16 +409,16 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
   3. **`Overlay`**: overlays curves or distributions from multiple variables on the same axes (`features` histograms up to **5000 bins** in `Step` / `Filled` / `Bars` styles, `fit` / `fit_collection` curves, `average_waveforms`, or `runs` averages).
      - **Automatic Fit-to-Histogram Scale Matching**: whenever a fitted curve is overlaid on top of a histogram (even with a completely different bin count or under `Raw`, `Density (Area = 1)`, or `Peak = 1` normalization), Studio analytically adapts the vertical scale of the fit curve to match the plotted histogram's bin width and normalization without altering or refitting the model!
 - **Collapsible Customization Sections** (only shown when relevant to the selected mode and data):
-  - **Histogram & Scaling**: normalization (`Raw` / `Density (Area = 1)` / `Peak = 1`), histogram bins (10–5000), histogram style (`Step` / `Filled` / `Bars`), `Auto-match fit scale to histogram`, and `Show raw fit data markers`.
+  - **Histogram & Scaling**: normalization (`Raw` / `Density (Area = 1)` / `Peak = 1`), histogram bins (synced `10–1000` slider, default `200`, with manual numeric override up to `50000` — values above `1000` visually dim the slider while keeping it clickable/draggable), histogram style (`Step` / `Filled` / `Bars`), `Auto-match fit scale to histogram`, and `Show raw fit data markers`.
   - **Axes, Ranges & Labels**: `X min` / `X max` and `Y min` / `Y max` (trim plot edges and focus histogram bins), **`Log X`** / **`Log Y`** switches, and custom title & axis labels.
   - **Colors & Style**: extensible color palettes — including **`Temperature (Cold Blue → Hot Red)`** (automatically mapped to `temperature_c` / `resistance_ohm` metadata when available), **`Paper Colorblind-Safe (Okabe–Ito)`**, `Viridis`, `Plasma`, and `Grayscale` — plus line width, opacity, legend position, grid toggle, and **`Boxed frame`** (publication-style axes).
-- **Figure Studio**:
-  - Click **`Figure Studio`** on any Output card (or **`Open Figure Studio`** in Settings) to open a large centered popup studio powered by PulseLab's modular Matplotlib figure engine (`pl.build_matplotlib_figure`):
-    - **Dynamic GridSpec composer**: interactively add, duplicate, delete, and reorder panels across rows and columns (`+ Panel (Same Row)`, `+ Panel (New Row)`, `←`/`→`, `↑R`/`↓R`, per-panel width weights, per-row height weights), or start from quick templates (`1×1`, `1×2`, `2×1`, `1 + 2 Zoom`, `2×2`, `Auto Multiples`).
+- **Figure Composer**:
+  - Click **`Figure Composer`** on any Output card (or **`Open Figure Composer`** in Settings) to open a large centered popup composer powered by PulseLab's modular Matplotlib figure engine (`pl.build_matplotlib_figure`):
+    - **Dynamic GridSpec composer & persistent panel switcher**: switch active panels (`P1`, `P2`, …) from **any tab**, interactively add/duplicate/delete/reorder panels across rows and columns (`+ Panel (Same Row)`, `+ Panel (New Row)`, `←`/`→`, `↑R`/`↓R`, per-panel width weights, per-row height weights, `Row/Col spacing`), or start from quick templates (`1×1`, `1×2`, `2×1`, `1 + 2 Zoom`, `1 + 3 Zoom`, `2×2`, `Auto Multiples`) with unified collision-free spacing.
     - **Style presets & typography**: `Paper Serif (Physics / LaTeX)`, `APS Single-Column (3.4 in)`, `Clean Sans (Nature / Slides)`, `Thesis Wide (8.4 × 5.4 in)`, plus custom dimensions [in], font sizes, boxed 4-spine frames, inward/outward ticks, minor ticks, and grid styles.
-    - **Physics-ready overlays**: axis unit scaling (`V·s → mV·ns`, `s → µs/ns`, `V → mV`), shared continuous diverging colorbars (`vmin / vcenter / vmax`), contextual series options (e.g., `±1σ wfm band` when waveforms are active, dotted fit backgrounds, peak vertical markers, $\sigma$ significance in legends), temperature/PT legend formatting, and 6 annotation types (`hline`, `vline`, `hband`, `vband`, `point_labels`, `textbox`).
-    - **Export & reproducibility**: one-click **`PNG 300 DPI`**, **`PNG 600 DPI`**, **`PDF (Vector)`**, and **`SVG (Vector)`** downloads; optional live Figure Studio preview right on the Output card; full `.pulselab` project persistence; and clean standalone `pl.build_matplotlib_figure(...)` code in **`</> Code & Export`**.
-  - For a complete, tab-by-tab walkthrough with physics figure recipes, see the dedicated **[Figure Studio Guide](FIGURE_STUDIO_GUIDE.md)**.
+    - **Physics-ready overlays, Fit Auto-Zoom & Manual Colors**: analysis-aware panel run filter, **Fit Display & Auto-Zoom** (plot a fit's own binned data `Pts ± √N`/`Step`/`Filled`, auto-zoom tightly/contextually around fit ranges, match spectrum runs to fits), **Series Colors & Legend Manager** (custom legend title, entry reordering `↑`/`↓`, selective legend checkboxes, custom labels, per-series manual hex color pickers), Style Palette vs Colormap Gradient coloring + diverging colorbars (`vmin / vcenter / vmax`), axis unit scaling (`V·s → mV·ns`, `s → µs/ns`, `V → mV`), and inline-editable annotations (`hline`, `vline`, `hband`, `vband`, `point_labels`, `textbox`).
+    - **Export & reproducibility**: one-click **`PNG 300 DPI`**, **`PNG 600 DPI`**, **`PDF (Vector)`**, and **`SVG (Vector)`** downloads; optional live Figure Composer preview right on the Output card; full `.pulselab` project persistence; and clean standalone `pl.build_matplotlib_figure(...)` code in **`</> Code & Export`**.
+  - For a complete, tab-by-tab walkthrough with physics figure recipes, see the dedicated **[Figure Composer Guide](FIGURE_COMPOSER_GUIDE.md)**.
 
 ---
 
@@ -423,7 +428,7 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
 - **Badge**: `FIT` · **Input**: `features`, `average_waveforms`, `runs`, `table`, `fit_collection` · **Output**: `fit` (single) or `fit_collection` (batch multi-run) (`fit_*`)
 - **What it does**: Universal curve-fitting powerhouse supporting both single-run and batch multi-run fitting, with draggable vertical fit-range lines and an inline sortable parameter table (`Value ± err`, `p-value`, `χ²/ndf`).
 - **Supported Input Targets**:
-  - **`features` → `1D Histogram`**: fits the binned histogram of `metric` (20–600 bins, with Poisson $\sqrt{N}$ error weighting when `Use errors` is on). In batch mode, fits every run in scope and produces a `fit_collection`. Includes **`Rebin histogram to Fit Range`** (ON by default): whenever a `Fit min`/`Fit max` range (global or per-run) is active, the histogram automatically re-bins sharply around the fit range so narrow peaks (e.g., SiPM single-cell fingers) get full bin resolution even when rare high-amplitude outliers exist!
+  - **`features` → `1D Histogram`**: fits the binned histogram of `metric` (synced `10–1000` slider, default `200`, with manual numeric override for fine precision or >1000 bins, and Poisson $\sqrt{N}$ error weighting when `Use errors` is on). In batch mode, fits every run in scope and produces a `fit_collection`. Includes **`Rebin histogram to Fit Range`** (ON by default): whenever a `Fit min`/`Fit max` range (global or per-run) is active, the histogram automatically re-bins sharply around the fit range so narrow peaks (e.g., SiPM single-cell fingers) get full bin resolution even when rare high-amplitude outliers exist!
   - **`features` → `2D XY Scatter`**: fits `y_column` vs `x_column` directly on active events (single or batch).
   - **`average_waveforms` / `runs`**: fits Voltage vs Time [s] (fit range entered/dragged in **ns**!) using SEM error bars when available.
   - **`table` / `fit_collection`**: fits any numeric `Y column` vs `X column` (with automatic `<Y>_err` or custom `Y error column` weighting) — ideal for fitting a trend exported by **Output** or **Compute** (e.g., photopeak area vs temperature)!
@@ -465,7 +470,7 @@ All plot and output blocks render interactive Plotly figures and/or sortable tab
 
 #### Section / Note (`section_note`)
 - **Badge**: `MD` · **Input**: none · **Output**: none
-- **What it does**: Inserts a full-width Markdown heading and note card into the center canvas to document physical assumptions, setup notes, or divide a long analysis into logical phases (body is collapsible via `▾` / `▸`).
+- **What it does**: Inserts a full-width Markdown heading and note card into the center canvas to document physical assumptions, setup notes, or divide a long analysis into logical phases (body is collapsible via `▾` / `▸`). Newly added `Section / Note` blocks automatically focus and highlight the **Section title** input in Settings so you can start typing immediately and press `Enter` to apply.
 - **Export behavior**: Exports as a native **Markdown cell** in `.ipynb` notebooks and a clean `# %% [markdown]` commented section in `.py` scripts.
 
 ---

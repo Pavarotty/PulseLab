@@ -511,8 +511,14 @@ def load_project_bytes(
     # Restore data manifest & metadata
     session.loaded_folder = manifest.get("loaded_folder")
     session.folder_layout = str(manifest.get("folder_layout") or "auto")
-    if manifest.get("processed_dir"):
-        session.processed_dir = str(manifest["processed_dir"])
+    manifest_pdir = str(manifest.get("processed_dir") or "").strip()
+    if manifest_pdir:
+        cand_pdir = Path(manifest_pdir).expanduser()
+        if cand_pdir.exists() and cand_pdir.is_dir():
+            session.processed_dir = manifest_pdir
+        elif not session.processed_dir or not Path(session.processed_dir).expanduser().exists():
+            # Preserve the user's local cache default when a collaborator's path does not exist here
+            session.processed_dir = str(Path.home() / ".cache" / "pulselab" / "npz")
     session.prefer_processed_cache = bool(manifest.get("prefer_processed_cache", True))
     if manifest.get("suggested_colab_data_dir"):
         session.suggested_colab_data_dir = str(manifest["suggested_colab_data_dir"])
@@ -716,68 +722,277 @@ def load_project_file(session: StudioSession, file_path: str | Path) -> dict[str
     return info
 
 
-def reimport_project_data(session: StudioSession) -> tuple[bool, str]:
-    """Attempt one-click re-import of the original runs referenced by a restored `.pulselab` project.
+def _find_npz_for_record(
+    rec: RunLoadRecord,
+    cache_dirs: list[Path],
+) -> Path | None:
+    """Locate a matching cached ``.npz`` file across prioritized local cache directories."""
+    from pulselab.io.registry import _find_cached_npz
 
-    Preserves all saved Run Metadata (including manual edits) and executes all tabs in order.
+    safe_rn = rec.run_name.replace("/", "_")
+    fname = str(rec.filename or "").strip()
+    raw_name = Path(fname).name if fname else f"{rec.run_name}.csv"
+    stem = Path(raw_name).stem
+    if stem.lower().endswith(".wfm"):
+        stem = stem[:-4]
+    dummy_raw = Path(fname or f"{rec.run_name}.csv")
+    if dummy_raw.suffix.lower() == ".npz":
+        dummy_raw = dummy_raw.with_suffix(".csv")
+
+    for pdir in cache_dirs:
+        if not pdir.exists() or not pdir.is_dir():
+            continue
+        found = _find_cached_npz(rec.run_name, dummy_raw, pdir)
+        if found is not None:
+            return found
+        for cand in (
+            pdir / f"{safe_rn}.npz",
+            pdir / f"{rec.run_name}.npz",
+            pdir / f"{stem}.npz",
+        ):
+            if cand.exists() and cand.is_file():
+                return cand
+    return None
+
+
+def _build_folder_file_index(
+    folder: Path,
+    folder_layout: str,
+    meta_ov_map: dict[str, dict[str, Any]],
+) -> dict[str, Path]:
+    """Build a lookup map (relative path, basename, inferred/overridden run name -> Path) for a local directory."""
+    import pulselab as pl
+    from pulselab.io.registry import _infer_clean_run_name
+
+    index: dict[str, Path] = {}
+    if not folder.exists() or not folder.is_dir():
+        return index
+    try:
+        discovered = pl.discover_run_files(folder, pattern="*", folder_layout=folder_layout)
+    except Exception:
+        return index
+    is_nested = folder_layout != "flat" and any(p.parent != folder for p in discovered)
+    for fpath in discovered:
+        rel_fn = str(fpath.relative_to(folder)).replace("\\", "/") if folder in fpath.parents else fpath.name
+        rn_base = _infer_clean_run_name(folder, fpath, recursive=is_nested)
+        ov_entry = meta_ov_map.get(rel_fn) or meta_ov_map.get(fpath.name) or {}
+        ov_name = str(ov_entry.get("run_name") or "").strip()
+        index.setdefault(f"rel:{rel_fn}", fpath)
+        index.setdefault(f"name:{fpath.name}", fpath)
+        index.setdefault(f"run:{rn_base}", fpath)
+        if ov_name:
+            index.setdefault(f"run:{ov_name}", fpath)
+    return index
+
+
+def _is_record_excluded(rec: RunLoadRecord, excl_set: set[str]) -> bool:
+    if not excl_set:
+        return False
+    fname = str(rec.filename or "").strip()
+    bname = Path(fname).name if fname else ""
+    return (
+        (fname and fname in excl_set)
+        or (bname and bname in excl_set)
+        or (rec.run_name in excl_set)
+        or (rec.source_path and rec.source_path in excl_set)
+    )
+
+
+def reimport_project_data(
+    session: StudioSession,
+    folder_override: str | Path | None = None,
+    processed_dir_override: str | Path | None = None,
+    prefer_processed_cache: bool | None = None,
+) -> tuple[bool, str]:
+    """Attempt one-click re-import of the runs referenced by a restored `.pulselab` project.
+
+    Supports cross-machine collaboration: if ``folder_override`` or ``processed_dir_override``
+    (e.g. from the UI's Data tab inputs) are provided, they are searched first before falling
+    back to paths recorded inside the `.pulselab` manifest. Preserves ``max_acquisitions``,
+    Catalog exclusions, Catalog metadata overrides, and manual Run Metadata edits, then
+    executes all tabs in order.
     """
     saved_records = list(session.run_records.values())
-    saved_folder = session.loaded_folder
+    saved_folder = str(session.loaded_folder or "").strip() or None
     saved_base_meta = copy.deepcopy(session.base_run_metadata)
     saved_base_cols = list(session.base_run_metadata_columns)
+    excl_set = set(session.excluded_catalog_files or [])
+    meta_ov_map = dict(session.catalog_metadata_overrides or {})
+
+    ui_folder = str(folder_override).strip() if folder_override is not None and str(folder_override).strip() else None
+    ui_pdir = (
+        str(processed_dir_override).strip()
+        if processed_dir_override is not None and str(processed_dir_override).strip()
+        else None
+    )
+    use_cache = session.prefer_processed_cache if prefer_processed_cache is None else bool(prefer_processed_cache)
+    if prefer_processed_cache is not None:
+        session.prefer_processed_cache = use_cache
+
+    # Prioritize UI processed_dir override, then existing session.processed_dir, then standard local cache
+    raw_cache_strs: list[str] = []
+    for p_str in (ui_pdir, session.processed_dir, str(Path.home() / ".cache" / "pulselab" / "npz")):
+        if p_str and str(p_str).strip() and str(p_str).strip() not in raw_cache_strs:
+            raw_cache_strs.append(str(p_str).strip())
+    cache_dirs = [Path(s).expanduser() for s in raw_cache_strs]
+
+    if ui_pdir:
+        session.processed_dir = ui_pdir
+    effective_pdir: str | None = ui_pdir or session.processed_dir or None
+
+    # Prioritize UI folder override before the saved manifest folder
+    folder_candidates: list[Path] = []
+    for f_str in (ui_folder, saved_folder):
+        if f_str:
+            fp = Path(f_str).expanduser()
+            if fp not in folder_candidates:
+                folder_candidates.append(fp)
+
+    ui_folder_path = Path(ui_folder).expanduser() if ui_folder else None
+    saved_folder_path = Path(saved_folder).expanduser() if saved_folder else None
+    ui_folder_changed = bool(ui_folder_path and (saved_folder_path is None or ui_folder_path != saved_folder_path))
+    folder_indices: dict[Path, dict[str, Path]] = {}
+
+    def _lookup_in_folder(folder: Path, rec: RunLoadRecord) -> Path | None:
+        if not folder.exists() or not folder.is_dir():
+            return None
+        fname = str(rec.filename or "").strip()
+        direct_cands: list[Path] = []
+        if fname:
+            direct_cands.append(folder / fname)
+            bname = Path(fname).name
+            if bname != fname:
+                direct_cands.append(folder / bname)
+        for cand in direct_cands:
+            if cand.exists() and cand.is_file():
+                return cand
+        if folder not in folder_indices:
+            folder_indices[folder] = _build_folder_file_index(folder, session.folder_layout, meta_ov_map)
+        idx = folder_indices[folder]
+        if fname and f"rel:{fname}" in idx:
+            return idx[f"rel:{fname}"]
+        if fname and f"name:{Path(fname).name}" in idx:
+            return idx[f"name:{Path(fname).name}"]
+        if f"run:{rec.run_name}" in idx:
+            return idx[f"run:{rec.run_name}"]
+        return None
 
     loaded_names: list[str] = []
     missing_names: list[str] = []
+    used_folder: Path | None = None
 
-    # 1. Try loading each saved run record individually (checks processed_dir .npz cache first!)
+    # 1. Try loading each saved run record individually (honoring UI overrides, exclusions & .npz cache)
     for rec in saved_records:
-        candidates: list[Path] = []
-        if rec.source_path:
-            candidates.append(Path(rec.source_path).expanduser())
-        if saved_folder and rec.filename:
-            candidates.append(Path(saved_folder).expanduser() / rec.filename)
+        if _is_record_excluded(rec, excl_set):
+            continue
 
         chosen_path: Path | None = None
-        for cand in candidates:
-            if cand.exists() and cand.is_file():
-                chosen_path = cand
-                break
+        matched_from_folder: Path | None = None
 
-        # Even if raw source moved, check if a matching .npz exists in processed_dir!
-        if chosen_path is None and session.prefer_processed_cache and session.processed_dir:
-            pdir = Path(session.processed_dir).expanduser()
-            safe_rn = rec.run_name.replace("/", "_")
-            for npz_cand in (pdir / f"{safe_rn}.npz", pdir / f"{rec.run_name}.npz"):
-                if npz_cand.exists() and npz_cand.is_file():
-                    chosen_path = npz_cand
+        # 1a. If collaborator explicitly changed folder path in UI, search that folder FIRST
+        if ui_folder_changed and ui_folder_path is not None:
+            hit = _lookup_in_folder(ui_folder_path, rec)
+            if hit is not None:
+                chosen_path = hit
+                matched_from_folder = ui_folder_path
+
+        # 1b. Try recorded source_path (fast path on same machine)
+        if chosen_path is None and rec.source_path:
+            sp = Path(rec.source_path).expanduser()
+            if sp.exists() and sp.is_file():
+                chosen_path = sp
+                if saved_folder_path and saved_folder_path in sp.parents:
+                    matched_from_folder = saved_folder_path
+
+        # 1c. Try remaining candidate folders (e.g. saved_folder or unchanged ui_folder)
+        if chosen_path is None:
+            for folder in folder_candidates:
+                hit = _lookup_in_folder(folder, rec)
+                if hit is not None:
+                    chosen_path = hit
+                    matched_from_folder = folder
                     break
 
+        # 1d. Even if raw source moved or is unavailable, check local processed_dir .npz cache(s)!
+        loaded_from_cache_only = False
+        if chosen_path is None and use_cache:
+            npz_hit = _find_npz_for_record(rec, cache_dirs)
+            if npz_hit is not None:
+                chosen_path = npz_hit
+                loaded_from_cache_only = True
+
         if chosen_path is not None:
+            # Determine best processed_dir for load_file cache lookup when loading a raw file
+            load_pdir = effective_pdir
+            if use_cache and not loaded_from_cache_only:
+                npz_pref = _find_npz_for_record(rec, cache_dirs)
+                if npz_pref is not None:
+                    load_pdir = str(npz_pref.parent)
+            if matched_from_folder is not None and used_folder is None:
+                used_folder = matched_from_folder
+                session.loaded_folder = str(matched_from_folder)
             session.load_file(
                 chosen_path,
                 run_name=rec.run_name,
                 max_acquisitions=rec.max_acquisitions,
+                processed_dir=load_pdir,
+                prefer_processed_cache=use_cache,
             )
+            # Apply any Catalog metadata overrides saved for this file
+            fname = str(rec.filename or "").strip()
+            ov = meta_ov_map.get(fname) or (meta_ov_map.get(Path(fname).name) if fname else None)
+            if isinstance(ov, dict):
+                entry = session.base_run_metadata.setdefault(rec.run_name, {})
+                for col in ("run_type", "resistance_ohm", "voltage_v", "sources"):
+                    if col in ov:
+                        if col not in session.base_run_metadata_columns:
+                            session.base_run_metadata_columns.append(col)
+                        val_ov = ov[col]
+                        if val_ov is None or str(val_ov).strip() == "":
+                            entry.pop(col, None)
+                        else:
+                            entry[col] = val_ov
             loaded_names.append(rec.run_name)
         else:
             missing_names.append(rec.run_name)
 
-    # 2. Fallback: if no individual records loaded but saved_folder exists, load the whole folder
-    if not loaded_names and saved_folder and Path(saved_folder).expanduser().is_dir():
-        loaded_names = session.load_folder(
-            saved_folder,
-            folder_layout=session.folder_layout,
-            exclude_files=session.excluded_catalog_files,
-        )
-        missing_names = [rec.run_name for rec in saved_records if rec.run_name not in session.raw_runs]
+    # 2. Fallback: if no individual records loaded, try loading the first existing candidate folder
+    if not loaded_names:
+        # Preserve common max_acquisitions cap from saved records if consistent
+        saved_caps = {rec.max_acquisitions for rec in saved_records if not _is_record_excluded(rec, excl_set)}
+        fallback_max_acq = next(iter(saved_caps)) if len(saved_caps) == 1 else None
+        for folder in folder_candidates:
+            if not folder.exists() or not folder.is_dir():
+                continue
+            try:
+                loaded_names = session.load_folder(
+                    folder,
+                    folder_layout=session.folder_layout,
+                    max_acquisitions=fallback_max_acq,
+                    processed_dir=effective_pdir,
+                    prefer_processed_cache=use_cache,
+                    exclude_files=session.excluded_catalog_files,
+                )
+                used_folder = folder
+                missing_names = [
+                    rec.run_name
+                    for rec in saved_records
+                    if not _is_record_excluded(rec, excl_set) and rec.run_name not in session.raw_runs
+                ]
+                break
+            except FileNotFoundError:
+                continue
 
     if not loaded_names:
-        loc = saved_folder or "(no saved folder)"
+        searched = ", ".join(f"'{p}'" for p in folder_candidates) if folder_candidates else "'(no folder)'"
         return (
             False,
-            f"Could not find the original data files in '{loc}'. "
-            "Browse to the data folder in the Left 'Data' tab and click Load Folder.",
+            f"Could not find the project data files in {searched} or the local .npz cache. "
+            "Set the local folder or processed cache directory in the Left 'Data' tab and click Re-import Original Data.",
         )
+
+    if used_folder is not None:
+        session.loaded_folder = str(used_folder)
 
     # Restore saved manual metadata values on top of auto-parsed defaults
     for col in saved_base_cols:

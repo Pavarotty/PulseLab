@@ -145,7 +145,7 @@ print_installed_versions() {
 try:
     import pulselab as pl
     core_v = getattr(pl, "CORE_VERSION", getattr(pl, "__version__", "?"))
-    fs_v = getattr(pl, "FIGURE_STUDIO_VERSION", "?")
+    fc_v = getattr(pl, "FIGURE_COMPOSER_VERSION", getattr(pl, "FIGURE_STUDIO_VERSION", "?"))
     print(f"    PulseLab Core:   {core_v}")
     try:
         import pulselab_studio as pls
@@ -153,7 +153,7 @@ try:
         print(f"    PulseLab Studio: {st_v}")
     except Exception:
         print("    PulseLab Studio: not installed (core-only mode)")
-    print(f"    Figure Studio:   {fs_v}")
+    print(f"    Figure Composer: {fc_v}")
 except Exception:
     pass
 PY

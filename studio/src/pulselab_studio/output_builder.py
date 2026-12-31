@@ -18,6 +18,41 @@ from plotly.subplots import make_subplots
 
 import pulselab as pl
 from pulselab_studio.models import AnalysisTab, BlockExecutionResult, PipelineBlock, StudioSession, TabVariable
+from pulselab_studio.ui_prefabs import (
+    BINS_ACTIVE_STYLE,
+    BINS_DEFAULT,
+    BINS_INACTIVE_STYLE,
+    BINS_INPUT_STEP,
+    BINS_SLIDER_MAX,
+    BINS_SLIDER_MIN,
+    BINS_SLIDER_STEP,
+    prefab_bins_slider_input,
+    prefab_card_section,
+    prefab_segmented,
+    prefab_switch,
+    snap_bins_to_slider,
+)
+
+
+def build_bins_control(
+    param_key: str,
+    current_val: Any,
+    label: str = "Bins",
+    default_val: int = BINS_DEFAULT,
+    slider_min: int = BINS_SLIDER_MIN,
+    slider_max: int = BINS_SLIDER_MAX,
+) -> Any:
+    """Delegate to the centralized ``prefab_bins_slider_input`` control prefab."""
+    return prefab_bins_slider_input(
+        param_key,
+        current_val,
+        label=label,
+        default_val=default_val,
+        slider_min=slider_min,
+        slider_max=slider_max,
+        slider_step=BINS_SLIDER_STEP,
+        input_step=BINS_INPUT_STEP,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +476,7 @@ def render_output_overlay(
     p = blk.params
     src_names = ", ".join(v.name for v in source_vars)
     ov_metric = str(p.get("overlay_metric") or "area_vs")
-    ov_bins = max(10, min(5000, int(p.get("overlay_bins") or 100)))
+    ov_bins = max(10, min(50000, int(p.get("overlay_bins") or BINS_DEFAULT)))
     norm_mode = resolve_overlay_norm_mode(p)
     hist_style = str(p.get("overlay_hist_style") or "step")
     auto_match_fit = bool(p.get("overlay_match_fit_scale", True))
@@ -807,11 +842,16 @@ def build_output_inspector_controls(
         for v in avail_vars
     ]
 
+    paper_enabled = bool(p.get("paper_mode_enabled", False))
+    paper_card_fit = str(p.get("paper_card_fit") or "fit_width")
+    if paper_card_fit not in ("fit_width", "fit_height", "compact", "actual"):
+        paper_card_fit = "fit_width"
+
     controls: list[Any] = [
         dmc.Group(
             [
                 dmc.Button(
-                    "Open Figure Studio",
+                    "Open Figure Composer",
                     id={"type": "btn-open-figure-studio", "block_id": blk.block_id, "src": "inspector"},
                     size="xs",
                     color="indigo",
@@ -821,32 +861,59 @@ def build_output_inspector_controls(
             ],
             gap=4,
         ),
-        dmc.Switch(
-            id={"type": "param-switch-instant", "key": "paper_mode_enabled"},
-            label="Show Figure Studio preview on card",
-            checked=bool(p.get("paper_mode_enabled", False)),
-            size="xs",
-        ),
-        dmc.Divider(),
-        dmc.SegmentedControl(
-            id={"type": "param-instant", "key": "output_mode"},
-            value=omode,
-            size="xs",
-            data=[
-                {"value": "table", "label": "Table"},
-                {"value": "trend", "label": "Trend Plot"},
-                {"value": "overlay", "label": "Overlay"},
-            ],
-        ),
-        dmc.MultiSelect(
-            id={"type": "param-instant", "key": "source_vars"},
-            label="Source variable(s)",
-            placeholder="Auto (latest fit / result)",
-            value=[v for v in (p.get("source_vars") or []) if any(o["value"] == v for o in all_var_opts)],
-            data=all_var_opts,
-            size="xs",
+        prefab_switch(
+            {"type": "param-switch-instant", "key": "paper_mode_enabled"},
+            label="Show Figure Composer preview on card",
+            checked=paper_enabled,
         ),
     ]
+    if paper_enabled:
+        controls.append(
+            prefab_card_section(
+                [
+                    dmc.Text("Figure Composer Card Display", size="xs", fw=600),
+                    prefab_segmented(
+                        {"type": "param-instant", "key": "paper_card_fit"},
+                        value=paper_card_fit,
+                        data=[
+                            {"value": "fit_width", "label": "Fit Width"},
+                            {"value": "fit_height", "label": "Fit Height"},
+                            {"value": "compact", "label": "Compact"},
+                            {"value": "actual", "label": "Actual"},
+                        ],
+                    ),
+                    prefab_switch(
+                        {"type": "param-switch-instant", "key": "paper_card_full_width"},
+                        label="Span full canvas width (in 2-Col view)",
+                        checked=bool(p.get("paper_card_full_width", True)),
+                    ),
+                ],
+                gap=6,
+            )
+        )
+    controls.extend(
+        [
+            dmc.Divider(),
+            dmc.SegmentedControl(
+                id={"type": "param-instant", "key": "output_mode"},
+                value=omode,
+                size="xs",
+                data=[
+                    {"value": "table", "label": "Table"},
+                    {"value": "trend", "label": "Trend Plot"},
+                    {"value": "overlay", "label": "Overlay"},
+                ],
+            ),
+            dmc.MultiSelect(
+                id={"type": "param-instant", "key": "source_vars"},
+                label="Source variable(s)",
+                placeholder="Auto (latest fit / result)",
+                value=[v for v in (p.get("source_vars") or []) if any(o["value"] == v for o in all_var_opts)],
+                data=all_var_opts,
+                size="xs",
+            ),
+        ]
+    )
 
     if omode == "table":
         return controls
@@ -955,14 +1022,11 @@ def build_output_inspector_controls(
             if has_feat:
                 scaling_children.extend(
                     [
-                        dmc.NumberInput(
-                            id={"type": "param-deferred", "key": "overlay_bins"},
-                            label="Histogram bins (10 – 5000)",
-                            value=int(p.get("overlay_bins") or 100),
-                            min=10,
-                            max=5000,
-                            step=10,
-                            size="xs",
+                        build_bins_control(
+                            "overlay_bins",
+                            p.get("overlay_bins"),
+                            label="Histogram bins",
+                            default_val=BINS_DEFAULT,
                         ),
                         dmc.Text("Histogram style", size="xs", fw=600),
                         dmc.SegmentedControl(

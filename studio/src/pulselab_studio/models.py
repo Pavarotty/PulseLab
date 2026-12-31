@@ -44,6 +44,96 @@ def _round_sig(val: float, sig: int = 8) -> float:
     return float(f"{float(val):.{sig}g}")
 
 
+# ---------------------------------------------------------------------------
+# Auto-detection of Replicate / Similarly-Named Runs for Merge Runs
+# ---------------------------------------------------------------------------
+
+_ISO_DATE_SUFFIX_RE = re.compile(r"\d{4}[-_]\d{2}[-_]\d{2}$")
+_SEP_INDEX_SUFFIX_RE = re.compile(r"^(?P<base>.+?)(?:[_\-\s]+#?|\s*\()(?P<idx>\d{1,3})\)?$")
+_ATTACHED_INDEX_SUFFIX_RE = re.compile(r"^(?P<base>.+?[A-Za-z])(?P<idx>\d{1,2})$")
+_TRAILING_ALPHA_TOKEN_RE = re.compile(r"([A-Za-z]+)$")
+_NATURAL_KEY_RE = re.compile(r"(\d+)")
+
+# Trailing alphabetic prefixes that denote physical quantities / hardware channels rather than replicate numbers
+_PROTECTED_NUMERIC_PREFIXES = frozenset(
+    {"pt", "ch", "hv", "na", "am", "cs", "co", "ba", "eu", "sr", "fe", "cd", "mn", "bi", "pb", "ge", "si", "v", "k", "c"}
+)
+
+
+def _natural_sort_key(name: str) -> tuple[Any, ...]:
+    parts = _NATURAL_KEY_RE.split(name)
+    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts)
+
+
+def _extract_similar_run_base(run_name: str) -> str:
+    """Return the canonical base name of ``run_name`` after stripping a trailing replicate index.
+
+    Examples:
+        - ``2026-12-22_CTC_PT762_..._long_HT_n`` & ``..._long_HT_n2`` -> ``..._long_HT_n``
+        - ``2026-12-22_CTC_PT762_..._long_n`` & ``..._long_n2`` & ``..._long_n3`` -> ``..._long_n``
+        - ``CTC_50V_1`` & ``CTC_50V_2`` -> ``CTC_50V``
+        - ``CTC_PT842`` & ``CTC_PT843`` -> kept separate (``PT`` prefix is protected)
+    """
+    s = str(run_name or "").strip()
+    if not s or _ISO_DATE_SUFFIX_RE.search(s):
+        return s
+
+    m_sep = _SEP_INDEX_SUFFIX_RE.match(s)
+    if m_sep:
+        base = m_sep.group("base").rstrip("_- ")
+        if base:
+            return base
+
+    m_att = _ATTACHED_INDEX_SUFFIX_RE.match(s)
+    if m_att:
+        base = m_att.group("base")
+        tok_m = _TRAILING_ALPHA_TOKEN_RE.search(base)
+        tok = tok_m.group(1).lower() if tok_m else ""
+        if tok and tok not in _PROTECTED_NUMERIC_PREFIXES:
+            return base
+
+    return s
+
+
+def detect_similar_run_groups(run_names: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
+    """Group similarly named runs (differing only by a trailing replicate number) for review in Merge Runs.
+
+    Only groups with at least 2 runs are returned; singletons remain ungrouped.
+    Each returned dict has ``{"id", "enabled", "output_name", "source_runs"}``.
+    """
+    buckets: dict[str, list[str]] = {}
+    order: list[str] = []
+    seen: set[str] = set()
+    for raw in run_names:
+        rn = str(raw or "").strip()
+        if not rn or rn in seen:
+            continue
+        seen.add(rn)
+        base = _extract_similar_run_base(rn)
+        if base not in buckets:
+            buckets[base] = []
+            order.append(base)
+        buckets[base].append(rn)
+
+    groups: list[dict[str, Any]] = []
+    g_idx = 1
+    for base in order:
+        members = buckets[base]
+        if len(members) < 2:
+            continue
+        sorted_members = sorted(members, key=_natural_sort_key)
+        groups.append(
+            {
+                "id": f"grp_{g_idx}",
+                "enabled": True,
+                "output_name": base,
+                "source_runs": sorted_members,
+            }
+        )
+        g_idx += 1
+    return groups
+
+
 def parse_metadata_from_run_name(run_name: str) -> dict[str, Any]:
     """Extract numeric & categorical physical parameters embedded in a run filename.
 
@@ -413,8 +503,10 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
         "output_kind": "auto",
         "output_prefix": "merged",
         "default_params": {
+            "merge_mode": "single",  # "single" | "groups"
             "source_runs": [],
             "merged_run_name": "merged_run",
+            "merge_groups": [],  # list[{"id": str, "enabled": bool, "output_name": str, "source_runs": list[str]}]
             "replace_originals": False,
             "resample_mode": "none",  # "none" | "coarsest" | "finest"
             "range_mode": "intersection",  # "intersection" | "union"
@@ -531,7 +623,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "run_name": "",
             "metric": "area_vs",
             "metrics": ["peak_amplitude_v", "area_vs"],
-            "bins": 100,
+            "bins": 200,
             "log_y": False,
             "normalize_area": True,
         },
@@ -589,7 +681,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "show_error_bars": True,
             "plot_style": "markers+lines",
             "overlay_metric": "area_vs",
-            "overlay_bins": 100,
+            "overlay_bins": 200,
             "overlay_normalize": False,
             "overlay_norm_mode": "none",  # "none" | "density" | "peak"
             "overlay_hist_style": "step",  # "step" | "filled" | "bars"
@@ -613,6 +705,8 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "show_grid": True,
             "pub_frame": False,
             "paper_mode_enabled": False,
+            "paper_card_fit": "fit_width",
+            "paper_card_full_width": True,
             "paper_spec": {},
         },
     },
@@ -636,7 +730,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "x_column": "",
             "y_column": "",
             "y_err_column": "",
-            "bins": 120,
+            "bins": 200,
             "model_choice": "gaussian",  # linear|gaussian|gaussian_linear|gaussian_exp|multi_gaussian|exponential|double_exponential|custom
             "num_peaks": 4,
             "with_linear_bg": False,
@@ -711,7 +805,7 @@ BLOCK_CATALOG: dict[str, dict[str, Any]] = {
             "fit_max": None,
             "with_linear_bg": True,
             "with_exp_bg": False,
-            "bins": 120,
+            "bins": 200,
             "add_pe_column": True,
             "display_mode": "overlay",
             "inspect_run": "",
@@ -1030,6 +1124,9 @@ class StudioSession:
     )
     active_figure_studio_block_id: str | None = None
     figure_studio_active_panel: int = 0
+    figure_composer_notes_scope: str = "panel"  # "panel" | "all"
+    _bins_slider_echo: dict[str, tuple[int, int]] = field(default_factory=dict, repr=False)
+    _autofocus_block_id: str | None = field(default=None, repr=False)
 
     tabs: dict[str, AnalysisTab] = field(default_factory=dict)
     tab_order: list[str] = field(default_factory=list)
@@ -1997,6 +2094,8 @@ class StudioSession:
         )
         tab.blocks.append(blk)
         tab.selected_block_id = blk.block_id
+        if block_type == "section_note":
+            self._autofocus_block_id = blk.block_id
         return blk
 
     def remove_block(self, tab_id: str, block_id: str) -> None:

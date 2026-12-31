@@ -1,4 +1,4 @@
-"""Modular Dash callbacks for Figure Studio."""
+"""Modular Dash callbacks for Figure Composer."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, ctx, dcc, html, no_update
 
+from pulselab.plotting.layers import describe_panel_series
+from pulselab.plotting.styles import get_figure_style
 from pulselab_studio.figure_studio.controls import render_figure_studio_controls
 from pulselab_studio.figure_studio.modal import (
     export_figure_studio_bytes,
@@ -19,16 +21,21 @@ from pulselab_studio.figure_studio.spec import (
     apply_grid_template,
     apply_style_preset_to_spec,
     collect_figure_data_sources,
+    create_default_annotation,
+    duplicate_annotation,
     ensure_paper_spec,
     move_panel_in_spec,
+    move_series_in_panel,
     remove_panel_from_spec,
+    reset_panel_series_style,
     shift_panel_row_in_spec,
+    update_series_override,
 )
 from pulselab_studio.models import SessionStore
 from pulselab_studio.pipeline import collect_output_source_vars, execute_tab_pipeline
 
 _OPT_FLOAT_KEYS = frozenset(
-    {"x_min", "x_max", "y_min", "y_max", "cbar_vmin", "cbar_vcenter", "cbar_vmax"}
+    {"x_min", "x_max", "y_min", "y_max", "cbar_vmin", "cbar_vcenter", "cbar_vmax", "hspace", "wspace"}
 )
 _INT_KEYS = frozenset({"bins", "legend_ncol", "dpi", "row"})
 _FLOAT_KEYS = frozenset(
@@ -45,6 +52,9 @@ _FLOAT_KEYS = frozenset(
     }
 )
 _LIST_KEYS = frozenset({"source_vars", "selected_runs", "y_columns"})
+
+_ANN_OPT_FLOAT_FIELDS = frozenset({"value", "min_val", "max_val", "center", "x", "y"})
+_ANN_FLOAT_FIELDS = frozenset({"linewidth", "alpha", "fontsize", "rel_pct", "offset_x", "offset_y"})
 
 
 def _has_real_click() -> bool:
@@ -102,85 +112,8 @@ def _build_preview_elements(uri: str | None, err: str | None) -> tuple[Any, Any]
     return preview, status
 
 
-def _build_annotation_from_fields(fields: dict[str, Any], panel_index: int) -> dict[str, Any]:
-    kind = str(fields.get("kind") or "hline")
-    v1 = _opt_float(fields.get("val1"))
-    v2 = _opt_float(fields.get("val2"))
-    label = str(fields.get("label") or "").strip()
-    loc = str(fields.get("loc") or "upper_left")
-    color = str(fields.get("color") or "#111827").strip() or "#111827"
-
-    if kind == "hline":
-        ann: dict[str, Any] = {
-            "kind": "hline",
-            "panel_index": panel_index,
-            "color": color,
-            "label": label,
-        }
-        if v1 is None:
-            ann["mode"] = "auto_mean"
-        else:
-            ann["value"] = v1
-        return ann
-
-    if kind == "vline":
-        return {
-            "kind": "vline",
-            "panel_index": panel_index,
-            "value": v1 if v1 is not None else 0.0,
-            "color": color,
-            "label": label,
-        }
-
-    if kind == "hband":
-        ann = {
-            "kind": "hband",
-            "panel_index": panel_index,
-            "color": color if color != "#111827" else "#9ca3af",
-            "label": label,
-        }
-        if v1 is None:
-            ann["mode"] = "auto_mean_pct"
-            ann["rel_pct"] = abs(v2) if v2 is not None else 5.0
-        elif v2 is not None and v2 > v1:
-            ann["min_val"] = v1
-            ann["max_val"] = v2
-        else:
-            ann["center"] = v1
-            ann["rel_pct"] = abs(v2) if v2 is not None else 5.0
-        return ann
-
-    if kind == "vband":
-        lo = v1 if v1 is not None else 0.0
-        hi = v2 if v2 is not None else (lo + 1.0)
-        return {
-            "kind": "vband",
-            "panel_index": panel_index,
-            "min_val": min(lo, hi),
-            "max_val": max(lo, hi),
-            "color": color if color != "#111827" else "#9ca3af",
-            "label": label,
-        }
-
-    if kind == "point_labels":
-        return {
-            "kind": "point_labels",
-            "panel_index": panel_index,
-            "meta_cols": label or "resistance_ohm,voltage_v",
-            "color": color,
-        }
-
-    return {
-        "kind": "textbox",
-        "panel_index": panel_index,
-        "text": label or "Annotation",
-        "loc": loc,
-        "color": color,
-    }
-
-
 def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> None:
-    """Register all Dash callbacks for the centered Figure Studio modal."""
+    """Register all Dash callbacks for the centered Figure Composer modal."""
 
     @app.callback(
         Output("modal-figure-studio", "opened", allow_duplicate=True),
@@ -226,10 +159,17 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
         Input({"type": "fs-grid-tpl", "tpl": ALL}, "n_clicks"),
         Input({"type": "fs-panel-act", "act": ALL, "idx": ALL}, "n_clicks"),
         Input({"type": "fs-row-ratio", "row": ALL}, "value"),
-        Input({"type": "fs-btn-add-ann", "idx": ALL}, "n_clicks"),
-        Input({"type": "fs-btn-del-ann", "idx": ALL}, "n_clicks"),
+        Input({"type": "fs-series-act", "act": ALL, "p": ALL, "s": ALL}, "n_clicks"),
+        Input({"type": "fs-series-leg", "p": ALL, "s": ALL}, "checked"),
+        Input({"type": "fs-series-col", "p": ALL, "s": ALL}, "value"),
+        Input({"type": "fs-series-lbl", "p": ALL, "s": ALL}, "value"),
+        Input({"type": "fs-series-reset", "p": ALL}, "n_clicks"),
+        Input({"type": "fs-ann-add", "kind": ALL}, "n_clicks"),
+        Input({"type": "fs-ann-scope", "idx": ALL}, "value"),
+        Input({"type": "fs-ann-act", "act": ALL, "idx": ALL}, "n_clicks"),
+        Input({"type": "fs-ann-sw", "idx": ALL, "field": ALL}, "checked"),
+        Input({"type": "fs-ann-edit", "idx": ALL, "field": ALL}, "value"),
         Input("fs-btn-reset", "n_clicks"),
-        State({"type": "fs-ann-field", "key": ALL}, "value"),
         State("session-id-store", "data"),
         prevent_initial_call=True,
     )
@@ -240,10 +180,17 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
         _tpl_clicks,
         _panel_act_clicks,
         _row_ratio_vals,
-        _add_ann_clicks,
-        _del_ann_clicks,
+        _series_act_clicks,
+        _series_leg_vals,
+        _series_col_vals,
+        _series_lbl_vals,
+        _series_reset_clicks,
+        _ann_add_clicks,
+        _ann_scope_vals,
+        _ann_act_clicks,
+        _ann_sw_vals,
+        _ann_edit_vals,
         _reset_clicks,
-        _ann_field_vals,
         session_id: str,
     ):
         if not ctx.triggered:
@@ -255,11 +202,15 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
         if blk is None or blk.block_type != "output_view":
             return no_update, no_update, no_update
 
-        # Guard button triggers against mount-time None/0 events
-        if trig == "fs-btn-reset" or (
-            isinstance(trig, dict)
-            and trig.get("type") in ("fs-btn-add-ann", "fs-btn-del-ann", "fs-grid-tpl", "fs-panel-act")
-        ):
+        click_types = {
+            "fs-grid-tpl",
+            "fs-panel-act",
+            "fs-series-act",
+            "fs-series-reset",
+            "fs-ann-add",
+            "fs-ann-act",
+        }
+        if trig == "fs-btn-reset" or (isinstance(trig, dict) and trig.get("type") in click_types):
             if not _has_real_click():
                 return no_update, no_update, no_update
 
@@ -288,13 +239,13 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
             elif ttype == "fs-panel-act":
                 act = str(trig.get("act") or "")
                 idx = int(trig.get("idx", 0))
-                if act == "select":
+                if act in ("select", "select_bar"):
                     if idx == session.figure_studio_active_panel:
                         return no_update, no_update, no_update
                     session.figure_studio_active_panel = idx
                     controls = render_figure_studio_controls(session, tab, blk, spec, data_sources, metric_opts)
                     return no_update, no_update, controls
-                if act == "add_same":
+                if act in ("add_same", "add_quick"):
                     session.figure_studio_active_panel = add_panel_to_spec(spec, new_row=False, clone_from=idx)
                     rebuild_controls = True
                 elif act == "add_row":
@@ -343,23 +294,155 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
                 spec = apply_style_preset_to_spec(spec, str(raw_val))
                 rebuild_controls = True
 
-            elif ttype == "fs-btn-add-ann":
-                ann_fields = {item["id"]["key"]: item.get("value") for item in ctx.states_list[0]}
+            # --- Per-series Colors, Legend Order, Selective Visibility & Custom Labels ---
+            elif ttype in ("fs-series-act", "fs-series-leg", "fs-series-col", "fs-series-lbl", "fs-series-reset"):
+                p_i = int(trig.get("p", 0))
+                panels = spec.setdefault("panels", [])
+                if not (0 <= p_i < len(panels)):
+                    return no_update, no_update, no_update
+                pcfg = panels[p_i]
+                if ttype == "fs-series-reset":
+                    reset_panel_series_style(pcfg)
+                    rebuild_controls = True
+                else:
+                    s_i = int(trig.get("s", -1))
+                    scfg = get_figure_style(spec.get("style_preset"), spec.get("style_overrides"))
+                    s_list = describe_panel_series(
+                        pcfg,
+                        data_sources,
+                        run_metadata=session.run_metadata,
+                        style_cfg=scfg,
+                        global_cfg=dict(spec.get("global") or {}),
+                    )
+                    if not (0 <= s_i < len(s_list)):
+                        return no_update, no_update, no_update
+                    s_ent = s_list[s_i]
+                    s_key = str(s_ent["key"])
+                    all_keys = [str(e["key"]) for e in s_list]
+
+                    if ttype == "fs-series-act":
+                        act = str(trig.get("act") or "")
+                        delta = -1 if act == "up" else (+1 if act == "down" else 0)
+                        if delta == 0 or not move_series_in_panel(pcfg, all_keys, s_key, delta):
+                            return no_update, no_update, no_update
+                        rebuild_controls = True
+                    elif ttype == "fs-series-leg":
+                        checked = bool(raw_val)
+                        if checked == bool(s_ent.get("in_legend", True)):
+                            return no_update, no_update, no_update
+                        update_series_override(pcfg, s_key, "in_legend", checked)
+                    elif ttype == "fs-series-col":
+                        c_str = str(raw_val or "").strip()
+                        cur_c = str(s_ent.get("color") or "").strip()
+                        if not c_str or c_str.lower() == cur_c.lower():
+                            return no_update, no_update, no_update
+                        update_series_override(pcfg, s_key, "color", c_str)
+                    elif ttype == "fs-series-lbl":
+                        lbl_s = str(raw_val or "")
+                        if lbl_s == str(s_ent.get("custom_label") or ""):
+                            return no_update, no_update, no_update
+                        update_series_override(pcfg, s_key, "label", lbl_s)
+
+            # --- Redesigned Inline-Editable Notes / Annotations ---
+            elif ttype == "fs-ann-add":
+                akind = str(trig.get("kind") or "hline")
                 p_idx = int(session.figure_studio_active_panel or 0)
-                ann = _build_annotation_from_fields(ann_fields, panel_index=p_idx)
-                spec.setdefault("annotations", []).append(ann)
+                spec.setdefault("annotations", []).append(create_default_annotation(akind, panel_index=p_idx))
                 rebuild_controls = True
 
-            elif ttype == "fs-btn-del-ann":
-                d_idx = int(trig.get("idx", -1))
+            elif ttype == "fs-ann-scope":
+                new_scope = "all" if str(raw_val or "panel") == "all" else "panel"
+                if new_scope == session.figure_composer_notes_scope:
+                    return no_update, no_update, no_update
+                session.figure_composer_notes_scope = new_scope
+                controls = render_figure_studio_controls(session, tab, blk, spec, data_sources, metric_opts)
+                return no_update, no_update, controls
+
+            elif ttype == "fs-ann-act":
+                act = str(trig.get("act") or "")
+                a_idx = int(trig.get("idx", -1))
                 anns = list(spec.get("annotations") or [])
-                if 0 <= d_idx < len(anns):
-                    anns.pop(d_idx)
+                if act == "del" and 0 <= a_idx < len(anns):
+                    anns.pop(a_idx)
                     spec["annotations"] = anns
+                    rebuild_controls = True
+                elif act == "dup" and duplicate_annotation(spec, a_idx) is not None:
                     rebuild_controls = True
                 else:
                     return no_update, no_update, no_update
 
+            elif ttype in ("fs-ann-sw", "fs-ann-edit"):
+                a_idx = int(trig.get("idx", -1))
+                field = str(trig.get("field") or "")
+                anns = spec.setdefault("annotations", [])
+                if not (0 <= a_idx < len(anns)) or not isinstance(anns[a_idx], dict):
+                    return no_update, no_update, no_update
+                ann = anns[a_idx]
+
+                if ttype == "fs-ann-sw":
+                    bval = bool(raw_val)
+                    if bool(ann.get(field, True if field in ("enabled", "show_box") else False)) == bval:
+                        return no_update, no_update, no_update
+                    ann[field] = bval
+                    if field == "enabled":
+                        rebuild_controls = True
+                else:
+                    if field == "panel_index":
+                        p_new = int(round(_opt_float(raw_val) or 0))
+                        if int(ann.get("panel_index") or 0) == p_new:
+                            return no_update, no_update, no_update
+                        ann["panel_index"] = p_new
+                        rebuild_controls = True
+                    elif field == "meta_cols":
+                        new_cols = list(raw_val or [])
+                        if ann.get("meta_cols") == new_cols:
+                            return no_update, no_update, no_update
+                        ann["meta_cols"] = new_cols
+                    elif field in _ANN_OPT_FLOAT_FIELDS:
+                        fv = _opt_float(raw_val)
+                        if ann.get(field) == fv:
+                            return no_update, no_update, no_update
+                        ann[field] = fv
+                    elif field in _ANN_FLOAT_FIELDS:
+                        fv = _opt_float(raw_val)
+                        if fv is None or ann.get(field) == fv:
+                            return no_update, no_update, no_update
+                        ann[field] = fv
+                    elif field == "mode":
+                        mval = str(raw_val or "")
+                        if ann.get("mode") == mval:
+                            return no_update, no_update, no_update
+                        ann["mode"] = mval
+                        if ann.get("kind") == "hline":
+                            if mval == "auto_mean":
+                                ann["value"] = None
+                            elif ann.get("value") is None:
+                                ann["value"] = 0.0
+                        elif ann.get("kind") == "hband":
+                            if mval == "auto_mean_pct":
+                                ann["min_val"] = None
+                                ann["max_val"] = None
+                                ann["center"] = None
+                            elif mval == "center_pct":
+                                ann["min_val"] = None
+                                ann["max_val"] = None
+                                if ann.get("center") is None:
+                                    ann["center"] = 0.0
+                            elif mval == "minmax":
+                                if ann.get("min_val") is None:
+                                    ann["min_val"] = 0.0
+                                if ann.get("max_val") is None:
+                                    ann["max_val"] = 1.0
+                        rebuild_controls = True
+                    else:
+                        sval = str(raw_val or "")
+                        if ann.get(field) == sval:
+                            return no_update, no_update, no_update
+                        ann[field] = sval
+                        if field == "loc":
+                            rebuild_controls = True
+
+            # --- Standard Layout / Global / Style / Panel Controls ---
             elif ttype in ("fs-ctrl", "fs-switch"):
                 scope = str(trig.get("scope") or "")
                 key = str(trig.get("key") or "")
@@ -388,11 +471,18 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
                         n_panels = max(1, len(spec.get("panels") or []))
                         session.figure_studio_active_panel = min(int(session.figure_studio_active_panel or 0), n_panels - 1)
                         rebuild_controls = True
+                elif scope == "layout_opt":
+                    lopts = spec.setdefault("layout_opts", {})
+                    if lopts.get(key) == val:
+                        return no_update, no_update, no_update
+                    lopts[key] = val
                 elif scope == "global":
                     gcfg = spec.setdefault("global", {})
                     if gcfg.get(key) == val:
                         return no_update, no_update, no_update
                     gcfg[key] = val
+                    if key in ("color_mode", "use_colorbar", "colormap", "color_by"):
+                        rebuild_controls = True
                 elif scope == "style":
                     so = spec.setdefault("style_overrides", {})
                     if val is None or so.get(key) == val:
@@ -404,7 +494,20 @@ def register_figure_studio_callbacks(app: dash.Dash, store: SessionStore) -> Non
                         if panels[idx].get(key) == val:
                             return no_update, no_update, no_update
                         panels[idx][key] = val
-                        if key in ("panel_kind", "source_vars", "title", "width_ratio"):
+                        if key in (
+                            "panel_kind",
+                            "source_vars",
+                            "selected_runs",
+                            "title",
+                            "width_ratio",
+                            "fit_data_style",
+                            "match_runs_to_fits",
+                            "show_fit_background",
+                            "hist_style",
+                            "legend_template",
+                            "show_fit_sigma_in_legend",
+                            "y_columns",
+                        ):
                             rebuild_controls = True
                     else:
                         return no_update, no_update, no_update

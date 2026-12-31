@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pulselab-studio"
-version = "3.7.0"
+version = "3.8.0"
 description = "Interactive Plotly Dash visual workspace and live code generator built strictly on top of pulselab."
 requires-python = ">=3.10"
 dependencies = [
-    "pulselab>=2.3.0",
+    "pulselab>=2.4.0",
     "dash>=4.5",
     "dash-mantine-components>=3.0",
 ]

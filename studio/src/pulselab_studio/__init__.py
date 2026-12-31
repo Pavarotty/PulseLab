@@ -1,9 +1,9 @@
 """PulseLab Studio: Colab-like 3-zone Plotly Dash workbench built strictly on top of pulselab."""
 
-from pulselab import CORE_VERSION, FIGURE_STUDIO_VERSION
+from pulselab import CORE_VERSION, FIGURE_COMPOSER_VERSION, FIGURE_STUDIO_VERSION
 
-__version__ = "3.7.0"
-STUDIO_VERSION = "v3.7"
+__version__ = "3.8.0"
+STUDIO_VERSION = "v3.8"
 
 from pulselab_studio.app import create_app, main
 from pulselab_studio.codegen_export import build_multi_tab_export
@@ -17,6 +17,7 @@ from pulselab_studio.models import (
     SessionStore,
     StudioSession,
     TabVariable,
+    detect_similar_run_groups,
     parse_metadata_from_run_name,
 )
 from pulselab_studio.pipeline import (
@@ -46,6 +47,7 @@ __all__ = [
     "COMPUTE_PRESETS",
     "CORE_VERSION",
     "DEFAULT_THEME_NAME",
+    "FIGURE_COMPOSER_VERSION",
     "FIGURE_STUDIO_VERSION",
     "STUDIO_THEMES",
     "STUDIO_VERSION",
@@ -60,6 +62,7 @@ __all__ = [
     "apply_theme_to_figure",
     "build_multi_tab_export",
     "create_app",
+    "detect_similar_run_groups",
     "execute_tab_pipeline",
     "is_directory_writable",
     "load_project_bytes",

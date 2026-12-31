@@ -2927,5 +2927,582 @@ def test_v310_versions_readonly_save_section_divider_and_update_new_fit(tmp_path
     assert fits_after_new[1].params["fit_min"] == pytest.approx(1e-8)
 
 
+def test_v311_pulselab_portability_across_collaborators(tmp_path: Path) -> None:
+    import gzip
+
+    # 1. Alice creates a project on her machine with max_acquisitions, a catalog exclusion,
+    #    a catalog metadata override, and a manual Run Metadata edit.
+    alice_data = tmp_path / "alice_data"
+    alice_cache = tmp_path / "alice_cache"
+    alice_data.mkdir()
+    alice_cache.mkdir()
+
+    rng = np.random.default_rng(123)
+    wfm_a = rng.normal(0.0, 0.002, size=(20, 200)).astype(np.float32)
+    wfm_b = rng.normal(0.0, 0.002, size=(20, 200)).astype(np.float32)
+    wfm_bad = rng.normal(0.0, 0.002, size=(20, 200)).astype(np.float32)
+    _write_rs_pair(alice_data, "CTC_PT800_50V_n", wfm_a)
+    _write_rs_pair(alice_data, "CTC_PT800_50V_n2", wfm_b)
+    _write_rs_pair(alice_data, "CTC_BAD_SKIP", wfm_bad)
+
+    alice_session = StudioSession(session_id="alice-proj")
+    alice_session.processed_dir = str(alice_cache)
+    alice_session.excluded_catalog_files = ["CTC_BAD_SKIP.csv"]
+    alice_session.catalog_metadata_overrides = {
+        "CTC_PT800_50V_n.csv": {"voltage_v": 51.5, "run_type": "normal"},
+    }
+    alice_session.load_folder(alice_data, max_acquisitions=12)
+    assert sorted(alice_session.raw_runs.names) == ["CTC_PT800_50V_n", "CTC_PT800_50V_n2"]
+    assert alice_session.raw_runs["CTC_PT800_50V_n"].num_acquisitions == 12
+    alice_session.base_run_metadata.setdefault("CTC_PT800_50V_n", {})["custom_note"] = "alice_tag"
+    alice_session.base_run_metadata_columns.append("custom_note")
+    alice_session.rebuild_effective_run_metadata()
+
+    tab = alice_session.active_tab
+    alice_session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    alice_session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    execute_tab_pipeline(alice_session, tab.tab_id)
+
+    proj_bytes = serialize_session_to_project_bytes(alice_session, title="Portable Study")
+    # Simulate opening on Bob's machine where Alice's absolute paths do NOT exist
+    payload = json.loads(gzip.decompress(proj_bytes).decode("utf-8"))
+    payload["data_manifest"]["loaded_folder"] = "/nonexistent/alice/machine/data"
+    payload["data_manifest"]["processed_dir"] = "/nonexistent/alice/machine/npz_cache"
+    for rdict in payload["data_manifest"]["run_records"]:
+        rdict["source_path"] = f"/nonexistent/alice/machine/data/{rdict['filename']}"
+    portable_bytes = gzip.compress(json.dumps(payload).encode("utf-8"))
+
+    # 2. Bob opens the .pulselab: his local processed_dir must NOT be overwritten by Alice's nonexistent path!
+    bob_local_cache = tmp_path / "bob_default_cache"
+    bob_local_cache.mkdir()
+    bob_session = StudioSession(session_id="bob-proj")
+    bob_session.processed_dir = str(bob_local_cache)
+    load_project_bytes(bob_session, portable_bytes, filename="portable.pulselab")
+    assert bob_session.processed_dir == str(bob_local_cache)
+    assert bob_session.needs_data_reimport is True
+
+    # 3. Scenario A: Bob places raw files in a DIFFERENT local folder (bob_data) and sets folder_override
+    bob_data = tmp_path / "bob_local_folder"
+    bob_data.mkdir()
+    _write_rs_pair(bob_data, "CTC_PT800_50V_n", wfm_a)
+    _write_rs_pair(bob_data, "CTC_PT800_50V_n2", wfm_b)
+    _write_rs_pair(bob_data, "CTC_BAD_SKIP", wfm_bad)
+
+    ok_a, msg_a = reimport_project_data(bob_session, folder_override=bob_data)
+    assert ok_a, msg_a
+    assert bob_session.needs_data_reimport is False
+    assert sorted(bob_session.raw_runs.names) == ["CTC_PT800_50V_n", "CTC_PT800_50V_n2"]
+    assert "CTC_BAD_SKIP" not in bob_session.raw_runs
+    assert bob_session.raw_runs["CTC_PT800_50V_n"].num_acquisitions == 12
+    assert bob_session.loaded_folder == str(bob_data)
+    assert bob_session.run_metadata["CTC_PT800_50V_n"]["voltage_v"] == pytest.approx(51.5)
+    assert bob_session.run_metadata["CTC_PT800_50V_n"]["custom_note"] == "alice_tag"
+    assert "feats" in bob_session.active_tab.variables
+    assert not bob_session.active_tab.variables["feats"].is_preview
+
+    # 4. Scenario B: Bob has NO raw CSV folder at all, ONLY local .npz cache files in bob_npz_dir!
+    bob_npz_dir = tmp_path / "bob_npz_only"
+    bob_npz_dir.mkdir()
+    pl.save_dataset_cache(alice_session.raw_runs["CTC_PT800_50V_n"], bob_npz_dir / "CTC_PT800_50V_n.npz")
+    pl.save_dataset_cache(alice_session.raw_runs["CTC_PT800_50V_n2"], bob_npz_dir / "CTC_PT800_50V_n2.npz")
+
+    bob_cache_session = StudioSession(session_id="bob-npz-only")
+    bob_cache_session.processed_dir = str(bob_local_cache)
+    load_project_bytes(bob_cache_session, portable_bytes, filename="portable.pulselab")
+    ok_b, msg_b = reimport_project_data(
+        bob_cache_session,
+        folder_override="/nonexistent/bob/empty",
+        processed_dir_override=bob_npz_dir,
+    )
+    assert ok_b, msg_b
+    assert bob_cache_session.needs_data_reimport is False
+    assert sorted(bob_cache_session.raw_runs.names) == ["CTC_PT800_50V_n", "CTC_PT800_50V_n2"]
+    assert bob_cache_session.raw_runs["CTC_PT800_50V_n"].num_acquisitions == 12
+    assert bob_cache_session.processed_dir == str(bob_npz_dir)
+    assert "feats" in bob_cache_session.active_tab.variables
+    assert not bob_cache_session.active_tab.variables["feats"].is_preview
+
+
+def test_v311_merge_runs_autodetect_and_editable_groups() -> None:
+    from pulselab_studio import detect_similar_run_groups
+
+    # 1. Exact screenshot names + separator indices + protected physical tags
+    sample_names = [
+        "2026-12-21_CTC_PT924_51.8V_241Am_22Na_long_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n2",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n2",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n3",
+        # Protected physical tags that must NOT be falsely merged:
+        "2026-12-22_CTC_PT842",
+        "2026-12-22_CTC_PT843",
+        "CTC_Ch1",
+        "CTC_Ch2",
+        "run_2026-12-21",
+        "run_2026-12-22",
+        # Underscore numeric replicates (natural sort check):
+        "LYSO_50V_10",
+        "LYSO_50V_2",
+        "LYSO_50V_1",
+    ]
+    groups = detect_similar_run_groups(sample_names)
+    by_out = {g["output_name"]: g["source_runs"] for g in groups}
+    assert set(by_out.keys()) == {
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n",
+        "LYSO_50V",
+    }
+    assert by_out["2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n"] == [
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_HT_n2",
+    ]
+    assert by_out["2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n"] == [
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n2",
+        "2026-12-22_CTC_PT762_49.5V_241Am_22Na_2K_long_n3",
+    ]
+    assert by_out["LYSO_50V"] == ["LYSO_50V_1", "LYSO_50V_2", "LYSO_50V_10"]
+
+    # 2. End-to-end execution on RunCollection & FeatureCollection with user edits + codegen
+    session = StudioSession(session_id="v311-merge-groups")
+    rng = np.random.default_rng(7)
+    dt = 2e-9
+    t = -100e-9 + np.arange(150, dtype=np.float64) * dt
+    for rn, n_acq in [
+        ("2026-12-21_CTC_PT924_51.8V_long_n", 15),
+        ("2026-12-22_CTC_PT762_49.5V_long_HT_n", 10),
+        ("2026-12-22_CTC_PT762_49.5V_long_HT_n2", 12),
+        ("2026-12-22_CTC_PT762_49.5V_long_n", 14),
+        ("2026-12-22_CTC_PT762_49.5V_long_n2", 16),
+    ]:
+        v = rng.normal(0.0, 0.002, size=(n_acq, len(t))).astype(np.float32)
+        meta = pl.AcquisitionMetadata(dt, len(t), n_acq, float(t[0]), float(t[-1] + dt), 50.0)
+        session.raw_runs.add(pl.WaveformDataset(rn, t, v, meta), name=rn)
+    session.raw_version += 1
+    session.auto_parse_run_metadata(session.raw_runs.names)
+
+    tab = session.active_tab
+    detected = detect_similar_run_groups(session.raw_runs.names)
+    assert len(detected) == 2
+    # User customizes the first group's output name before applying
+    detected[0]["output_name"] = "CTC_PT762_HT_combined"
+
+    mblk = session.add_block(
+        tab.tab_id,
+        "merge_runs",
+        output_var="runs_grouped",
+        params={
+            "merge_mode": "groups",
+            "merge_groups": detected,
+            "replace_originals": True,
+            "emit_standalone_var": True,
+        },
+    )
+    tab.selected_block_id = mblk.block_id
+    execute_tab_pipeline(session, tab.tab_id)
+
+    out_runs = tab.variables["runs_grouped"].value
+    assert list(out_runs.names) == [
+        "2026-12-21_CTC_PT924_51.8V_long_n",
+        "CTC_PT762_HT_combined",
+        "2026-12-22_CTC_PT762_49.5V_long_n",
+    ]
+    assert out_runs["CTC_PT762_HT_combined"].num_acquisitions == 22
+    assert out_runs["2026-12-22_CTC_PT762_49.5V_long_n"].num_acquisitions == 30
+    assert "runs_grouped_groups" in tab.variables
+    assert list(tab.variables["runs_grouped_groups"].value.names) == [
+        "CTC_PT762_HT_combined",
+        "2026-12-22_CTC_PT762_49.5V_long_n",
+    ]
+    # Derived metadata carried over for custom renamed output
+    assert session.run_metadata["CTC_PT762_HT_combined"]["resistance_ohm"] == pytest.approx(762.0)
+
+    # Inspector renders cleanly with zero duplicate DOM IDs & pending review status works
+    insp_tree = _to_json_tree(render_settings_inspector(session, tab))
+    insp_ids: list[str] = []
+    _collect_all_ids(insp_tree, insp_ids)
+    assert len(insp_ids) == len(set(insp_ids))
+    assert "Auto-detect similar" in json.dumps(insp_tree)
+    assert "CTC_PT762_HT_combined" in json.dumps(insp_tree)
+
+    mblk.params["_groups_pending_review"] = True
+    st_rev, col_rev, msg_rev = compute_settings_status(tab, mblk)
+    assert st_rev == "dirty" and col_rev == "orange" and "Review" in msg_rev
+    mblk.params["_groups_pending_review"] = False
+
+    # Codegen emits clean multi-group merge script
+    script, _ = build_multi_tab_export(session, [tab.tab_id])
+    assert "_merge_group_specs" in script
+    assert "CTC_PT762_HT_combined" in script
+    assert "pl.merge_datasets" in script
+
+
+def test_v311_bins_slider_manual_override_and_dimmed_state() -> None:
+    session = StudioSession(session_id="v311-bins")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+
+    hist = session.add_block(tab.tab_id, "histogram_view", input_var="feats", params={"metric": "area_vs"})
+    fit = session.add_block(tab.tab_id, "curve_fit", input_var="feats", output_var="fit_area", params={"metric": "area_vs"})
+    out = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="out_ov",
+        params={"output_mode": "overlay", "source_vars": ["feats", "fit_area"], "overlay_metric": "area_vs"},
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+
+    # 1. Defaults are 200 (1/5 of 1000) across Histogram, Fit Function, and Output Overlay
+    assert hist.params["bins"] == 200
+    assert fit.params["bins"] == 200
+    assert out.params["overlay_bins"] == 200
+
+    # 2. All three render a 10-1000 slider + manual NumberInput with zero duplicate IDs
+    def _find_comp(node: Any, cid_type: str, cid_key: str) -> dict[str, Any] | None:
+        if isinstance(node, dict):
+            props = node.get("props")
+            if isinstance(props, dict):
+                nid = props.get("id")
+                if isinstance(nid, dict) and nid.get("type") == cid_type and nid.get("key") == cid_key:
+                    return props
+            for v in node.values():
+                hit = _find_comp(v, cid_type, cid_key)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, list):
+            for v in node:
+                hit = _find_comp(v, cid_type, cid_key)
+                if hit is not None:
+                    return hit
+        return None
+
+    for blk, key in ((hist, "bins"), (fit, "bins"), (out, "overlay_bins")):
+        tab.selected_block_id = blk.block_id
+        tree = _to_json_tree(render_settings_inspector(session, tab))
+        ids: list[str] = []
+        _collect_all_ids(tree, ids)
+        assert len(ids) == len(set(ids)), f"Duplicate DOM IDs on {blk.block_type}"
+
+        slider_props = _find_comp(tree, "bins-slider", key)
+        num_props = _find_comp(tree, "param-deferred", key)
+        assert slider_props is not None and num_props is not None
+        assert slider_props["min"] == 10 and slider_props["max"] == 1000
+        assert slider_props["value"] == 200 and num_props["value"] == 200
+        assert slider_props["color"] == "blue"
+        assert slider_props["style"]["opacity"] == pytest.approx(1.0)
+
+    # 3. Manual override ABOVE 1000 visually dims/grays the slider (while keeping it enabled!) and executes cleanly
+    hist.params["bins"] = 1500
+    fit.params["bins"] = 1250
+    out.params["overlay_bins"] = 1800
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.block_results[hist.block_id].error is None
+    assert tab.block_results[fit.block_id].error is None
+    assert tab.block_results[out.block_id].error is None
+
+    for blk, key, expected_val in ((hist, "bins", 1500), (fit, "bins", 1250), (out, "overlay_bins", 1800)):
+        tab.selected_block_id = blk.block_id
+        tree = _to_json_tree(render_settings_inspector(session, tab))
+        slider_props = _find_comp(tree, "bins-slider", key)
+        num_props = _find_comp(tree, "param-deferred", key)
+        hint_props = _find_comp(tree, "bins-override-hint", key)
+        assert slider_props is not None and num_props is not None and hint_props is not None
+        assert num_props["value"] == expected_val
+        assert slider_props["value"] == 1000
+        assert slider_props["color"] == "gray"
+        assert slider_props["style"]["opacity"] < 0.5
+        assert not slider_props.get("disabled")
+        assert "> 1000" in str(hint_props["children"])
+
+
+def test_v312_ui_prefabs_enter_apply_empty_tab_and_figure_composer_redesign() -> None:
+    from pulselab import CORE_VERSION, FIGURE_COMPOSER_VERSION
+    from pulselab_studio import STUDIO_VERSION
+    from pulselab_studio.figure_studio import (
+        apply_grid_template,
+        available_panel_runs,
+        build_figure_studio_modal,
+        collect_figure_data_sources,
+        create_default_annotation,
+        duplicate_annotation,
+        ensure_paper_spec,
+        move_series_in_panel,
+        render_figure_studio_controls,
+        reset_panel_series_style,
+        update_series_override,
+    )
+    from pulselab_studio.ui_prefabs import (
+        BINS_INPUT_STEP,
+        BINS_SLIDER_STEP,
+        prefab_bins_slider_input,
+        snap_bins_to_slider,
+    )
+
+    # 1. UI Prefab Bins control: slider step=10, manual input step=1, snap helper works cleanly
+    assert BINS_SLIDER_STEP == 10 and BINS_INPUT_STEP == 1
+    assert snap_bins_to_slider(253) == 250
+    assert snap_bins_to_slider(200) == 200
+    b_tree = _to_json_tree(prefab_bins_slider_input("bins", 253))
+    b_json = json.dumps(b_tree)
+    assert '"step": 10' in b_json and '"step": 1' in b_json
+
+    # 2. Empty tab hides btn-apply-inspector; Enter-to-Apply script present in app.index_string;
+    #    Global rename to 'Figure Composer' with zero user-facing 'Figure Studio' strings!
+    app = create_app()
+    assert 'getElementById("btn-apply-inspector")' in app.index_string and 'ev.key !== "Enter"' in app.index_string
+    layout_tree = _to_json_tree(app.layout)
+    layout_json = json.dumps(layout_tree)
+    assert "Figure Composer" in layout_json
+    assert "Figure Studio" not in layout_json
+    assert CORE_VERSION in layout_json and STUDIO_VERSION in layout_json and FIGURE_COMPOSER_VERSION in layout_json
+
+    def _find_by_id(node: Any, target_id: str) -> dict[str, Any] | None:
+        if isinstance(node, dict):
+            props = node.get("props")
+            if isinstance(props, dict) and props.get("id") == target_id:
+                return props
+            for v in node.values():
+                hit = _find_by_id(v, target_id)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, list):
+            for v in node:
+                hit = _find_by_id(v, target_id)
+                if hit is not None:
+                    return hit
+        return None
+
+    apply_btn_props = _find_by_id(layout_tree, "btn-apply-inspector")
+    assert apply_btn_props is not None
+    assert (apply_btn_props.get("style") or {}).get("display") == "none"
+
+    modal_json = json.dumps(_to_json_tree(build_figure_studio_modal()))
+    assert "Figure Composer" in modal_json and "Figure Studio" not in modal_json
+
+    # 3. Analysis-aware run filter (post-merge runs instead of stale raw runs),
+    #    persistent panel bar outside Tabs, 1+3 Zoom template, Series Manager & inline-editable Notes!
+    session = StudioSession(session_id="v312-composer")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+    session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    session.add_block(
+        tab.tab_id,
+        "merge_runs",
+        input_var="runs_bl",
+        output_var="runs_merged",
+        params={
+            "merge_mode": "single",
+            "source_runs": ["CTC_50.0V_1000Ohm", "CTC_51.0V_1050Ohm"],
+            "merged_run_name": "CTC_combined_50_51V",
+            "replace_originals": True,
+        },
+    )
+    session.add_block(tab.tab_id, "extract_features", input_var="runs_merged", output_var="feats")
+    session.add_block(
+        tab.tab_id,
+        "curve_fit",
+        input_var="feats",
+        output_var="fit_peak",
+        params={"metric": "area_vs", "model_choice": "gaussian"},
+    )
+    out = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="out_fc",
+        params={"output_mode": "overlay", "source_vars": ["feats", "fit_peak"]},
+    )
+    execute_tab_pipeline(session, tab.tab_id)
+
+    src_vars = [tab.variables["feats"], tab.variables["fit_peak"]]
+    spec = ensure_paper_spec(out, src_vars, session)
+    apply_grid_template(spec, "overview_zoom_3")
+    assert len(spec["panels"]) == 4
+    assert [p["row"] for p in spec["panels"]] == [0, 1, 1, 1]
+    assert spec["panels"][1]["fit_data_style"] == "errorbars"
+    assert spec["panels"][1]["fit_zoom_mode"] == "context"
+    assert spec["panels"][1]["match_runs_to_fits"] is True
+
+    data_sources = collect_figure_data_sources(session, tab, out, src_vars)
+    # Analysis-aware run filter must reflect the merged run, NOT the replaced raw runs!
+    avail_runs = available_panel_runs(spec["panels"][0], data_sources)
+    assert "CTC_combined_50_51V" in avail_runs
+    assert "CTC_50.0V_1000Ohm" not in avail_runs
+
+    # Series overrides & ordering helpers
+    assert update_series_override(spec["panels"][0], "hist:feats:CTC_combined_50_51V", "color", "#123456")
+    assert move_series_in_panel(
+        spec["panels"][0],
+        ["hist:feats:CTC_combined_50_51V", "fit:fit_peak:CTC_combined_50_51V"],
+        "fit:fit_peak:CTC_combined_50_51V",
+        -1,
+    )
+    assert spec["panels"][0]["series_order"][0] == "fit:fit_peak:CTC_combined_50_51V"
+
+    # Inline-editable Notes for all 6 annotation types + duplication
+    spec["annotations"] = [
+        create_default_annotation(k, panel_index=0)
+        for k in ("hline", "vline", "hband", "vband", "textbox", "point_labels")
+    ]
+    assert duplicate_annotation(spec, 0) == 1
+    assert len(spec["annotations"]) == 7
+
+    # Render full Figure Composer controls: persistent panel bar sits OUTSIDE Tabs, ZERO dup IDs, ZERO 'Figure Studio'
+    ctrl_tree = _to_json_tree(
+        render_figure_studio_controls(session, tab, out, spec, data_sources, ["area_vs", "peak_amplitude_v"])
+    )
+    ctrl_ids: list[str] = []
+    _collect_all_ids(ctrl_tree, ctrl_ids)
+    assert len(ctrl_ids) == len(set(ctrl_ids)), "Duplicate DOM IDs in redesigned Figure Composer controls"
+    top_children = ctrl_tree["props"]["children"]
+    assert len(top_children) == 2
+    assert "Active Panel:" in json.dumps(top_children[0])
+    assert top_children[1]["props"]["id"] == "fs-controls-tabs"
+    ctrl_json = json.dumps(ctrl_tree)
+    assert "Figure Studio" not in ctrl_json
+    assert "Series Colors & Legend Entries" in ctrl_json
+    assert "Fit Display & Auto-Zoom" in ctrl_json
+    assert "+ H-Line" in ctrl_json and "+ Text Box" in ctrl_json
+
+    reset_panel_series_style(spec["panels"][0])
+    assert spec["panels"][0]["series_order"] == [] and spec["panels"][0]["series_overrides"] == {}
+
+
+def test_v38_polish_autofocus_card_fit_and_modern_header() -> None:
+    """Verify Section/Note title autofocus, Figure Composer card sizing controls & layout, and redesigned header IDs."""
+    # 1. Section / Note auto-focuses title input once on add and consumes the session flag
+    session = StudioSession(session_id="v38-polish")
+    _populate_lab_runs(session)
+    tab = session.active_tab
+
+    note1 = session.add_block(tab.tab_id, "section_note")
+    assert session._autofocus_block_id == note1.block_id
+    insp1 = _to_json_tree(render_settings_inspector(session, tab))
+    assert f"pl-autofocus-title pl-af-{note1.block_id}" in json.dumps(insp1)
+    assert session._autofocus_block_id is None
+
+    # Second render of the same note does NOT re-emit autofocus class
+    insp1_again = _to_json_tree(render_settings_inspector(session, tab))
+    assert "pl-autofocus-title" not in json.dumps(insp1_again)
+
+    # Adding a second section_note emits a distinct autofocus token
+    note2 = session.add_block(tab.tab_id, "section_note")
+    assert session._autofocus_block_id == note2.block_id
+    insp2 = _to_json_tree(render_settings_inspector(session, tab))
+    assert f"pl-autofocus-title pl-af-{note2.block_id}" in json.dumps(insp2)
+
+    # Client-side autofocus observer & Enter-to-rename live in app.index_string
+    app = create_app()
+    assert "tryAutofocusSectionTitle" in app.index_string
+    assert 'target.id !== "input-rename-tab"' in app.index_string
+
+    # 2. Output block Figure Composer card display sizing options & full-width span
+    session.add_block(tab.tab_id, "baseline_subtraction", output_var="runs_bl")
+    session.add_block(tab.tab_id, "extract_features", input_var="runs_bl", output_var="feats")
+    h1 = session.add_block(tab.tab_id, "histogram_view", input_var="feats", params={"metric": "area_vs"})
+    out = session.add_block(
+        tab.tab_id,
+        "output_view",
+        output_var="out_card",
+        params={"output_mode": "overlay", "source_vars": ["feats"], "paper_mode_enabled": True},
+    )
+    out.params["paper_spec"] = {"layout": "single", "panels": [{"row": 0, "source_vars": ["feats"]}]}
+    tab.grid_columns = 2
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.block_results[out.block_id].paper_preview_uri is not None
+
+    # Inspector exposes Figure Composer Card Display controls only when paper_mode_enabled is ON
+    tab.selected_block_id = out.block_id
+    out_insp_on = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Figure Composer Card Display" in out_insp_on
+    assert "paper_card_fit" in out_insp_on
+    assert "paper_card_full_width" in out_insp_on
+
+    out.params["paper_mode_enabled"] = False
+    out_insp_off = json.dumps(_to_json_tree(render_settings_inspector(session, tab)))
+    assert "Figure Composer Card Display" not in out_insp_off
+    out.params["paper_mode_enabled"] = True
+
+    def _find_img_style(node: Any) -> dict[str, Any] | None:
+        if isinstance(node, dict):
+            if node.get("type") == "Img":
+                return (node.get("props") or {}).get("style")
+            for v in node.values():
+                hit = _find_img_style(v)
+                if hit is not None:
+                    return hit
+        elif isinstance(node, list):
+            for v in node:
+                hit = _find_img_style(v)
+                if hit is not None:
+                    return hit
+        return None
+
+    # Fit Width (default) fills 100% card width without maxHeight clamping
+    canvas_fw = _to_json_tree(render_center_canvas(tab, session=session))
+    st_fw = _find_img_style(canvas_fw)
+    assert st_fw is not None and st_fw.get("width") == "100%" and "maxHeight" not in st_fw
+
+    # Fit Height & Compact apply their expected maxHeight caps cleanly (and hit compute cache!)
+    prev_res = tab.block_results[out.block_id]
+    out.params["paper_card_fit"] = "fit_height"
+    execute_tab_pipeline(session, tab.tab_id)
+    assert tab.block_results[out.block_id] is prev_res  # visual-only setting: zero Matplotlib recompute!
+    st_fh = _find_img_style(_to_json_tree(render_center_canvas(tab, session=session)))
+    assert st_fh is not None and st_fh.get("maxHeight") == "460px"
+
+    out.params["paper_card_fit"] = "compact"
+    st_cp = _find_img_style(_to_json_tree(render_center_canvas(tab, session=session)))
+    assert st_cp is not None and st_cp.get("maxHeight") == "300px"
+
+    # Full-width span separates the Output card from adjacent 2-col plots; turning it OFF groups them together
+    out.params["paper_card_full_width"] = True
+    canvas_full = _to_json_tree(render_center_canvas(tab, session=session))
+    # h1 sits in its own SimpleGrid while out sits directly in the vertical Stack (not paired in 2-col grid)
+    flow_children_full = canvas_full["props"]["children"]
+    assert flow_children_full[-1]["type"] == "Paper"
+    assert flow_children_full[-1]["props"]["id"] == {"type": "cell-card", "block_id": out.block_id}
+
+    out.params["paper_card_full_width"] = False
+    canvas_grid = _to_json_tree(render_center_canvas(tab, session=session))
+    flow_children_grid = canvas_grid["props"]["children"]
+    assert flow_children_grid[-1]["type"] == "SimpleGrid"
+    assert len(flow_children_grid[-1]["props"]["children"]) == 2
+    assert h1.block_id in json.dumps(flow_children_grid[-1]) and out.block_id in json.dumps(flow_children_grid[-1])
+
+    # 3. Redesigned Top Header Bar preserves EVERY expected DOM ID with zero duplicates
+    layout_tree = _to_json_tree(app.layout)
+    all_ids: list[str] = []
+    _collect_all_ids(layout_tree, all_ids)
+    assert len(all_ids) == len(set(all_ids)), "Duplicate DOM IDs in redesigned Studio layout"
+    id_set = set(all_ids)
+    for req_id in (
+        "btn-toggle-left",
+        "badge-global-runs",
+        "studio-busy-indicator",
+        "top-tab-strip",
+        "btn-new-tab",
+        "btn-dup-tab",
+        "btn-tab-left",
+        "btn-tab-right",
+        "btn-close-tab",
+        "input-rename-tab",
+        "btn-rename-tab",
+        "seg-grid-cols",
+        "select-studio-theme",
+        "btn-open-project-modal",
+        "btn-open-export-modal",
+        "btn-toggle-right",
+    ):
+        assert req_id in id_set, f"Missing top header ID: {req_id}"
+    tab_strip_json = json.dumps(_to_json_tree(render_top_tab_strip(session)))
+    assert "pl-tab-count" in tab_strip_json and "btn-switch-tab" in tab_strip_json
+
+
+
+
+
 
 

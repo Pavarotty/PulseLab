@@ -10,6 +10,8 @@ from pulselab.plotting.distributions import (
     plot_xy_fit,
 )
 from pulselab.plotting.figures import (
+    FIGURE_COMPOSER_VERSION,
+    FIGURE_STUDIO_VERSION,
     build_matplotlib_figure,
     default_figure_spec,
     default_panel_spec,
@@ -20,6 +22,7 @@ from pulselab.plotting.figures import (
 from pulselab.plotting.layers import (
     ANNOTATION_RENDERERS,
     PANEL_RENDERERS,
+    describe_panel_series,
     register_annotation_renderer,
     register_panel_renderer,
 )
@@ -47,12 +50,15 @@ __all__ = [
     "ANNOTATION_RENDERERS",
     "AXIS_UNIT_CONVERSIONS",
     "FIGURE_COLORMAPS",
+    "FIGURE_COMPOSER_VERSION",
     "FIGURE_LAYOUT_REGISTRY",
+    "FIGURE_STUDIO_VERSION",
     "FIGURE_STYLE_PRESETS",
     "PANEL_RENDERERS",
     "build_matplotlib_figure",
     "default_figure_spec",
     "default_panel_spec",
+    "describe_panel_series",
     "export_matplotlib_figure",
     "figure_to_base64_data_uri",
     "figure_to_bytes",

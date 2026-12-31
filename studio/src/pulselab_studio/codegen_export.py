@@ -433,7 +433,7 @@ def _emit_tab_chunks(
                 if blk.output_var and blk.output_var not in ref_vars:
                     ref_vars.append(blk.output_var)
                 lines.append("")
-                lines.append("# Figure Studio")
+                lines.append("# Figure Composer")
                 lines.append(f"{spec_var} = {p['paper_spec']!r}")
                 lines.append(f"{src_map_var} = {{")
                 for sv in ref_vars:
@@ -711,91 +711,169 @@ def _emit_tab_chunks(
 
         elif btype == "merge_runs":
             emitted_out_kind = in_kind
-            src_runs = list(p.get("source_runs") or [])
-            merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
+            merge_mode = str(p.get("merge_mode") or "single")
             replace_orig = bool(p.get("replace_originals", False))
             save_npz = bool(p.get("save_npz", False))
             emit_standalone = bool(p.get("emit_standalone_var", False))
-            lines.append(f"# [Merge Runs ({in_kind})] {src_runs!r} -> {merged_name!r} in {out_py}")
-            if not src_runs:
-                lines.append(f"{out_py} = {in_py}  # Select runs in Merge Runs")
-            elif in_kind == "features":
-                lines.extend(
-                    [
-                        f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
-                        f"_merged_ft = pl.merge_features([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True)",
-                        "_merge_set = set(_merge_src)",
-                        f"{out_py} = pl.FeatureCollection()",
-                        "_inserted = False",
-                        f"for _rn, _ft in {in_py}.items():",
-                        f"    if {replace_orig!r} and _rn in _merge_set:",
-                        "        if not _inserted:",
-                        f"            {out_py}.add(_merged_ft, name={merged_name!r})",
-                        "            _inserted = True",
-                        "        continue",
-                        f"    if _rn == {merged_name!r}:",
-                        "        continue",
-                        f"    {out_py}.add(_ft, name=_rn)",
-                        "if not _inserted:",
-                        f"    {out_py}.add(_merged_ft, name={merged_name!r})",
-                    ]
-                )
-                if emit_standalone:
-                    raw_sv = str(p.get("standalone_var") or "").strip()
-                    sv_logical = (
-                        slugify_identifier(raw_sv, default="")
-                        if raw_sv
-                        else slugify_identifier(merged_name, default="merged_features")
+            if merge_mode == "groups":
+                raw_groups = [g for g in (p.get("merge_groups") or []) if isinstance(g, dict) and g.get("enabled", True)]
+                group_specs = [
+                    (
+                        str(g.get("output_name") or "").strip() or f"merged_group_{i + 1}",
+                        list(g.get("source_runs") or []),
                     )
-                    if sv_logical == blk.output_var:
-                        sv_logical = f"{sv_logical}_single"
-                    sv_py = _py_out(sv_logical, blk.pin_output)
-                    lines.append(f"{sv_py} = pl.FeatureCollection({{{merged_name!r}: _merged_ft}})")
-                    local_vars[sv_logical] = (sv_py, "features")
-                    if blk.pin_output:
-                        shared_var_map[sv_logical] = (sv_py, "features")
+                    for i, g in enumerate(raw_groups)
+                    if g.get("source_runs")
+                ]
+                lines.append(f"# [Merge Runs ({in_kind}, {len(group_specs)} groups)] -> {out_py}")
+                if not group_specs:
+                    lines.append(f"{out_py} = {in_py}  # Configure groups in Merge Runs")
+                else:
+                    col_cls = "pl.FeatureCollection" if in_kind == "features" else "pl.RunCollection"
+                    lines.append(f"_merge_group_specs = {group_specs!r}")
+                    lines.append("_merged_by_idx = {}")
+                    lines.append("_src_to_gidx = {}")
+                    lines.append("_name_to_gidx = {}")
+                    lines.append("for _gi, (_gname, _gsrc) in enumerate(_merge_group_specs):")
+                    lines.append(f"    _valid = [rn for rn in _gsrc if rn in {in_py}]")
+                    lines.append("    if not _valid:")
+                    lines.append("        continue")
+                    if in_kind == "features":
+                        lines.append(
+                            f"    _merged_by_idx[_gi] = (_gname, pl.merge_features([{in_py}[rn] for rn in _valid], run_name=_gname, active_only=True))"
+                        )
+                    else:
+                        resamp_mode = str(p.get("resample_mode") or "none")
+                        rng_mode = str(p.get("range_mode") or "intersection")
+                        fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+                        lines.append(
+                            f"    _merged_by_idx[_gi] = (_gname, pl.merge_datasets([{in_py}[rn] for rn in _valid], run_name=_gname, active_only=True, resample={resamp_mode!r}, range_mode={rng_mode!r}, fill_value={fill_val!r}))"
+                        )
+                        if save_npz and has_processed_dir:
+                            lines.append(
+                                "    pl.save_dataset_cache(_merged_by_idx[_gi][1], PROCESSED_DIR / (_gname.replace('/', '_') + '.npz'))"
+                            )
+                    lines.extend(
+                        [
+                            "    _name_to_gidx[_gname] = _gi",
+                            "    for _sr in _valid:",
+                            "        _src_to_gidx.setdefault(_sr, _gi)",
+                            f"{out_py} = {col_cls}()",
+                            "_inserted_g = set()",
+                            f"for _rn, _item in {in_py}.items():",
+                            f"    if {replace_orig!r} and _rn in _src_to_gidx:",
+                            "        _gi = _src_to_gidx[_rn]",
+                            "        if _gi not in _inserted_g:",
+                            f"            {out_py}.add(_merged_by_idx[_gi][1], name=_merged_by_idx[_gi][0])",
+                            "            _inserted_g.add(_gi)",
+                            "        continue",
+                            "    if _rn in _name_to_gidx:",
+                            "        _gi = _name_to_gidx[_rn]",
+                            "        if _gi not in _inserted_g:",
+                            f"            {out_py}.add(_merged_by_idx[_gi][1], name=_merged_by_idx[_gi][0])",
+                            "            _inserted_g.add(_gi)",
+                            "        continue",
+                            f"    {out_py}.add(_item, name=_rn)",
+                            "for _gi, (_gname, _mobj) in _merged_by_idx.items():",
+                            "    if _gi not in _inserted_g:",
+                            f"        {out_py}.add(_mobj, name=_gname)",
+                        ]
+                    )
+                    if emit_standalone:
+                        raw_sv = str(p.get("standalone_var") or "").strip()
+                        sv_logical = slugify_identifier(raw_sv, default="") if raw_sv else f"{blk.output_var}_groups"
+                        if sv_logical == blk.output_var:
+                            sv_logical = f"{sv_logical}_groups"
+                        sv_py = _py_out(sv_logical, blk.pin_output)
+                        lines.append(f"{sv_py} = {col_cls}({{_gn: _mo for _gn, _mo in _merged_by_idx.values()}})")
+                        local_vars[sv_logical] = (sv_py, in_kind)
+                        if blk.pin_output:
+                            shared_var_map[sv_logical] = (sv_py, in_kind)
+                    if in_kind != "features":
+                        latest_runs_py = out_py
             else:
-                resamp_mode = str(p.get("resample_mode") or "none")
-                rng_mode = str(p.get("range_mode") or "intersection")
-                fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
-                lines.extend(
-                    [
-                        f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
-                        f"_merged_ds = pl.merge_datasets([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True, resample={resamp_mode!r}, range_mode={rng_mode!r}, fill_value={fill_val!r})",
-                        "_merge_set = set(_merge_src)",
-                        f"{out_py} = pl.RunCollection()",
-                        "_inserted = False",
-                        f"for _rn, _ds in {in_py}.items():",
-                        f"    if {replace_orig!r} and _rn in _merge_set:",
-                        "        if not _inserted:",
-                        f"            {out_py}.add(_merged_ds, name={merged_name!r})",
-                        "            _inserted = True",
-                        "        continue",
-                        f"    if _rn == {merged_name!r}:",
-                        "        continue",
-                        f"    {out_py}.add(_ds, name=_rn)",
-                        "if not _inserted:",
-                        f"    {out_py}.add(_merged_ds, name={merged_name!r})",
-                    ]
-                )
-                if save_npz and has_processed_dir:
-                    safe_mname = merged_name.replace("/", "_")
-                    lines.append(f"pl.save_dataset_cache(_merged_ds, PROCESSED_DIR / {safe_mname + '.npz'!r})")
-                if emit_standalone:
-                    raw_sv = str(p.get("standalone_var") or "").strip()
-                    sv_logical = (
-                        slugify_identifier(raw_sv, default="")
-                        if raw_sv
-                        else slugify_identifier(merged_name, default="merged_run")
+                src_runs = list(p.get("source_runs") or [])
+                merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
+                lines.append(f"# [Merge Runs ({in_kind})] {src_runs!r} -> {merged_name!r} in {out_py}")
+                if not src_runs:
+                    lines.append(f"{out_py} = {in_py}  # Select runs in Merge Runs")
+                elif in_kind == "features":
+                    lines.extend(
+                        [
+                            f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
+                            f"_merged_ft = pl.merge_features([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True)",
+                            "_merge_set = set(_merge_src)",
+                            f"{out_py} = pl.FeatureCollection()",
+                            "_inserted = False",
+                            f"for _rn, _ft in {in_py}.items():",
+                            f"    if {replace_orig!r} and _rn in _merge_set:",
+                            "        if not _inserted:",
+                            f"            {out_py}.add(_merged_ft, name={merged_name!r})",
+                            "            _inserted = True",
+                            "        continue",
+                            f"    if _rn == {merged_name!r}:",
+                            "        continue",
+                            f"    {out_py}.add(_ft, name=_rn)",
+                            "if not _inserted:",
+                            f"    {out_py}.add(_merged_ft, name={merged_name!r})",
+                        ]
                     )
-                    if sv_logical == blk.output_var:
-                        sv_logical = f"{sv_logical}_single"
-                    sv_py = _py_out(sv_logical, blk.pin_output)
-                    lines.append(f"{sv_py} = pl.RunCollection({{{merged_name!r}: _merged_ds}})")
-                    local_vars[sv_logical] = (sv_py, "runs")
-                    if blk.pin_output:
-                        shared_var_map[sv_logical] = (sv_py, "runs")
-                latest_runs_py = out_py
+                    if emit_standalone:
+                        raw_sv = str(p.get("standalone_var") or "").strip()
+                        sv_logical = (
+                            slugify_identifier(raw_sv, default="")
+                            if raw_sv
+                            else slugify_identifier(merged_name, default="merged_features")
+                        )
+                        if sv_logical == blk.output_var:
+                            sv_logical = f"{sv_logical}_single"
+                        sv_py = _py_out(sv_logical, blk.pin_output)
+                        lines.append(f"{sv_py} = pl.FeatureCollection({{{merged_name!r}: _merged_ft}})")
+                        local_vars[sv_logical] = (sv_py, "features")
+                        if blk.pin_output:
+                            shared_var_map[sv_logical] = (sv_py, "features")
+                else:
+                    resamp_mode = str(p.get("resample_mode") or "none")
+                    rng_mode = str(p.get("range_mode") or "intersection")
+                    fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+                    lines.extend(
+                        [
+                            f"_merge_src = [rn for rn in {src_runs!r} if rn in {in_py}]",
+                            f"_merged_ds = pl.merge_datasets([{in_py}[rn] for rn in _merge_src], run_name={merged_name!r}, active_only=True, resample={resamp_mode!r}, range_mode={rng_mode!r}, fill_value={fill_val!r})",
+                            "_merge_set = set(_merge_src)",
+                            f"{out_py} = pl.RunCollection()",
+                            "_inserted = False",
+                            f"for _rn, _ds in {in_py}.items():",
+                            f"    if {replace_orig!r} and _rn in _merge_set:",
+                            "        if not _inserted:",
+                            f"            {out_py}.add(_merged_ds, name={merged_name!r})",
+                            "            _inserted = True",
+                            "        continue",
+                            f"    if _rn == {merged_name!r}:",
+                            "        continue",
+                            f"    {out_py}.add(_ds, name=_rn)",
+                            "if not _inserted:",
+                            f"    {out_py}.add(_merged_ds, name={merged_name!r})",
+                        ]
+                    )
+                    if save_npz and has_processed_dir:
+                        safe_mname = merged_name.replace("/", "_")
+                        lines.append(f"pl.save_dataset_cache(_merged_ds, PROCESSED_DIR / {safe_mname + '.npz'!r})")
+                    if emit_standalone:
+                        raw_sv = str(p.get("standalone_var") or "").strip()
+                        sv_logical = (
+                            slugify_identifier(raw_sv, default="")
+                            if raw_sv
+                            else slugify_identifier(merged_name, default="merged_run")
+                        )
+                        if sv_logical == blk.output_var:
+                            sv_logical = f"{sv_logical}_single"
+                        sv_py = _py_out(sv_logical, blk.pin_output)
+                        lines.append(f"{sv_py} = pl.RunCollection({{{merged_name!r}: _merged_ds}})")
+                        local_vars[sv_logical] = (sv_py, "runs")
+                        if blk.pin_output:
+                            shared_var_map[sv_logical] = (sv_py, "runs")
+                    latest_runs_py = out_py
 
         elif btype == "visual_cut":
             cmode = resolve_visual_cut_mode(in_kind, p.get("cut_mode"))
@@ -956,7 +1034,7 @@ def _emit_tab_chunks(
             fig_var = f"fig_{slug}_{fig_idx}"
             dmode = p.get("dist_mode", "multi_hist")
             col = p.get("metric", "area_vs")
-            bins = int(p.get("bins") or 100)
+            bins = int(p.get("bins") or 200)
             log_y = bool(p.get("log_y", False))
             rn = p.get("run_name")
             rn_expr = repr(rn) if rn else f"{in_py}.names[0]"
@@ -1030,7 +1108,7 @@ def _emit_tab_chunks(
                 )
             elif in_kind == "features" and (p.get("features_target") or "histogram") == "histogram":
                 col = p.get("metric", "area_vs")
-                bins = int(p.get("bins") or 120)
+                bins = int(p.get("bins") or 200)
                 rebin_fit = bool(p.get("rebin_to_fit_range", True))
                 if is_batch_fit:
                     lines.append(f"# [Batch Fit Function ({mchoice})] {in_py} -> {out_py}")
@@ -1130,7 +1208,7 @@ def _emit_tab_chunks(
             fig_idx += 1
             fig_var = f"fig_{slug}_{fig_idx}"
             col = p.get("metric", "area_vs")
-            bins = int(p.get("bins") or 120)
+            bins = int(p.get("bins") or 200)
             mode = p.get("mode", "peaks_linear")
             out_tab_var = tab.variables.get(blk.output_var)
             is_batch_scc = out_tab_var is not None and out_tab_var.kind == "calibration_collection"
@@ -1252,7 +1330,7 @@ def _emit_tab_chunks(
                         f"        energy_kev={energy_kev!r},",
                         f"        with_linear_background={with_lin_bg!r},",
                         f"        with_exponential_background={with_exp_bg!r},",
-                        f"        bins={int(p.get('bins') or 120)},",
+                        f"        bins={int(p.get('bins') or 200)},",
                         f"        photon_detection_efficiency={pde!r},",
                         f"        geometric_factor={geom_factor!r},",
                         f"        sipm_temp_factor={tfac_expr},",
@@ -1275,7 +1353,7 @@ def _emit_tab_chunks(
                     f"    energy_kev={energy_kev!r},\n"
                     f"    with_linear_background={with_lin_bg!r},\n"
                     f"    with_exponential_background={with_exp_bg!r},\n"
-                    f"    bins={int(p.get('bins') or 120)},\n"
+                    f"    bins={int(p.get('bins') or 200)},\n"
                     f"    photon_detection_efficiency={pde!r},\n"
                     f"    geometric_factor={geom_factor!r},\n"
                     f"    sipm_temp_factor={tfac_expr},\n"

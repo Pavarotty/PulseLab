@@ -31,7 +31,20 @@ from pulselab_studio.layout import (
     render_top_tab_strip,
     render_variables_inspector,
 )
-from pulselab_studio.models import COMPUTE_PRESETS, SessionStore, StudioSession
+from pulselab_studio.models import (
+    COMPUTE_PRESETS,
+    SessionStore,
+    StudioSession,
+    detect_similar_run_groups,
+)
+from pulselab_studio.output_builder import (
+    BINS_ACTIVE_STYLE,
+    BINS_INACTIVE_STYLE,
+    BINS_SLIDER_MAX,
+    BINS_SLIDER_MIN,
+    BINS_SLIDER_STEP,
+    snap_bins_to_slider,
+)
 from pulselab_studio.pipeline import (
     compute_settings_status,
     execute_tab_pipeline,
@@ -335,14 +348,29 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Input({"type": "btn-reimport-project-data", "idx": ALL}, "n_clicks"),
         State("session-id-store", "data"),
         State("rev-store", "data"),
+        State("input-folder-path", "value"),
+        State("input-processed-dir", "value"),
+        State("switch-prefer-cache", "checked"),
         prevent_initial_call=True,
     )
-    def reimport_project_data_cb(_clicks, session_id: str, rev: dict[str, Any]):
+    def reimport_project_data_cb(
+        _clicks,
+        session_id: str,
+        rev: dict[str, Any],
+        folder_path: str | None,
+        processed_dir: str | None,
+        prefer_cache: bool | None,
+    ):
         if not _has_real_click():
             return no_update, no_update
         session = store.get_or_create(session_id)
         try:
-            ok, msg = reimport_project_data(session)
+            ok, msg = reimport_project_data(
+                session,
+                folder_override=folder_path,
+                processed_dir_override=processed_dir,
+                prefer_processed_cache=prefer_cache,
+            )
             if ok:
                 return _bump(rev), _alert(msg, "teal", title="Data Re-imported")
             return no_update, _alert(msg, "yellow", title="Data Not Found")
@@ -1321,6 +1349,13 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             if blk.params.get(key) == val:
                 return no_update, no_update
             blk.params[key] = val
+            if (
+                blk.block_type == "merge_runs"
+                and blk.params.get("_groups_pending_review")
+                and key in ("replace_originals", "resample_mode", "range_mode", "save_npz", "emit_standalone_var")
+            ):
+                st, col, msg = compute_settings_status(tab, blk)
+                return _bump(rev, targets=["inspector"]), render_settings_status_bar(st, col, msg)
             # When enabling a Visual Cut threshold switch while its value is empty,
             # auto-seed it to the exact coordinate drawn on the picker for 100% 1-to-1 sync!
             if (
@@ -1524,8 +1559,11 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             return no_update, render_settings_status_bar("idle", "gray", "No block selected")
 
         numeric_keys = {"x_min", "x_max", "y_min", "y_max", "fit_min", "fit_max", "range_start_ns", "range_end_ns", "impedance_ohm"}
+        int_bin_keys = {"bins", "overlay_bins"}
         updates: dict[str, Any] = {}
         per_run_updates: dict[str, list[float | None]] = {}
+        mgrp_name_updates: dict[str, str] = {}
+        mgrp_runs_updates: dict[str, list[str]] = {}
 
         try:
             for item in ctx.states_list[0]:
@@ -1543,6 +1581,17 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                         cur_pair[0] = parsed_num
                     else:
                         cur_pair[1] = parsed_num
+                elif key.startswith("mgrp_name:"):
+                    gid = key.split(":", 1)[1]
+                    mgrp_name_updates[gid] = str(val or "").strip()
+                elif key.startswith("mgrp_runs:"):
+                    gid = key.split(":", 1)[1]
+                    mgrp_runs_updates[gid] = [str(r) for r in (val or [])] if isinstance(val, (list, tuple)) else []
+                elif key in int_bin_keys:
+                    parsed_b = _parse_optional_float_strict(val, key)
+                    if parsed_b is None or parsed_b < BINS_SLIDER_MIN:
+                        raise ValueError(f"'{key}' must be an integer >= {BINS_SLIDER_MIN} (got {val!r}).")
+                    updates[key] = max(BINS_SLIDER_MIN, min(50000, int(round(parsed_b))))
                 elif key in numeric_keys:
                     updates[key] = _parse_optional_float_strict(val, key)
                 else:
@@ -1561,6 +1610,23 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
                     rr.pop(rn, None)
             updates["run_ranges"] = rr
 
+        if blk.block_type == "merge_runs":
+            if mgrp_name_updates or mgrp_runs_updates:
+                new_groups: list[dict[str, Any]] = []
+                for gi, grp in enumerate(blk.params.get("merge_groups") or []):
+                    if not isinstance(grp, dict):
+                        continue
+                    gcopy = dict(grp)
+                    gid = str(gcopy.get("id") or f"grp_{gi + 1}")
+                    gcopy["id"] = gid
+                    if gid in mgrp_name_updates:
+                        gcopy["output_name"] = mgrp_name_updates[gid] or f"merged_group_{gi + 1}"
+                    if gid in mgrp_runs_updates:
+                        gcopy["source_runs"] = list(mgrp_runs_updates[gid])
+                    new_groups.append(gcopy)
+                updates["merge_groups"] = new_groups
+            updates["_groups_pending_review"] = False
+
         session.update_block_params(tab.tab_id, blk.block_id, updates)
         tab.pending_edits.pop(blk.block_id, None)
         # Force fresh recomputation of the selected block on explicit Apply Settings
@@ -1569,6 +1635,236 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         st, col, msg = compute_settings_status(tab, blk)
         tlist = ["data", "pipeline", "canvas", "inspector", "vars"] if blk.block_type in ("compute_fn", "merge_runs") else ["pipeline", "canvas", "inspector", "vars"]
         return _bump(rev, targets=tlist), render_settings_status_bar(st, col, msg)
+
+    @app.callback(
+        Output({"type": "bins-slider", "key": ALL}, "value"),
+        Output({"type": "bins-slider", "key": ALL}, "color"),
+        Output({"type": "bins-slider", "key": ALL}, "style"),
+        Output({"type": "bins-override-hint", "key": ALL}, "children"),
+        Output({"type": "param-deferred", "key": ALL}, "value", allow_duplicate=True),
+        Input({"type": "bins-slider", "key": ALL}, "value"),
+        Input({"type": "param-deferred", "key": ALL}, "value"),
+        State("session-id-store", "data"),
+        prevent_initial_call=True,
+    )
+    def sync_bins_slider_and_input_cb(_slider_vals, _deferred_vals, session_id: str):
+        """Two-way sync between Bins Slider (10-1000, step 10) and 1-bin precision NumberInput override.
+
+        - When the manual value exceeds 1000, the slider visually dims/grays out without
+          changing its value (so it never clobbers the manual override), while staying
+          clickable/draggable to snap back into [10, 1000] at any time.
+        - When typing a fine-precision integer inside [10, 1000] that is not a multiple of 10
+          (e.g. 253), a one-shot echo guard lets the slider thumb visually track the nearest
+          10-bin step (250) without the programmatic echo snapping the NumberInput back to 250.
+        """
+        slider_keys = [o["id"]["key"] for o in ctx.outputs_list[0]]
+        hint_keys = [o["id"]["key"] for o in ctx.outputs_list[3]]
+        def_keys = [o["id"]["key"] for o in ctx.outputs_list[4]]
+
+        s_val_out: list[Any] = [no_update] * len(slider_keys)
+        s_col_out: list[Any] = [no_update] * len(slider_keys)
+        s_sty_out: list[Any] = [no_update] * len(slider_keys)
+        h_out: list[Any] = [no_update] * len(hint_keys)
+        d_out: list[Any] = [no_update] * len(def_keys)
+
+        trig = ctx.triggered_id
+        if not isinstance(trig, dict):
+            return s_val_out, s_col_out, s_sty_out, h_out, d_out
+
+        ttype = trig.get("type")
+        key = trig.get("key")
+        if key not in slider_keys:
+            return s_val_out, s_col_out, s_sty_out, h_out, d_out
+
+        session = store.get_or_create(session_id)
+        s_idx = slider_keys.index(key)
+        h_idx = hint_keys.index(key) if key in hint_keys else -1
+        d_idx = def_keys.index(key) if key in def_keys else -1
+
+        cur_slider = ctx.inputs_list[0][s_idx].get("value")
+        cur_deferred = ctx.inputs_list[1][d_idx].get("value") if d_idx >= 0 else None
+
+        if ttype == "bins-slider":
+            if cur_slider is None:
+                return s_val_out, s_col_out, s_sty_out, h_out, d_out
+            sv_int = snap_bins_to_slider(
+                int(round(float(cur_slider))),
+                slider_min=BINS_SLIDER_MIN,
+                slider_max=BINS_SLIDER_MAX,
+                step=BINS_SLIDER_STEP,
+            )
+            try:
+                cur_d_int = int(round(float(cur_deferred))) if cur_deferred not in (None, "") else None
+            except (TypeError, ValueError):
+                cur_d_int = None
+            pending_echo = session._bins_slider_echo.pop(str(key), None)
+            if pending_echo is not None and pending_echo == (sv_int, cur_d_int):
+                return s_val_out, s_col_out, s_sty_out, h_out, d_out
+            if cur_d_int == sv_int:
+                return s_val_out, s_col_out, s_sty_out, h_out, d_out
+            s_col_out[s_idx] = "blue"
+            s_sty_out[s_idx] = dict(BINS_ACTIVE_STYLE)
+            if h_idx >= 0:
+                h_out[h_idx] = ""
+            if d_idx >= 0:
+                d_out[d_idx] = sv_int
+            return s_val_out, s_col_out, s_sty_out, h_out, d_out
+
+        if ttype == "param-deferred":
+            try:
+                num_val = int(round(float(cur_deferred))) if cur_deferred not in (None, "") else None
+            except (TypeError, ValueError):
+                num_val = None
+            if num_val is None or num_val < BINS_SLIDER_MIN:
+                s_col_out[s_idx] = "gray"
+                s_sty_out[s_idx] = dict(BINS_INACTIVE_STYLE)
+                if h_idx >= 0:
+                    h_out[h_idx] = ""
+                return s_val_out, s_col_out, s_sty_out, h_out, d_out
+            if num_val > BINS_SLIDER_MAX:
+                s_col_out[s_idx] = "gray"
+                s_sty_out[s_idx] = dict(BINS_INACTIVE_STYLE)
+                if h_idx >= 0:
+                    h_out[h_idx] = f"(manual > {BINS_SLIDER_MAX})"
+                return s_val_out, s_col_out, s_sty_out, h_out, d_out
+            # Value inside [10, 1000]: wake slider up and snap thumb without clobbering 1-bin precision
+            s_col_out[s_idx] = "blue"
+            s_sty_out[s_idx] = dict(BINS_ACTIVE_STYLE)
+            if h_idx >= 0:
+                h_out[h_idx] = ""
+            snapped = snap_bins_to_slider(
+                num_val, slider_min=BINS_SLIDER_MIN, slider_max=BINS_SLIDER_MAX, step=BINS_SLIDER_STEP
+            )
+            try:
+                cur_s_int = int(round(float(cur_slider))) if cur_slider is not None else None
+            except (TypeError, ValueError):
+                cur_s_int = None
+            if cur_s_int != snapped:
+                if snapped != num_val:
+                    session._bins_slider_echo[str(key)] = (snapped, num_val)
+                s_val_out[s_idx] = snapped
+            return s_val_out, s_col_out, s_sty_out, h_out, d_out
+
+        return s_val_out, s_col_out, s_sty_out, h_out, d_out
+
+    @app.callback(
+        Output("rev-store", "data", allow_duplicate=True),
+        Output("settings-status-indicator", "children", allow_duplicate=True),
+        Input({"type": "btn-merge-action", "action": ALL}, "n_clicks"),
+        Input({"type": "btn-merge-group-del", "gid": ALL}, "n_clicks"),
+        Input({"type": "chk-merge-group-en", "gid": ALL}, "checked"),
+        State({"type": "param-deferred", "key": ALL}, "value"),
+        State("session-id-store", "data"),
+        State("rev-store", "data"),
+        prevent_initial_call=True,
+    )
+    def merge_runs_group_actions_cb(_act_clicks, _del_clicks, _en_vals, _deferred_vals, session_id: str, rev: dict[str, Any]):
+        """Handle opt-in similar-run auto-detection and editable multi-group management for Merge Runs."""
+        if not ctx.triggered or not isinstance(ctx.triggered_id, dict):
+            return no_update, no_update
+        trig = ctx.triggered_id
+        ttype = trig.get("type")
+        if ttype in ("btn-merge-action", "btn-merge-group-del") and not _has_real_click():
+            return no_update, no_update
+
+        session = store.get_or_create(session_id)
+        tab = session.active_tab
+        blk = tab.get_block(tab.selected_block_id)
+        if blk is None or blk.block_type != "merge_runs":
+            return no_update, no_update
+
+        # Absorb any unapplied draft edits in group name / runs controls before mutating group list
+        groups = [dict(g) for g in (blk.params.get("merge_groups") or []) if isinstance(g, dict)]
+        for item in ctx.states_list[0]:
+            k = item["id"]["key"]
+            v = item.get("value")
+            if k.startswith("mgrp_name:"):
+                gid = k.split(":", 1)[1]
+                for g in groups:
+                    if str(g.get("id")) == gid:
+                        g["output_name"] = str(v or "")
+            elif k.startswith("mgrp_runs:"):
+                gid = k.split(":", 1)[1]
+                for g in groups:
+                    if str(g.get("id")) == gid:
+                        g["source_runs"] = [str(r) for r in (v or [])] if isinstance(v, (list, tuple)) else []
+
+        if ttype == "btn-merge-action":
+            action = str(trig.get("action") or "")
+            if action == "autodetect":
+                in_name = tab.resolved_inputs.get(blk.block_id) or blk.input_var or "raw_runs"
+                in_var_obj = tab.variables.get(in_name) or session.shared_artifacts.get(in_name)
+                if in_var_obj is not None and not in_var_obj.is_preview and in_var_obj.value is not None and hasattr(in_var_obj.value, "names"):
+                    avail_names = list(in_var_obj.value.names)
+                else:
+                    avail_names = list((tab.resolved_scopes.get(blk.block_id) or ("", session.raw_runs.names))[1])
+                detected = detect_similar_run_groups(avail_names)
+                blk.params["merge_mode"] = "groups"
+                blk.params["merge_groups"] = detected
+                blk.params["_groups_pending_review"] = bool(detected)
+                if detected:
+                    msg = f"Detected {len(detected)} group(s) — review & click Apply Settings"
+                    return _bump(rev, targets=["inspector"]), render_settings_status_bar("dirty", "orange", msg)
+                return _bump(rev, targets=["inspector"]), render_settings_status_bar(
+                    "idle", "blue", "No similarly named runs found — add groups manually"
+                )
+            if action == "add_group":
+                existing_nums = [
+                    int(str(g.get("id", "")).split("_")[-1])
+                    for g in groups
+                    if str(g.get("id", "")).split("_")[-1].isdigit()
+                ]
+                next_num = (max(existing_nums) + 1) if existing_nums else (len(groups) + 1)
+                groups.append(
+                    {
+                        "id": f"grp_{next_num}",
+                        "enabled": True,
+                        "output_name": f"merged_group_{len(groups) + 1}",
+                        "source_runs": [],
+                    }
+                )
+                blk.params["merge_mode"] = "groups"
+                blk.params["merge_groups"] = groups
+                blk.params["_groups_pending_review"] = True
+                return _bump(rev, targets=["inspector"]), render_settings_status_bar(
+                    "dirty", "orange", "Review merge groups & click Apply Settings"
+                )
+            if action == "clear_groups":
+                blk.params["merge_groups"] = []
+                blk.params["_groups_pending_review"] = True
+                return _bump(rev, targets=["inspector"]), render_settings_status_bar(
+                    "dirty", "orange", "Cleared groups — click Apply Settings"
+                )
+            return no_update, no_update
+
+        if ttype == "btn-merge-group-del":
+            gid = str(trig.get("gid") or "")
+            new_groups = [g for g in groups if str(g.get("id")) != gid]
+            if len(new_groups) == len(groups):
+                return no_update, no_update
+            blk.params["merge_groups"] = new_groups
+            blk.params["_groups_pending_review"] = True
+            return _bump(rev, targets=["inspector"]), render_settings_status_bar(
+                "dirty", "orange", "Review merge groups & click Apply Settings"
+            )
+
+        if ttype == "chk-merge-group-en":
+            gid = str(trig.get("gid") or "")
+            checked = bool(ctx.triggered[0].get("value"))
+            changed = False
+            for g in groups:
+                if str(g.get("id")) == gid and bool(g.get("enabled", True)) != checked:
+                    g["enabled"] = checked
+                    changed = True
+            if not changed:
+                return no_update, no_update
+            blk.params["merge_groups"] = groups
+            blk.params["_groups_pending_review"] = True
+            return _bump(rev, targets=["inspector"]), render_settings_status_bar(
+                "dirty", "orange", "Review merge groups & click Apply Settings"
+            )
+
+        return no_update, no_update
 
     # ------------------------------------------------------------------
     # 6. Direct Graphical Drag & Box Select (Atomic Footer + Status — ZERO Snap-Back & ZERO Jitter!)
@@ -1783,6 +2079,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
         Output("pipeline-list-container", "children"),
         Output("center-canvas-grid", "children"),
         Output("inspector-container", "children"),
+        Output("btn-apply-inspector", "style"),
         Output("settings-status-indicator", "children"),
         Output("select-inspect-var", "data"),
         Output("select-inspect-var", "value"),
@@ -1825,11 +2122,13 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             badge_txt = badge_col = loaded_panel = tab_runs_data = tab_runs_val = no_update
 
         if upd_insp:
+            sel_blk = tab.get_block(tab.selected_block_id)
             insp_ui: Any = render_settings_inspector(session, tab)
-            st, col, msg = compute_settings_status(tab, tab.get_block(tab.selected_block_id))
+            apply_btn_style: Any = {"display": "block"} if sel_blk is not None else {"display": "none"}
+            st, col, msg = compute_settings_status(tab, sel_blk)
             status_bar: Any = render_settings_status_bar(st, col, msg)
         else:
-            insp_ui = status_bar = no_update
+            insp_ui = apply_btn_style = status_bar = no_update
 
         if upd_vars:
             all_vars = dict(tab.variables)
@@ -1865,6 +2164,7 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             render_pipeline_list(session, tab) if upd_pipe else no_update,
             render_center_canvas(tab, session=session) if upd_canvas else no_update,
             insp_ui,
+            apply_btn_style,
             status_bar,
             var_opts,
             var_val,
@@ -2139,5 +2439,5 @@ def register_callbacks(app: dash.Dash, store: SessionStore) -> None:
             ),
         )
 
-    # 10. Figure Studio modal callbacks
+    # 10. Figure Composer modal callbacks
     register_figure_studio_callbacks(app, store)

@@ -77,6 +77,68 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
             .pl-md-note p {
                 margin: 0.25em 0;
             }
+            /* Modern top header toolbar & pill groups */
+            .pl-header-bar {
+                background: var(--pl-bg-surface);
+                border-bottom: 1px solid var(--pl-border);
+            }
+            .pl-header-pill {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 3px 5px;
+                border-radius: 9px;
+                background: var(--pl-bg-subtle);
+                border: 1px solid var(--pl-border);
+                min-height: 34px;
+                box-sizing: border-box;
+            }
+            .pl-header-sep {
+                width: 1px;
+                height: 18px;
+                background: var(--pl-border);
+                margin: 0 3px;
+                flex-shrink: 0;
+            }
+            .pl-tab-scroll {
+                display: flex;
+                align-items: center;
+                gap: 3px;
+                max-width: 34vw;
+                overflow-x: auto;
+                scrollbar-width: none;
+            }
+            .pl-tab-scroll::-webkit-scrollbar {
+                display: none;
+            }
+            .pl-brand-dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                background: linear-gradient(135deg, #339af0, #5c7cfa);
+                box-shadow: 0 0 8px rgba(51, 154, 240, 0.55);
+                display: inline-block;
+                flex-shrink: 0;
+            }
+            .pl-tab-count {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 17px;
+                height: 15px;
+                padding: 0 5px;
+                margin-left: 6px;
+                border-radius: 999px;
+                font-size: 10px;
+                font-weight: 700;
+                line-height: 1;
+                background: rgba(255, 255, 255, 0.20);
+            }
+            .pl-tab-btn-inactive .pl-tab-count {
+                background: var(--pl-bg-surface);
+                color: var(--pl-text-muted);
+                border: 1px solid var(--pl-border);
+            }
             /* Non-intrusive sidebar resize handles (invisible at rest, subtle accent on hover/drag) */
             .pl-resize-handle {
                 position: absolute;
@@ -332,6 +394,95 @@ _STUDIO_INDEX_STRING = """<!DOCTYPE html>
                                 ev.preventDefault();
                                 ev.stopImmediatePropagation();
                             }
+                        },
+                        true
+                    );
+
+                    // Press Enter inside the top-bar tab rename input to rename the active tab immediately
+                    document.addEventListener(
+                        "keydown",
+                        function (ev) {
+                            if (!ev || ev.key !== "Enter" || ev.isComposing) return;
+                            var target = ev.target;
+                            if (!target || target.id !== "input-rename-tab") return;
+                            var renameBtn = document.getElementById("btn-rename-tab");
+                            if (!renameBtn || renameBtn.disabled) return;
+                            ev.preventDefault();
+                            window.setTimeout(function () {
+                                var btn = document.getElementById("btn-rename-tab");
+                                if (btn && !btn.disabled) btn.click();
+                            }, 30);
+                        },
+                        true
+                    );
+
+                    // Auto-focus & highlight Section/Note Title immediately after adding a section_note block
+                    function tryAutofocusSectionTitle() {
+                        var inspector = document.getElementById("inspector-container");
+                        if (!inspector) return;
+                        var node = inspector.querySelector(".pl-autofocus-title");
+                        if (!node) return;
+                        var match = String(node.className || "").match(/pl-af-[A-Za-z0-9_-]+/);
+                        var token = match ? match[0] : "1";
+                        if (node.dataset.plAutofocused === token) return;
+                        var inp =
+                            String(node.tagName || "").toUpperCase() === "INPUT"
+                                ? node
+                                : node.querySelector("input");
+                        if (!inp) return;
+                        node.dataset.plAutofocused = token;
+                        window.setTimeout(function () {
+                            try {
+                                inp.focus({ preventScroll: false });
+                                if (typeof inp.select === "function") inp.select();
+                            } catch (_e) {}
+                        }, 40);
+                    }
+                    if (typeof MutationObserver === "function") {
+                        var plAutofocusObserver = new MutationObserver(tryAutofocusSectionTitle);
+                        if (document.body) {
+                            plAutofocusObserver.observe(document.body, {
+                                childList: true,
+                                subtree: true,
+                                attributes: true,
+                                attributeFilter: ["class"],
+                            });
+                        }
+                    }
+
+                    // Press Enter while editing a block in the Right Settings inspector to apply settings
+                    document.addEventListener(
+                        "keydown",
+                        function (ev) {
+                            if (!ev || ev.key !== "Enter" || ev.isComposing) return;
+                            var target = ev.target;
+                            if (!target || !target.closest) return;
+                            var inspector = target.closest("#inspector-container");
+                            if (!inspector) return;
+                            var tag = String(target.tagName || "").toUpperCase();
+                            if (tag === "TEXTAREA" && !(ev.ctrlKey || ev.metaKey)) return;
+                            if (tag === "BUTTON" || tag === "A") return;
+                            // Do not hijack Enter when selecting an item from an open Mantine Select/MultiSelect dropdown
+                            if (
+                                target.getAttribute &&
+                                (target.getAttribute("aria-expanded") === "true" ||
+                                    target.getAttribute("aria-autocomplete") === "list")
+                            ) {
+                                var openDropdown = document.querySelector(".mantine-Combobox-dropdown, [role='listbox']");
+                                if (openDropdown && openDropdown.offsetParent !== null) return;
+                            }
+                            var applyBtn = document.getElementById("btn-apply-inspector");
+                            if (!applyBtn || applyBtn.offsetParent === null || applyBtn.disabled) return;
+                            ev.preventDefault();
+                            if (typeof target.blur === "function") {
+                                try { target.blur(); } catch (_e) {}
+                            }
+                            window.setTimeout(function () {
+                                var btn = document.getElementById("btn-apply-inspector");
+                                if (btn && btn.offsetParent !== null && !btn.disabled) {
+                                    btn.click();
+                                }
+                            }, 60);
                         },
                         true
                     );

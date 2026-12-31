@@ -238,3 +238,111 @@ def test_dynamic_grid_layout_and_temperature_legend_fallback() -> None:
     assert all("°C" in t for t in pt_leg_texts), f"Expected PT->°C fallback labels, got: {pt_leg_texts}"
     assert any(t.startswith("-") for t in pt_leg_texts)  # PT842 is ~ -40.2 °C
 
+
+def test_figure_composer_v12_layout_no_overlap_fit_zoom_colors_legend_and_annotations() -> None:
+    import warnings
+    from matplotlib import colors as mcolors
+    from pulselab.plotting.layers import describe_panel_series
+
+    sources, run_meta = _build_demo_sources()
+    first_rn = next(iter(sources["feats"]["value"].names))
+
+    # 1. Unified flat GridSpec 1 + 3 Zoom: zero constrained_layout warnings AND zero overlap
+    #    between top panel's X-axis label ("area_vs") and bottom middle panel's title ("Zoom 2")!
+    spec_1x3 = pl.default_figure_spec(layout="dynamic_grid", style_preset="paper_serif")
+    spec_1x3["style_overrides"]["width_in"] = 10.5
+    spec_1x3["style_overrides"]["height_in"] = 6.8
+    spec_1x3["layout_opts"] = {"row_ratios": [1.15, 1.0], "hspace": 0.12, "wspace": 0.08}
+    spec_1x3["panels"] = [
+        pl.default_panel_spec(
+            row=0, width_ratio=1.0, title="Full Spectrum", x_label="area_vs",
+            source_vars=["feats"], log_y=True,
+        ),
+        pl.default_panel_spec(
+            row=1, width_ratio=1.0, title="Zoom 1", source_vars=["fits"],
+            fit_data_style="errorbars", legend_pos="outside_bottom", legend_ncol=1,
+        ),
+        pl.default_panel_spec(
+            row=1, width_ratio=1.0, title="Zoom 2", source_vars=["feats", "fits"],
+            selected_runs=[first_rn], fit_zoom_mode="context", match_runs_to_fits=True,
+            legend_pos="upper_right", legend_ncol=2,
+        ),
+        pl.default_panel_spec(
+            row=1, width_ratio=1.0, title="Zoom 3", source_vars=["fits"],
+            fit_data_style="step", legend_pos="upper_right", legend_ncol=3,
+        ),
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fig = pl.build_matplotlib_figure(spec_1x3, sources, run_metadata=run_meta)
+        fig.canvas.draw()
+    cl_warns = [str(w.message) for w in caught if "constrained_layout" in str(w.message)]
+    assert not cl_warns, f"Unexpected constrained_layout collapse warning: {cl_warns}"
+    assert len(fig.axes) == 4
+
+    renderer = fig.canvas.get_renderer()
+    top_xlabel_bb = fig.axes[0].xaxis.label.get_window_extent(renderer=renderer)
+    bot_mid_title_bb = fig.axes[2].title.get_window_extent(renderer=renderer)
+    assert top_xlabel_bb.y0 > bot_mid_title_bb.y1, (
+        f"Top panel xlabel ({top_xlabel_bb.y0:.1f}) overlapped bottom middle title ({bot_mid_title_bb.y1:.1f})!"
+    )
+
+    # 2. Exact legend_ncol respected in ALL 3 bottom panels (including outside_bottom ncol=1!)
+    assert fig.axes[1].get_legend()._ncols == 1
+    assert fig.axes[2].get_legend()._ncols == 2
+    assert fig.axes[3].get_legend()._ncols == 3
+
+    # 3. Fit-only panel with fit_data_style="errorbars" renders data points + fit curve;
+    #    features + fit with fit_zoom_mode="context" auto-zooms around fit range!
+    assert len(fig.axes[1].containers) >= 1  # ErrorbarContainer for fitted data points!
+    zoom_lo, zoom_hi = fig.axes[2].get_xlim()
+    full_lo, full_hi = fig.axes[0].get_xlim()
+    assert (zoom_hi - zoom_lo) < (full_hi - full_lo) * 0.95
+
+    # 4. Colormap mode works WITHOUT use_colorbar and WITHOUT numeric metadata, AND manual overrides win!
+    demo_feat_vals = list(sources["feats"]["value"].values())
+    plain_feats = pl.FeatureCollection({"run_alpha": demo_feat_vals[0], "run_beta": demo_feat_vals[1]})
+    plain_src = {"f_plain": {"kind": "features", "value": plain_feats, "metadata": {}}}
+
+    c_spec_cool = pl.default_figure_spec(layout="single")
+    c_spec_cool["global"]["color_mode"] = "colormap"
+    c_spec_cool["global"]["use_colorbar"] = False
+    c_spec_cool["global"]["colormap"] = "coolwarm"
+    c_spec_cool["panels"][0]["hist_style"] = "step"
+
+    c_spec_vir = pl.default_figure_spec(layout="single")
+    c_spec_vir["global"]["color_mode"] = "colormap"
+    c_spec_vir["global"]["use_colorbar"] = False
+    c_spec_vir["global"]["colormap"] = "viridis"
+    c_spec_vir["panels"][0]["hist_style"] = "step"
+
+    ser_cool = describe_panel_series(c_spec_cool["panels"][0], plain_src, {}, {}, c_spec_cool["global"])
+    ser_vir = describe_panel_series(c_spec_vir["panels"][0], plain_src, {}, {}, c_spec_vir["global"])
+    assert [s["color"] for s in ser_cool] != [s["color"] for s in ser_vir]
+
+    # Manual color override, custom legend title, reordering, and selective legend visibility
+    c_spec_vir["panels"][0]["legend_title"] = "Custom Runs"
+    c_spec_vir["panels"][0]["series_order"] = ["hist:f_plain:run_beta", "hist:f_plain:run_alpha"]
+    c_spec_vir["panels"][0]["series_overrides"] = {
+        "hist:f_plain:run_beta": {"color": "#ff00aa", "label": "Beta Custom", "in_legend": True},
+        "hist:f_plain:run_alpha": {"color": "#00aa55", "in_legend": False},
+    }
+    fig_c = pl.build_matplotlib_figure(c_spec_vir, plain_src, run_metadata={})
+    leg_c = fig_c.axes[0].get_legend()
+    assert leg_c.get_title().get_text() == "Custom Runs"
+    leg_c_texts = [t.get_text() for t in leg_c.get_texts()]
+    assert leg_c_texts == ["Beta Custom"]  # run_alpha selectively omitted!
+    patch_colors = {mcolors.to_hex(p.get_edgecolor()) for p in fig_c.axes[0].patches}
+    assert "#ff00aa" in patch_colors and "#00aa55" in patch_colors
+
+    # 5. Disabled annotation (enabled=False) is skipped cleanly
+    c_spec_vir["annotations"] = [
+        {"kind": "vline", "panel_index": 0, "enabled": False, "value": 1e-8, "label": "Hidden Line"},
+        {"kind": "textbox", "panel_index": 0, "enabled": True, "text": "Visible Note", "loc": "custom", "x": 0.5, "y": 0.8, "show_box": False},
+    ]
+    fig_ann = pl.build_matplotlib_figure(c_spec_vir, plain_src, run_metadata={})
+    ann_leg_texts = [t.get_text() for t in fig_ann.axes[0].get_legend().get_texts()]
+    assert "Hidden Line" not in ann_leg_texts
+    assert any(t.get_text() == "Visible Note" for t in fig_ann.axes[0].texts)
+
+

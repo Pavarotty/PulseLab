@@ -255,6 +255,9 @@ def compute_settings_status(
         if cid == blk.block_id or edit.payload.get("target_block_id") == blk.block_id:
             return ("dirty", "orange", "Unapplied visual edit on plot")
 
+    if blk.block_type == "merge_runs" and blk.params.get("_groups_pending_review"):
+        return ("dirty", "orange", "Review merge groups & click Apply Settings")
+
     # Compare every deferred draft control against committed blk.params
     if draft_controls:
         p = blk.params
@@ -269,6 +272,19 @@ def compute_settings_status(
                 cur = rr[0] if (rr and bound_role == "min") else (rr[1] if (rr and bound_role == "max") else None)
                 if not _values_equal(draft_val, cur):
                     return ("dirty", "orange", "Unapplied settings")
+            elif key.startswith("mgrp_name:") or key.startswith("mgrp_runs:"):
+                prefix, gid = key.split(":", 1)
+                grp = next((g for g in (p.get("merge_groups") or []) if str(g.get("id")) == gid), None)
+                if grp is None:
+                    return ("dirty", "orange", "Unapplied settings")
+                if prefix == "mgrp_name":
+                    if not _values_equal(draft_val, grp.get("output_name")):
+                        return ("dirty", "orange", "Unapplied settings")
+                else:
+                    cur_runs = list(grp.get("source_runs") or [])
+                    d_runs = list(draft_val) if isinstance(draft_val, (list, tuple)) else []
+                    if d_runs != cur_runs:
+                        return ("dirty", "orange", "Unapplied settings")
             else:
                 if not _values_equal(draft_val, p.get(key)):
                     return ("dirty", "orange", "Unapplied settings")
@@ -2542,11 +2558,14 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 src_vars = collect_output_source_vars(session, tab, blk, tab.variables)
                 tab.resolved_inputs[blk.block_id] = ", ".join(v.name for v in src_vars) if src_vars else "auto"
                 tab.resolved_scopes[blk.block_id] = (f"OUTPUT ({(p.get('output_mode') or 'table').upper()})", [])
+                compute_params = {
+                    k: v for k, v in p.items() if k not in ("paper_card_fit", "paper_card_full_width")
+                }
                 compute_key = (
                     btype,
                     tuple((v.name, v.version_id) for v in src_vars),
                     session.meta_version,
-                    _canonical_key(p),
+                    _canonical_key(compute_params),
                 )
                 if blk.cache_compute_key == compute_key and blk.cache_result is not None:
                     blk.last_summary = blk.cache_summary
@@ -2565,12 +2584,12 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 if bool(p.get("paper_mode_enabled", False)) and isinstance(p.get("paper_spec"), dict) and p["paper_spec"]:
                     from pulselab_studio.figure_studio import render_figure_studio_preview
 
-                    uri, p_err = render_figure_studio_preview(session, tab, blk, src_vars, dpi=140)
+                    uri, p_err = render_figure_studio_preview(session, tab, blk, src_vars, dpi=180)
                     if uri is not None:
                         res.paper_preview_uri = uri
-                        summary = f"Figure Studio · {summary}"
+                        summary = f"Figure Composer · {summary}"
                     elif p_err:
-                        res.warnings = [*res.warnings, f"Figure Studio preview: {p_err}"]
+                        res.warnings = [*res.warnings, f"Figure Composer preview: {p_err}"]
                 blk.last_summary = summary
                 blk.last_operation_desc = op_desc
                 produced_var = (
@@ -3124,198 +3143,365 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 in_col_m = scoped_val
                 is_feat_merge = in_var.kind == "features"
                 all_in_names = list(in_col_m.names)
-                chosen_src = [rn for rn in (p.get("source_runs") or []) if rn in in_col_m]
-                if len(chosen_src) == 0:
-                    produced_var = _store_var(session, tab, blk, in_var.kind, in_col_m)
-                    if produced_var is not None:
-                        if is_feat_merge:
-                            latest_features = in_col_m
-                        else:
-                            latest_runs = in_col_m
-                            latest_runs_ver = produced_var.version_id
-                    blk.last_summary = "No runs selected"
-                    blk.last_operation_desc = "Select runs in Settings → Runs to merge, then click Apply Settings."
-                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(all_in_names) == 1 else "BATCH", all_in_names)
-                    tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": in_var.kind, "source_runs": []})
-                elif is_feat_merge:
-                    merged_name = str(p.get("merged_run_name") or "").strip() or "merged_features"
-                    replace_orig = bool(p.get("replace_originals", False))
-                    emit_standalone = bool(p.get("emit_standalone_var", False))
-                    merged_ft = pl.merge_features(
-                        [in_col_m[rn] for rn in chosen_src],
-                        run_name=merged_name,
-                        active_only=True,
-                    )
-                    src_set = set(chosen_src)
-                    out_fc_m = pl.FeatureCollection()
-                    inserted_merged = False
-                    for rn, ft in in_col_m.items():
-                        if replace_orig and rn in src_set:
-                            if not inserted_merged:
-                                out_fc_m.add(merged_ft, name=merged_name)
-                                inserted_merged = True
+                merge_mode = str(p.get("merge_mode") or "single")
+
+                if merge_mode == "groups":
+                    raw_groups = [g for g in (p.get("merge_groups") or []) if isinstance(g, dict)]
+                    active_groups: list[tuple[str, list[str]]] = []
+                    seen_out_names: set[str] = set()
+                    for g_idx, g in enumerate(raw_groups):
+                        if not bool(g.get("enabled", True)):
                             continue
-                        if rn == merged_name:
+                        g_src = [rn for rn in (g.get("source_runs") or []) if rn in in_col_m]
+                        if not g_src:
                             continue
-                        out_fc_m.add(ft, name=rn)
-                    if not inserted_merged:
-                        out_fc_m.add(merged_ft, name=merged_name)
-                    session.ensure_derived_run_metadata(merged_name, chosen_src)
-                    produced_var = _store_var(session, tab, blk, "features", out_fc_m)
-                    latest_features = out_fc_m
+                        g_name = str(g.get("output_name") or "").strip() or f"merged_group_{g_idx + 1}"
+                        if g_name in seen_out_names:
+                            raise ValueError(
+                                f"Duplicate output run name '{g_name}' across Merge Runs groups. "
+                                "Rename one of the groups so every merged output has a unique name."
+                            )
+                        seen_out_names.add(g_name)
+                        active_groups.append((g_name, g_src))
 
-                    standalone_note = ""
-                    standalone_vname = ""
-                    if emit_standalone:
-                        raw_sv = str(p.get("standalone_var") or "").strip()
-                        standalone_vname = (
-                            slugify_identifier(raw_sv, default="")
-                            if raw_sv
-                            else slugify_identifier(merged_name, default="merged_features")
-                        )
-                        if standalone_vname == blk.output_var:
-                            standalone_vname = f"{standalone_vname}_single"
-                        solo_fc = pl.FeatureCollection({merged_name: merged_ft})
-                        ev = build_tab_variable(
-                            name=standalone_vname,
-                            kind="features",
-                            value=solo_fc,
-                            producer_tab_id=tab_id,
-                            producer_block_id=blk.block_id,
-                            pinned=blk.pin_output,
-                            version_id=session.next_var_version(),
-                        )
-                        tab.variables[standalone_vname] = ev
-                        if blk.pin_output:
-                            session.shared_artifacts[standalone_vname] = ev
-                        extra_vars.append(ev)
-                        standalone_note = f" | exported var `{standalone_vname}`"
-
-                    rep_txt = "replaced originals" if replace_orig else "added to collection"
-                    blk.last_summary = f"Pooled {len(chosen_src)} feature tables → '{merged_name}' ({merged_ft.num_rows:,} events)"
-                    blk.last_operation_desc = (
-                        f"Merged {len(chosen_src)} feature tables ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
-                        f"→ '{merged_name}' ({merged_ft.num_rows:,} events, {rep_txt}; "
-                        f"collection now has {len(out_fc_m)} run(s)){standalone_note}."
-                    )
-                    tab.resolved_scopes[blk.block_id] = (
-                        "SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"),
-                        out_fc_m.names,
-                    )
-                    tab.block_results[blk.block_id] = BlockExecutionResult(
-                        metadata={
-                            "input_kind": "features",
-                            "merged_run_name": merged_name,
-                            "source_runs": chosen_src,
-                            "standalone_var": standalone_vname,
-                        }
-                    )
-                else:
-                    in_runs_m: pl.RunCollection = in_col_m
-                    merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
-                    replace_orig = bool(p.get("replace_originals", False))
-                    save_npz = bool(p.get("save_npz", False))
-                    emit_standalone = bool(p.get("emit_standalone_var", False))
-                    resamp_mode = str(p.get("resample_mode") or "none")
-                    rng_mode = str(p.get("range_mode") or "intersection")
-                    fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
-
-                    merged_ds = pl.merge_datasets(
-                        [in_runs_m[rn] for rn in chosen_src],
-                        run_name=merged_name,
-                        active_only=True,
-                        resample=resamp_mode,
-                        range_mode=rng_mode,
-                        fill_value=fill_val,
-                    )
-                    src_set = set(chosen_src)
-                    out_runs_m = pl.RunCollection()
-                    inserted_merged = False
-                    for rn, ds in in_runs_m.items():
-                        if replace_orig and rn in src_set:
-                            if not inserted_merged:
-                                out_runs_m.add(merged_ds, name=merged_name)
-                                inserted_merged = True
-                            continue
-                        if rn == merged_name:
-                            continue
-                        out_runs_m.add(ds, name=rn)
-                    if not inserted_merged:
-                        out_runs_m.add(merged_ds, name=merged_name)
-
-                    session.ensure_derived_run_metadata(merged_name, chosen_src)
-
-                    npz_note = ""
-                    saved_npz_str = ""
-                    if save_npz:
-                        safe_mname = merged_name.replace("/", "_")
-                        primary_dir = Path(session.processed_dir).expanduser()
-                        out_npz = primary_dir / f"{safe_mname}.npz"
-                        try:
-                            saved_p = pl.save_dataset_cache(merged_ds, out_npz)
-                        except OSError:
-                            fb_dir = Path.home() / ".cache" / "pulselab" / "npz" / "merged"
-                            saved_p = pl.save_dataset_cache(merged_ds, fb_dir / f"{safe_mname}.npz")
-                        saved_npz_str = str(saved_p)
-                        npz_note = f" | saved .npz → `{saved_p.name}`"
-
-                    produced_var = _store_var(session, tab, blk, "runs", out_runs_m)
-                    if produced_var is not None:
-                        latest_runs = out_runs_m
-                        latest_runs_ver = produced_var.version_id
-
-                    standalone_note = ""
-                    standalone_vname = ""
-                    if emit_standalone:
-                        raw_sv = str(p.get("standalone_var") or "").strip()
-                        standalone_vname = (
-                            slugify_identifier(raw_sv, default="")
-                            if raw_sv
-                            else slugify_identifier(merged_name, default="merged_run")
-                        )
-                        if standalone_vname == blk.output_var:
-                            standalone_vname = f"{standalone_vname}_single"
-                        solo_col = pl.RunCollection({merged_name: merged_ds})
-                        ev = build_tab_variable(
-                            name=standalone_vname,
-                            kind="runs",
-                            value=solo_col,
-                            producer_tab_id=tab_id,
-                            producer_block_id=blk.block_id,
-                            pinned=blk.pin_output,
-                            version_id=session.next_var_version(),
-                        )
-                        tab.variables[standalone_vname] = ev
-                        if blk.pin_output:
-                            session.shared_artifacts[standalone_vname] = ev
-                        extra_vars.append(ev)
-                        standalone_note = f" | exported var `{standalone_vname}`"
-
-                    rep_txt = "replaced original" if (replace_orig and len(chosen_src) == 1) else ("replaced originals" if replace_orig else "added to collection")
-                    if len(chosen_src) == 1:
-                        action_lbl = "Renamed" if replace_orig else "Copied"
-                        blk.last_summary = f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                    if not active_groups:
+                        produced_var = _store_var(session, tab, blk, in_var.kind, in_col_m)
+                        if produced_var is not None:
+                            if is_feat_merge:
+                                latest_features = in_col_m
+                            else:
+                                latest_runs = in_col_m
+                                latest_runs_ver = produced_var.version_id
+                        blk.last_summary = "No active merge groups"
                         blk.last_operation_desc = (
-                            f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
-                            f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                            "Click 'Auto-detect similar runs' or '+ Add group' in Settings, "
+                            "review output names and run memberships, then click Apply Settings."
+                        )
+                        tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(all_in_names) == 1 else "BATCH", all_in_names)
+                        tab.block_results[blk.block_id] = BlockExecutionResult(
+                            metadata={"input_kind": in_var.kind, "merge_mode": "groups", "source_runs": []}
                         )
                     else:
-                        blk.last_summary = f"Merged {len(chosen_src)} → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
-                        blk.last_operation_desc = (
-                            f"Merged {len(chosen_src)} runs ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
-                            f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
-                            f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                        replace_orig = bool(p.get("replace_originals", False))
+                        emit_standalone = bool(p.get("emit_standalone_var", False))
+                        save_npz = bool(p.get("save_npz", False)) and not is_feat_merge
+                        resamp_mode = str(p.get("resample_mode") or "none")
+                        rng_mode = str(p.get("range_mode") or "intersection")
+                        fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+
+                        merged_objs: list[Any] = []
+                        saved_npz_paths: list[str] = []
+                        for g_name, g_src in active_groups:
+                            if is_feat_merge:
+                                m_obj = pl.merge_features(
+                                    [in_col_m[rn] for rn in g_src],
+                                    run_name=g_name,
+                                    active_only=True,
+                                )
+                            else:
+                                m_obj = pl.merge_datasets(
+                                    [in_col_m[rn] for rn in g_src],
+                                    run_name=g_name,
+                                    active_only=True,
+                                    resample=resamp_mode,
+                                    range_mode=rng_mode,
+                                    fill_value=fill_val,
+                                )
+                                if save_npz:
+                                    safe_mname = g_name.replace("/", "_")
+                                    primary_dir = Path(session.processed_dir).expanduser()
+                                    try:
+                                        saved_p = pl.save_dataset_cache(m_obj, primary_dir / f"{safe_mname}.npz")
+                                    except OSError:
+                                        fb_dir = Path.home() / ".cache" / "pulselab" / "npz" / "merged"
+                                        saved_p = pl.save_dataset_cache(m_obj, fb_dir / f"{safe_mname}.npz")
+                                    saved_npz_paths.append(str(saved_p))
+                            merged_objs.append(m_obj)
+                            session.ensure_derived_run_metadata(g_name, g_src)
+
+                        src_to_gidx: dict[str, int] = {}
+                        name_to_gidx: dict[str, int] = {}
+                        for gi, (g_name, g_src) in enumerate(active_groups):
+                            name_to_gidx[g_name] = gi
+                            for rn in g_src:
+                                src_to_gidx.setdefault(rn, gi)
+
+                        out_col_g: Any = pl.FeatureCollection() if is_feat_merge else pl.RunCollection()
+                        inserted_g: set[int] = set()
+                        for rn, item in in_col_m.items():
+                            if replace_orig and rn in src_to_gidx:
+                                gi = src_to_gidx[rn]
+                                if gi not in inserted_g:
+                                    out_col_g.add(merged_objs[gi], name=active_groups[gi][0])
+                                    inserted_g.add(gi)
+                                continue
+                            if rn in name_to_gidx:
+                                gi = name_to_gidx[rn]
+                                if gi not in inserted_g:
+                                    out_col_g.add(merged_objs[gi], name=active_groups[gi][0])
+                                    inserted_g.add(gi)
+                                continue
+                            out_col_g.add(item, name=rn)
+                        for gi, (g_name, _) in enumerate(active_groups):
+                            if gi not in inserted_g:
+                                out_col_g.add(merged_objs[gi], name=g_name)
+
+                        produced_var = _store_var(session, tab, blk, in_var.kind, out_col_g)
+                        if produced_var is not None:
+                            if is_feat_merge:
+                                latest_features = out_col_g
+                            else:
+                                latest_runs = out_col_g
+                                latest_runs_ver = produced_var.version_id
+
+                        standalone_note = ""
+                        standalone_vname = ""
+                        if emit_standalone:
+                            raw_sv = str(p.get("standalone_var") or "").strip()
+                            standalone_vname = (
+                                slugify_identifier(raw_sv, default="")
+                                if raw_sv
+                                else f"{blk.output_var}_groups"
+                            )
+                            if standalone_vname == blk.output_var:
+                                standalone_vname = f"{standalone_vname}_groups"
+                            solo_col_g: Any = pl.FeatureCollection() if is_feat_merge else pl.RunCollection()
+                            for gi, (g_name, _) in enumerate(active_groups):
+                                solo_col_g.add(merged_objs[gi], name=g_name)
+                            ev = build_tab_variable(
+                                name=standalone_vname,
+                                kind=in_var.kind,
+                                value=solo_col_g,
+                                producer_tab_id=tab_id,
+                                producer_block_id=blk.block_id,
+                                pinned=blk.pin_output,
+                                version_id=session.next_var_version(),
+                            )
+                            tab.variables[standalone_vname] = ev
+                            if blk.pin_output:
+                                session.shared_artifacts[standalone_vname] = ev
+                            extra_vars.append(ev)
+                            standalone_note = f" | exported var `{standalone_vname}`"
+
+                        npz_note = f" | saved {len(saved_npz_paths)} .npz" if saved_npz_paths else ""
+                        rep_txt = "replaced originals" if replace_orig else "added to collection"
+                        unique_src = sorted({rn for _, gs in active_groups for rn in gs})
+                        grp_preview = ", ".join(
+                            f"'{gn}' ({len(gs)} runs)" for gn, gs in active_groups[:3]
+                        ) + ("…" if len(active_groups) > 3 else "")
+                        kind_word = "Pooled" if is_feat_merge else "Merged"
+                        blk.last_summary = (
+                            f"{kind_word} {len(active_groups)} group(s) ({len(unique_src)} → {len(active_groups)} runs; "
+                            f"{len(out_col_g)} total)"
                         )
-                    tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"), out_runs_m.names)
-                    tab.block_results[blk.block_id] = BlockExecutionResult(
-                        metadata={
-                            "input_kind": "runs",
-                            "merged_run_name": merged_name,
-                            "source_runs": chosen_src,
-                            "npz_path": saved_npz_str,
-                            "standalone_var": standalone_vname,
-                        }
-                    )
+                        blk.last_operation_desc = (
+                            f"{kind_word} {len(active_groups)} group(s): {grp_preview} ({rep_txt}; "
+                            f"collection now has {len(out_col_g)} run(s)){npz_note}{standalone_note}."
+                        )
+                        tab.resolved_scopes[blk.block_id] = (f"{len(active_groups)} GROUPS", out_col_g.names)
+                        tab.block_results[blk.block_id] = BlockExecutionResult(
+                            metadata={
+                                "input_kind": in_var.kind,
+                                "merge_mode": "groups",
+                                "merged_run_name": active_groups[0][0],
+                                "source_runs": unique_src,
+                                "npz_path": saved_npz_paths[0] if saved_npz_paths else "",
+                                "standalone_var": standalone_vname,
+                            }
+                        )
+                else:
+                    chosen_src = [rn for rn in (p.get("source_runs") or []) if rn in in_col_m]
+                    if len(chosen_src) == 0:
+                        produced_var = _store_var(session, tab, blk, in_var.kind, in_col_m)
+                        if produced_var is not None:
+                            if is_feat_merge:
+                                latest_features = in_col_m
+                            else:
+                                latest_runs = in_col_m
+                                latest_runs_ver = produced_var.version_id
+                        blk.last_summary = "No runs selected"
+                        blk.last_operation_desc = "Select runs in Settings → Runs to merge, then click Apply Settings."
+                        tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(all_in_names) == 1 else "BATCH", all_in_names)
+                        tab.block_results[blk.block_id] = BlockExecutionResult(metadata={"input_kind": in_var.kind, "source_runs": []})
+                    elif is_feat_merge:
+                        merged_name = str(p.get("merged_run_name") or "").strip() or "merged_features"
+                        replace_orig = bool(p.get("replace_originals", False))
+                        emit_standalone = bool(p.get("emit_standalone_var", False))
+                        merged_ft = pl.merge_features(
+                            [in_col_m[rn] for rn in chosen_src],
+                            run_name=merged_name,
+                            active_only=True,
+                        )
+                        src_set = set(chosen_src)
+                        out_fc_m = pl.FeatureCollection()
+                        inserted_merged = False
+                        for rn, ft in in_col_m.items():
+                            if replace_orig and rn in src_set:
+                                if not inserted_merged:
+                                    out_fc_m.add(merged_ft, name=merged_name)
+                                    inserted_merged = True
+                                continue
+                            if rn == merged_name:
+                                continue
+                            out_fc_m.add(ft, name=rn)
+                        if not inserted_merged:
+                            out_fc_m.add(merged_ft, name=merged_name)
+                        session.ensure_derived_run_metadata(merged_name, chosen_src)
+                        produced_var = _store_var(session, tab, blk, "features", out_fc_m)
+                        latest_features = out_fc_m
+
+                        standalone_note = ""
+                        standalone_vname = ""
+                        if emit_standalone:
+                            raw_sv = str(p.get("standalone_var") or "").strip()
+                            standalone_vname = (
+                                slugify_identifier(raw_sv, default="")
+                                if raw_sv
+                                else slugify_identifier(merged_name, default="merged_features")
+                            )
+                            if standalone_vname == blk.output_var:
+                                standalone_vname = f"{standalone_vname}_single"
+                            solo_fc = pl.FeatureCollection({merged_name: merged_ft})
+                            ev = build_tab_variable(
+                                name=standalone_vname,
+                                kind="features",
+                                value=solo_fc,
+                                producer_tab_id=tab_id,
+                                producer_block_id=blk.block_id,
+                                pinned=blk.pin_output,
+                                version_id=session.next_var_version(),
+                            )
+                            tab.variables[standalone_vname] = ev
+                            if blk.pin_output:
+                                session.shared_artifacts[standalone_vname] = ev
+                            extra_vars.append(ev)
+                            standalone_note = f" | exported var `{standalone_vname}`"
+
+                        rep_txt = "replaced originals" if replace_orig else "added to collection"
+                        blk.last_summary = f"Pooled {len(chosen_src)} feature tables → '{merged_name}' ({merged_ft.num_rows:,} events)"
+                        blk.last_operation_desc = (
+                            f"Merged {len(chosen_src)} feature tables ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
+                            f"→ '{merged_name}' ({merged_ft.num_rows:,} events, {rep_txt}; "
+                            f"collection now has {len(out_fc_m)} run(s)){standalone_note}."
+                        )
+                        tab.resolved_scopes[blk.block_id] = (
+                            "SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"),
+                            out_fc_m.names,
+                        )
+                        tab.block_results[blk.block_id] = BlockExecutionResult(
+                            metadata={
+                                "input_kind": "features",
+                                "merged_run_name": merged_name,
+                                "source_runs": chosen_src,
+                                "standalone_var": standalone_vname,
+                            }
+                        )
+                    else:
+                        in_runs_m: pl.RunCollection = in_col_m
+                        merged_name = str(p.get("merged_run_name") or "").strip() or "merged_run"
+                        replace_orig = bool(p.get("replace_originals", False))
+                        save_npz = bool(p.get("save_npz", False))
+                        emit_standalone = bool(p.get("emit_standalone_var", False))
+                        resamp_mode = str(p.get("resample_mode") or "none")
+                        rng_mode = str(p.get("range_mode") or "intersection")
+                        fill_val = float(p.get("fill_value") if p.get("fill_value") is not None else 0.0)
+
+                        merged_ds = pl.merge_datasets(
+                            [in_runs_m[rn] for rn in chosen_src],
+                            run_name=merged_name,
+                            active_only=True,
+                            resample=resamp_mode,
+                            range_mode=rng_mode,
+                            fill_value=fill_val,
+                        )
+                        src_set = set(chosen_src)
+                        out_runs_m = pl.RunCollection()
+                        inserted_merged = False
+                        for rn, ds in in_runs_m.items():
+                            if replace_orig and rn in src_set:
+                                if not inserted_merged:
+                                    out_runs_m.add(merged_ds, name=merged_name)
+                                    inserted_merged = True
+                                continue
+                            if rn == merged_name:
+                                continue
+                            out_runs_m.add(ds, name=rn)
+                        if not inserted_merged:
+                            out_runs_m.add(merged_ds, name=merged_name)
+
+                        session.ensure_derived_run_metadata(merged_name, chosen_src)
+
+                        npz_note = ""
+                        saved_npz_str = ""
+                        if save_npz:
+                            safe_mname = merged_name.replace("/", "_")
+                            primary_dir = Path(session.processed_dir).expanduser()
+                            out_npz = primary_dir / f"{safe_mname}.npz"
+                            try:
+                                saved_p = pl.save_dataset_cache(merged_ds, out_npz)
+                            except OSError:
+                                fb_dir = Path.home() / ".cache" / "pulselab" / "npz" / "merged"
+                                saved_p = pl.save_dataset_cache(merged_ds, fb_dir / f"{safe_mname}.npz")
+                            saved_npz_str = str(saved_p)
+                            npz_note = f" | saved .npz → `{saved_p.name}`"
+
+                        produced_var = _store_var(session, tab, blk, "runs", out_runs_m)
+                        if produced_var is not None:
+                            latest_runs = out_runs_m
+                            latest_runs_ver = produced_var.version_id
+
+                        standalone_note = ""
+                        standalone_vname = ""
+                        if emit_standalone:
+                            raw_sv = str(p.get("standalone_var") or "").strip()
+                            standalone_vname = (
+                                slugify_identifier(raw_sv, default="")
+                                if raw_sv
+                                else slugify_identifier(merged_name, default="merged_run")
+                            )
+                            if standalone_vname == blk.output_var:
+                                standalone_vname = f"{standalone_vname}_single"
+                            solo_col = pl.RunCollection({merged_name: merged_ds})
+                            ev = build_tab_variable(
+                                name=standalone_vname,
+                                kind="runs",
+                                value=solo_col,
+                                producer_tab_id=tab_id,
+                                producer_block_id=blk.block_id,
+                                pinned=blk.pin_output,
+                                version_id=session.next_var_version(),
+                            )
+                            tab.variables[standalone_vname] = ev
+                            if blk.pin_output:
+                                session.shared_artifacts[standalone_vname] = ev
+                            extra_vars.append(ev)
+                            standalone_note = f" | exported var `{standalone_vname}`"
+
+                        rep_txt = "replaced original" if (replace_orig and len(chosen_src) == 1) else ("replaced originals" if replace_orig else "added to collection")
+                        if len(chosen_src) == 1:
+                            action_lbl = "Renamed" if replace_orig else "Copied"
+                            blk.last_summary = f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                            blk.last_operation_desc = (
+                                f"{action_lbl} '{chosen_src[0]}' → '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
+                                f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                            )
+                        else:
+                            blk.last_summary = f"Merged {len(chosen_src)} → '{merged_name}' ({merged_ds.num_acquisitions:,} acq)"
+                            blk.last_operation_desc = (
+                                f"Merged {len(chosen_src)} runs ({', '.join(chosen_src[:4])}{'…' if len(chosen_src) > 4 else ''}) "
+                                f"→ '{merged_name}' ({merged_ds.num_acquisitions:,} acq, {rep_txt}; "
+                                f"collection now has {len(out_runs_m)} run(s)){npz_note}{standalone_note}."
+                            )
+                        tab.resolved_scopes[blk.block_id] = ("SINGLE RUN" if len(chosen_src) == 1 else ("BATCH" if len(chosen_src) == len(all_in_names) else f"{len(chosen_src)} RUNS"), out_runs_m.names)
+                        tab.block_results[blk.block_id] = BlockExecutionResult(
+                            metadata={
+                                "input_kind": "runs",
+                                "merged_run_name": merged_name,
+                                "source_runs": chosen_src,
+                                "npz_path": saved_npz_str,
+                                "standalone_var": standalone_vname,
+                            }
+                        )
 
             elif btype == "visual_cut":
                 cmode = resolve_visual_cut_mode(in_var.kind, p.get("cut_mode"))
@@ -3706,7 +3892,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                 in_feats = scoped_val
                 dmode = p.get("dist_mode") or "multi_hist"
                 col = p.get("metric") or "area_vs"
-                n_bins = max(10, int(p.get("bins") or 100))
+                n_bins = max(10, int(p.get("bins") or 200))
                 log_y = bool(p.get("log_y", False))
                 norm_area = bool(p.get("normalize_area", True))
                 rn = _pick_run(in_feats, p.get("run_name"))
@@ -3882,7 +4068,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     # 1D Histogram Fit (Single Run or Batch!)
                     fc_in = scoped_val
                     col = p.get("metric") or "area_vs"
-                    n_bins = max(10, int(p.get("bins") or 120))
+                    n_bins = max(10, int(p.get("bins") or 200))
                     rebin_to_fit = bool(p.get("rebin_to_fit_range", True))
                     hists_map: dict[str, pl.HistogramResult] = {}
                     fits_map = {}
@@ -4077,7 +4263,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
 
             elif btype == "single_cell_calibration":
                 col = p.get("metric") or "area_vs"
-                n_bins = max(20, int(p.get("bins") or 120))
+                n_bins = max(10, int(p.get("bins") or 200))
                 mode = p.get("mode") or "peaks_linear"
                 disp_mode = p.get("display_mode") or "overlay"
                 legacy_rn = str(p.get("run_name") or "").strip()
@@ -4338,7 +4524,7 @@ def execute_tab_pipeline(session: StudioSession, tab_id: str) -> None:
                     fit_range = (fmin, fmax) if (fmin is not None and fmax is not None) else None
                     with_bg = bool(p.get("with_linear_bg", True))
                     with_exp_bg = bool(p.get("with_exp_bg", False))
-                    n_bins = max(20, int(p.get("bins") or 120))
+                    n_bins = max(10, int(p.get("bins") or 200))
 
                     for rn in target_names:
                         calib_rn, calib_src = _resolve_calib_for_run(session, calib_var, rn)

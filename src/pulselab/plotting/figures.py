@@ -25,7 +25,8 @@ from pulselab.plotting.layers import ANNOTATION_RENDERERS, PANEL_RENDERERS, _pla
 from pulselab.plotting.layouts import FIGURE_LAYOUT_REGISTRY, build_layout_axes
 from pulselab.plotting.styles import get_figure_style, get_rc_context
 
-FIGURE_STUDIO_VERSION = "v1.1"
+FIGURE_COMPOSER_VERSION = "v1.2"
+FIGURE_STUDIO_VERSION = FIGURE_COMPOSER_VERSION  # Backward-compatible alias
 
 
 def default_panel_spec(panel_kind: str = "overlay", **overrides: Any) -> dict[str, Any]:
@@ -49,13 +50,16 @@ def default_panel_spec(panel_kind: str = "overlay", **overrides: Any) -> dict[st
         "x_custom_factor": 1.0,
         "y_unit": "native",
         "y_custom_factor": 1.0,
-        # Overlay / histogram / waveform options
+        # Overlay / histogram / waveform / fit options
         "metric": "area_vs",
-        "bins": 180,
+        "bins": 200,
         "norm_mode": "none",  # "none" | "density" | "peak"
         "hist_style": "filled",  # "filled" | "step" | "bars" | "errorbars"
         "show_fit_background": True,
-        "show_fit_data": False,
+        "show_fit_data": False,  # legacy alias for fit_data_style="errorbars"
+        "fit_data_style": "none",  # "none" | "errorbars" | "step" | "filled"
+        "match_runs_to_fits": False,
+        "fit_zoom_mode": "none",  # "none" | "tight" | "context" | "wide"
         "show_peak_vlines": False,
         "show_fit_sigma_in_legend": False,
         "show_std_band": True,
@@ -71,10 +75,13 @@ def default_panel_spec(panel_kind: str = "overlay", **overrides: Any) -> dict[st
         "connect_lines": False,
         "marker_size": 6.0,
         "alternate_hollow_markers": True,
-        # Legend options
+        # Legend & per-series style/visibility options
         "legend_pos": "best",
         "legend_ncol": 1,
+        "legend_title": "",
         "legend_template": "auto",
+        "series_order": [],
+        "series_overrides": {},
     }
     base.update(overrides)
     return base
@@ -85,13 +92,13 @@ def default_figure_spec(
     style_preset: str = "paper_serif",
     panel_kind: str = "overlay",
 ) -> dict[str, Any]:
-    """Build a complete default Figure Studio / Matplotlib figure specification dictionary."""
+    """Build a complete default Figure Composer / Matplotlib figure specification dictionary."""
     defn = FIGURE_LAYOUT_REGISTRY.get(layout, FIGURE_LAYOUT_REGISTRY["single"])
     style = get_figure_style(style_preset)
     panels = [default_panel_spec(panel_kind=panel_kind) for _ in range(defn.default_panel_count)]
     return {
         "layout": defn.key,
-        "layout_opts": {},
+        "layout_opts": {"hspace": None, "wspace": None},
         "suptitle": "",
         "style_preset": style_preset,
         "style_overrides": {
@@ -111,6 +118,7 @@ def default_figure_spec(
             "dpi": style["dpi"],
         },
         "global": {
+            "color_mode": "palette",  # "palette" | "colormap"
             "use_colorbar": False,
             "colormap": "coolwarm",
             "color_by": "temperature_c",
@@ -181,8 +189,27 @@ def build_matplotlib_figure(
 
     rc_dict = get_rc_context(style_cfg)
     with mpl.rc_context(rc_dict):
-        fig = Figure(figsize=(width_in, height_in), dpi=int(style_cfg.get("dpi") or 150), constrained_layout=True)
+        fig = Figure(figsize=(width_in, height_in), dpi=int(style_cfg.get("dpi") or 150), layout="constrained")
         FigureCanvasAgg(fig)
+        # Apply generous constrained_layout padding so multi-row titles & upper X labels never collide
+        raw_hs = layout_opts.get("hspace")
+        raw_ws = layout_opts.get("wspace")
+        try:
+            eff_hspace = max(0.0, min(0.6, float(raw_hs))) if raw_hs not in (None, "") else 0.10
+        except (TypeError, ValueError):
+            eff_hspace = 0.10
+        try:
+            eff_wspace = max(0.0, min(0.6, float(raw_ws))) if raw_ws not in (None, "") else 0.06
+        except (TypeError, ValueError):
+            eff_wspace = 0.06
+        eng = fig.get_layout_engine()
+        if eng is not None and hasattr(eng, "set"):
+            eng.set(
+                h_pad=max(0.10, 0.12 + 0.15 * eff_hspace),
+                w_pad=max(0.08, 0.09 + 0.15 * eff_wspace),
+                hspace=eff_hspace,
+                wspace=eff_wspace,
+            )
         axes = build_layout_axes(fig, layout_key, layout_opts)
 
         panel_contexts: list[dict[str, Any]] = []
@@ -208,7 +235,7 @@ def build_matplotlib_figure(
         annotations = list(cfg.get("annotations") or [])
         re_legend_panels: set[int] = set()
         for ann in annotations:
-            if not isinstance(ann, dict):
+            if not isinstance(ann, dict) or not bool(ann.get("enabled", True)):
                 continue
             akind = str(ann.get("kind") or "")
             fn = ANNOTATION_RENDERERS.get(akind)
@@ -223,7 +250,7 @@ def build_matplotlib_figure(
 
         for p_idx in re_legend_panels:
             pcfg = panels_cfg[p_idx] if p_idx < len(panels_cfg) else default_panel_spec()
-            _place_legend(axes[p_idx], pcfg, style_cfg)
+            _place_legend(axes[p_idx], pcfg, style_cfg, legend_entries=panel_contexts[p_idx].get("legend_entries"))
 
         # Shared continuous colorbar (e.g. Temperature [°C])
         if bool(global_cfg.get("use_colorbar", False)) and shared_sm is not None:

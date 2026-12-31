@@ -1,4 +1,4 @@
-"""Centered popup Modal shell, live preview renderer, and export helpers for Figure Studio."""
+"""Centered popup Modal shell, live preview renderer, and export helpers for Figure Composer."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def render_figure_studio_preview(
     dpi: int = 150,
     fmt: str = "png",
 ) -> tuple[str | None, str | None]:
-    """Build preview image data-URI for ``blk``'s Figure Studio specification."""
+    """Build preview image data-URI for ``blk``'s Figure Composer specification."""
     try:
         spec = ensure_paper_spec(blk, src_vars, session)
         data_sources = collect_figure_data_sources(session, tab, blk, src_vars)
@@ -56,10 +56,10 @@ def export_figure_studio_bytes(
 
 
 def build_figure_studio_modal() -> dmc.Modal:
-    """Build the large centered Figure Studio popup modal."""
+    """Build the large centered Figure Composer popup modal."""
     return dmc.Modal(
         id="modal-figure-studio",
-        title="Figure Studio",
+        title="Figure Composer",
         opened=False,
         size="94%",
         centered=True,
@@ -103,7 +103,7 @@ def build_figure_studio_modal() -> dmc.Modal:
                                 children=html.Div(
                                     id="fs-preview-container",
                                     style={"width": "100%", "textAlign": "center"},
-                                    children=dmc.Text("Open Figure Studio from an Output card to preview.", size="xs", c="dimmed"),
+                                    children=dmc.Text("Open Figure Composer from an Output card to preview.", size="xs", c="dimmed"),
                                 ),
                             ),
                             html.Div(id="fs-status-alert"),
@@ -124,7 +124,7 @@ def build_figure_studio_modal() -> dmc.Modal:
                                 [
                                     dmc.Switch(
                                         id="fs-switch-show-on-card",
-                                        label="Display Figure Studio on Output card",
+                                        label="Display Figure Composer on Output card",
                                         checked=True,
                                         size="xs",
                                     ),

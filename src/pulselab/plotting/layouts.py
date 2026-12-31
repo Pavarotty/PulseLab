@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from fractions import Fraction
+import math
 from typing import Any
 
 from matplotlib.figure import Figure
-from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
+from matplotlib.gridspec import GridSpec
 
 LayoutBuilder = Callable[[Figure, dict[str, Any]], list[Any]]
 
@@ -36,7 +38,7 @@ def register_figure_layout(
     *,
     is_dynamic_multiples: bool = False,
 ) -> None:
-    """Register a new multi-panel layout builder usable by both Python API and Figure Studio."""
+    """Register a new multi-panel layout builder usable by both Python API and Figure Composer."""
     FIGURE_LAYOUT_REGISTRY[str(key)] = LayoutDefinition(
         key=str(key),
         label=str(label),
@@ -106,12 +108,60 @@ def _build_small_multiples(fig: Figure, opts: dict[str, Any]) -> list[Any]:
     return axes
 
 
+def _row_minimal_int_weights(ratios: list[float], max_den: int = 6) -> list[int]:
+    """Reduce a row's positive width weights to minimal small integers (e.g. [1,1,1] or [2,1])."""
+    if len(ratios) <= 1:
+        return [1]
+    ws = [max(0.05, float(w)) for w in ratios]
+    if max(ws) - min(ws) < 1e-6 * max(ws):
+        return [1] * len(ws)
+    w_sum = sum(ws)
+    fracs = [Fraction(w / w_sum).limit_denominator(max_den) for w in ws]
+    den = 1
+    for f in fracs:
+        den = math.lcm(den, f.denominator)
+    ints = [max(1, int(round(f * den))) for f in fracs]
+    g = math.gcd(*ints)
+    return [v // g for v in ints]
+
+
+def _ratios_to_int_spans(ratios: list[float], total_cols: int) -> list[int]:
+    """Convert positive width weights into integer column spans summing exactly to ``total_cols``."""
+    n = len(ratios)
+    if n <= 0:
+        return []
+    if n == 1:
+        return [total_cols]
+    weights = [max(0.05, float(w)) for w in ratios]
+    w_sum = sum(weights)
+    exact = [w / w_sum * total_cols for w in weights]
+    spans = [max(1, int(math.floor(x))) for x in exact]
+    diff = total_cols - sum(spans)
+    if diff > 0:
+        remainders = sorted(range(n), key=lambda i: exact[i] - math.floor(exact[i]), reverse=True)
+        for i in range(diff):
+            spans[remainders[i % n]] += 1
+    elif diff < 0:
+        order = sorted(range(n), key=lambda i: spans[i], reverse=True)
+        rem = -diff
+        idx = 0
+        while rem > 0 and idx < n * 4:
+            k = order[idx % n]
+            if spans[k] > 1:
+                spans[k] -= 1
+                rem -= 1
+            idx += 1
+    return spans
+
+
 def _build_dynamic_grid(fig: Figure, opts: dict[str, Any]) -> list[Any]:
     """Build an arbitrary row-grouped GridSpec from ``opts['panel_layout']``.
 
-    Each entry in ``panel_layout`` is ``{'row': int, 'width_ratio': float}``; optional
-    ``opts['row_ratios']`` scales relative row heights. Uses nested ``GridSpecFromSubplotSpec``
-    so each row can independently hold 1, 2, 3, ... panels of arbitrary width weights.
+    Maps all rows onto a single minimal-LCM unified ``GridSpec(n_rows, total_cols)``
+    (e.g. ``GridSpec(2, 3)`` for 1 full-width overview above 3 zoom panels) instead of
+    nested ``GridSpecFromSubplotSpec``, so Matplotlib's ``constrained_layout`` engine
+    directly resolves titles, x-labels, scientific offset text, and shared colorbars
+    across heterogeneous rows with zero overlap and zero column collapse.
     """
     raw_items = list(opts.get("panel_layout") or [])
     if not raw_items:
@@ -135,7 +185,27 @@ def _build_dynamic_grid(fig: Figure, opts: dict[str, Any]) -> list[Any]:
         max(0.1, float(raw_rr[i])) if i < len(raw_rr) and raw_rr[i] not in (None, "") else 1.0
         for i in range(n_rows)
     ]
-    outer_gs = GridSpec(n_rows, 1, figure=fig, height_ratios=height_ratios)
+
+    # Compute the minimal common column count across all rows (keeps inter-column gaps minimal!)
+    row_ints = [_row_minimal_int_weights([w for _, w in by_row[r]]) for r in rows_ordered]
+    total_cols = 1
+    for ri in row_ints:
+        total_cols = math.lcm(total_cols, sum(ri))
+    max_panels_in_row = max(len(by_row[r]) for r in rows_ordered)
+    if total_cols > 18:
+        total_cols = max(12, max_panels_in_row * 2)
+
+    # Scale constrained_layout wspace slightly if total_cols > max_panels_in_row so sub-columns stay roomy
+    eng = fig.get_layout_engine()
+    if eng is not None and hasattr(eng, "set") and total_cols > max_panels_in_row:
+        raw_ws = opts.get("wspace")
+        try:
+            eff_ws = max(0.0, min(0.6, float(raw_ws))) if raw_ws not in (None, "") else 0.06
+        except (TypeError, ValueError):
+            eff_ws = 0.06
+        eng.set(wspace=eff_ws / max(1.0, float(total_cols) / float(max_panels_in_row)))
+
+    gs = GridSpec(n_rows, total_cols, figure=fig, height_ratios=height_ratios)
 
     axes_by_idx: dict[int, Any] = {}
     share_x_global = bool(opts.get("share_x", False))
@@ -144,21 +214,22 @@ def _build_dynamic_grid(fig: Figure, opts: dict[str, Any]) -> list[Any]:
 
     for r_pos, r_key in enumerate(rows_ordered):
         entries = by_row[r_key]
-        col_ratios = [w for _, w in entries]
-        inner_gs = GridSpecFromSubplotSpec(
-            1,
-            len(entries),
-            subplot_spec=outer_gs[r_pos, 0],
-            width_ratios=col_ratios,
-        )
-        for c_pos, (p_idx, _) in enumerate(entries):
+        ints = row_ints[r_pos]
+        if total_cols % sum(ints) == 0:
+            scale = total_cols // sum(ints)
+            spans = [v * scale for v in ints]
+        else:
+            spans = _ratios_to_int_spans([w for _, w in entries], total_cols)
+        c_cursor = 0
+        for (p_idx, _), span in zip(entries, spans):
             kwargs: dict[str, Any] = {}
             if first_ax is not None:
                 if share_x_global:
                     kwargs["sharex"] = first_ax
                 if share_y_global:
                     kwargs["sharey"] = first_ax
-            ax = fig.add_subplot(inner_gs[0, c_pos], **kwargs)
+            ax = fig.add_subplot(gs[r_pos, c_cursor : c_cursor + span], **kwargs)
+            c_cursor += span
             if first_ax is None:
                 first_ax = ax
             axes_by_idx[p_idx] = ax

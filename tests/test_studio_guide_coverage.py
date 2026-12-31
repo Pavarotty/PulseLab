@@ -13,7 +13,7 @@ from pulselab_studio.pipeline import FIT_MODEL_OPTIONS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STUDIO_GUIDE_PATH = REPO_ROOT / "docs" / "STUDIO_GUIDE.md"
-FIGURE_STUDIO_GUIDE_PATH = REPO_ROOT / "docs" / "FIGURE_STUDIO_GUIDE.md"
+FIGURE_COMPOSER_GUIDE_PATH = REPO_ROOT / "docs" / "FIGURE_COMPOSER_GUIDE.md"
 
 
 def _read_guide() -> str:
@@ -97,44 +97,45 @@ def test_every_compute_preset_and_fit_model_is_documented() -> None:
     )
 
 
-def test_figure_studio_guide_covers_all_tabs_templates_styles_colormaps_and_annotations() -> None:
-    assert FIGURE_STUDIO_GUIDE_PATH.exists(), f"Missing Figure Studio guide: {FIGURE_STUDIO_GUIDE_PATH}"
-    fs_text = FIGURE_STUDIO_GUIDE_PATH.read_text(encoding="utf-8")
+def test_figure_composer_guide_covers_all_tabs_templates_styles_colormaps_and_annotations() -> None:
+    assert FIGURE_COMPOSER_GUIDE_PATH.exists(), f"Missing Figure Composer guide: {FIGURE_COMPOSER_GUIDE_PATH}"
+    fc_text = FIGURE_COMPOSER_GUIDE_PATH.read_text(encoding="utf-8")
+    assert "Figure Studio" not in fc_text, "Stale 'Figure Studio' reference found in docs/FIGURE_COMPOSER_GUIDE.md"
 
-    # 1. All 5 Figure Studio tabs must be documented
+    # 1. All 5 Figure Composer tabs must be documented
     for tab_name in ("Layout", "Series", "Axes", "Style", "Notes"):
-        assert f"`{tab_name}`" in fs_text, f"Figure Studio tab '{tab_name}' missing from docs/FIGURE_STUDIO_GUIDE.md"
+        assert f"`{tab_name}`" in fc_text, f"Figure Composer tab '{tab_name}' missing from docs/FIGURE_COMPOSER_GUIDE.md"
 
     # 2. All quick-start GridSpec templates must be documented
-    missing_tpls = [k for k in GRID_QUICK_TEMPLATES if f"`{k}`" not in fs_text]
-    assert not missing_tpls, f"GRID_QUICK_TEMPLATES missing from docs/FIGURE_STUDIO_GUIDE.md: {missing_tpls}"
+    missing_tpls = [k for k in GRID_QUICK_TEMPLATES if f"`{k}`" not in fc_text]
+    assert not missing_tpls, f"GRID_QUICK_TEMPLATES missing from docs/FIGURE_COMPOSER_GUIDE.md: {missing_tpls}"
 
     # 3. All built-in style presets must be documented
-    missing_styles = [k for k in FIGURE_STYLE_PRESETS if f"`{k}`" not in fs_text]
-    assert not missing_styles, f"FIGURE_STYLE_PRESETS missing from docs/FIGURE_STUDIO_GUIDE.md: {missing_styles}"
+    missing_styles = [k for k in FIGURE_STYLE_PRESETS if f"`{k}`" not in fc_text]
+    assert not missing_styles, f"FIGURE_STYLE_PRESETS missing from docs/FIGURE_COMPOSER_GUIDE.md: {missing_styles}"
 
     # 4. All built-in colormaps must be documented
-    missing_cmaps = [k for k in FIGURE_COLORMAPS if f"`{k}`" not in fs_text]
-    assert not missing_cmaps, f"FIGURE_COLORMAPS missing from docs/FIGURE_STUDIO_GUIDE.md: {missing_cmaps}"
+    missing_cmaps = [k for k in FIGURE_COLORMAPS if f"`{k}`" not in fc_text]
+    assert not missing_cmaps, f"FIGURE_COLORMAPS missing from docs/FIGURE_COMPOSER_GUIDE.md: {missing_cmaps}"
 
     # 5. All built-in axis unit conversions must be documented
-    missing_units = [k for k in AXIS_UNIT_CONVERSIONS if f"`{k}`" not in fs_text]
-    assert not missing_units, f"AXIS_UNIT_CONVERSIONS missing from docs/FIGURE_STUDIO_GUIDE.md: {missing_units}"
+    missing_units = [k for k in AXIS_UNIT_CONVERSIONS if f"`{k}`" not in fc_text]
+    assert not missing_units, f"AXIS_UNIT_CONVERSIONS missing from docs/FIGURE_COMPOSER_GUIDE.md: {missing_units}"
 
     # 6. All built-in annotation types must be documented
     built_in_anns = ("hline", "vline", "hband", "vband", "point_labels", "textbox")
-    missing_anns = [k for k in built_in_anns if k in ANNOTATION_RENDERERS and f"`{k}`" not in fs_text]
-    assert not missing_anns, f"Annotation renderers missing from docs/FIGURE_STUDIO_GUIDE.md: {missing_anns}"
+    missing_anns = [k for k in built_in_anns if k in ANNOTATION_RENDERERS and f"`{k}`" not in fc_text]
+    assert not missing_anns, f"Annotation renderers missing from docs/FIGURE_COMPOSER_GUIDE.md: {missing_anns}"
 
 
 def test_guide_titles_match_installed_component_versions() -> None:
-    from pulselab import CORE_VERSION, FIGURE_STUDIO_VERSION
+    from pulselab import CORE_VERSION, FIGURE_COMPOSER_VERSION
     from pulselab_studio import STUDIO_VERSION
 
     api_first = (REPO_ROOT / "docs" / "API_GUIDE.md").read_text(encoding="utf-8").splitlines()[0]
     studio_first = STUDIO_GUIDE_PATH.read_text(encoding="utf-8").splitlines()[0]
-    fs_first = FIGURE_STUDIO_GUIDE_PATH.read_text(encoding="utf-8").splitlines()[0]
+    fc_first = FIGURE_COMPOSER_GUIDE_PATH.read_text(encoding="utf-8").splitlines()[0]
 
     assert CORE_VERSION in api_first, f"Expected {CORE_VERSION} in API_GUIDE.md title, got: {api_first}"
     assert STUDIO_VERSION in studio_first, f"Expected {STUDIO_VERSION} in STUDIO_GUIDE.md title, got: {studio_first}"
-    assert FIGURE_STUDIO_VERSION in fs_first, f"Expected {FIGURE_STUDIO_VERSION} in FIGURE_STUDIO_GUIDE.md title, got: {fs_first}"
+    assert FIGURE_COMPOSER_VERSION in fc_first, f"Expected {FIGURE_COMPOSER_VERSION} in FIGURE_COMPOSER_GUIDE.md title, got: {fc_first}"

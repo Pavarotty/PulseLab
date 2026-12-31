@@ -1,4 +1,4 @@
-"""Specification normalization, dynamic GridSpec composer helpers, and data-source resolution for Figure Studio."""
+"""Specification normalization, dynamic GridSpec composer helpers, and data-source resolution for Figure Composer."""
 
 from __future__ import annotations
 
@@ -38,6 +38,17 @@ GRID_QUICK_TEMPLATES: dict[str, dict[str, Any]] = {
         "layout": "dynamic_grid",
         "slots": [
             {"row": 0, "width_ratio": 1.0},
+            {"row": 1, "width_ratio": 1.0, "zoom": True},
+            {"row": 1, "width_ratio": 1.0, "zoom": True},
+        ],
+        "row_ratios": [1.15, 1.0],
+    },
+    "overview_zoom_3": {
+        "label": "1 + 3 Zoom",
+        "layout": "dynamic_grid",
+        "slots": [
+            {"row": 0, "width_ratio": 1.0},
+            {"row": 1, "width_ratio": 1.0, "zoom": True},
             {"row": 1, "width_ratio": 1.0, "zoom": True},
             {"row": 1, "width_ratio": 1.0, "zoom": True},
         ],
@@ -190,6 +201,9 @@ def apply_grid_template(spec: dict[str, Any], tpl_key: str) -> None:
             if slot.get("zoom"):
                 pc["log_y"] = False
                 pc["hist_style"] = "errorbars"
+                pc["fit_data_style"] = "errorbars"
+                pc["fit_zoom_mode"] = "context"
+                pc["match_runs_to_fits"] = True
                 pc["show_fit_background"] = True
                 pc["show_peak_vlines"] = True
                 pc["title"] = f"Zoom {i}"
@@ -299,7 +313,7 @@ def ensure_paper_spec(
     src_vars: list[TabVariable],
     session: StudioSession,
 ) -> dict[str, Any]:
-    """Return a valid, normalized Figure Studio ``paper_spec`` dict seeded from ``blk.params``."""
+    """Return a valid, normalized Figure Composer ``paper_spec`` dict seeded from ``blk.params``."""
     raw = blk.params.get("paper_spec")
     default_kind = _infer_panel_kind_from_output(blk, src_vars)
 
@@ -311,7 +325,7 @@ def ensure_paper_spec(
         p0["width_ratio"] = 1.0
         p0["source_vars"] = [v.name for v in src_vars]
         p0["metric"] = str(p.get("overlay_metric") or "area_vs")
-        p0["bins"] = int(p.get("overlay_bins") or 180)
+        p0["bins"] = int(p.get("overlay_bins") or 200)
         p0["log_x"] = bool(p.get("log_x", False))
         p0["log_y"] = bool(p.get("log_y", False))
         p0["x_min"] = p.get("x_min")
@@ -334,6 +348,7 @@ def ensure_paper_spec(
         pal = str(p.get("color_palette") or "")
         if "temperature" in pal or ("temperature_c" in session.run_metadata_columns and len(session.raw_runs) >= 3):
             spec["global"]["use_colorbar"] = "temperature" in pal
+            spec["global"]["color_mode"] = "colormap" if ("temperature" in pal) else "palette"
             spec["global"]["color_by"] = "temperature_c" if "temperature_c" in session.run_metadata_columns else "resistance_ohm"
         blk.params["paper_spec"] = spec
         return spec
@@ -437,3 +452,185 @@ def available_trend_columns(
     x_cols = list(dict.fromkeys([*meta_cols, *param_cols]))
     y_cols = list(dict.fromkeys([*param_cols, *meta_cols]))
     return x_cols, y_cols
+
+
+def available_panel_runs(
+    panel_cfg: dict[str, Any],
+    data_sources: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return the actual analysis-stage run names present in the panel's selected ``source_vars``.
+
+    Unlike reading ``session.raw_runs``, this reflects post-merge, post-split, and filtered
+    pipeline outputs so run selection always matches what the panel can actually plot.
+    """
+    req = [k for k in (panel_cfg.get("source_vars") or []) if k in data_sources]
+    keys = req if req else list(data_sources.keys())
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rn: Any) -> None:
+        s = str(rn or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            found.append(s)
+
+    for k in keys:
+        item = data_sources.get(k)
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        val = item.get("value")
+        meta = item.get("metadata") or {}
+        if val is None:
+            continue
+        if kind in ("features", "runs") and hasattr(val, "names"):
+            for rn in val.names:
+                _add(rn)
+        elif kind in ("average_waveforms", "fit_collection", "calibration_collection", "light_yield_collection") and isinstance(val, dict):
+            for rn in val.keys():
+                _add(rn)
+        elif kind == "fit":
+            _add(meta.get("run_name"))
+        elif kind == "table" and isinstance(val, pd.DataFrame) and "run_name" in val.columns:
+            for rn in val["run_name"].tolist():
+                _add(rn)
+
+    return found
+
+
+def move_series_in_panel(
+    panel_cfg: dict[str, Any],
+    current_keys: list[str],
+    series_key: str,
+    direction: int,
+) -> bool:
+    """Move ``series_key`` up (``-1``) or down (``+1``) inside ``panel_cfg['series_order']``."""
+    order = list(current_keys)
+    if series_key not in order:
+        return False
+    idx = order.index(series_key)
+    target = idx + direction
+    if not (0 <= target < len(order)):
+        return False
+    order[idx], order[target] = order[target], order[idx]
+    panel_cfg["series_order"] = order
+    return True
+
+
+def update_series_override(
+    panel_cfg: dict[str, Any],
+    series_key: str,
+    field: str,
+    value: Any,
+) -> bool:
+    """Update a single per-series override field (``color``, ``in_legend``, ``label``, ``visible``)."""
+    overrides = panel_cfg.setdefault("series_overrides", {})
+    entry = dict(overrides.get(series_key) or {})
+    if entry.get(field) == value:
+        return False
+    if field in ("color", "label") and (value is None or str(value).strip() == ""):
+        entry.pop(field, None)
+    else:
+        entry[field] = value
+    if entry:
+        overrides[series_key] = entry
+    else:
+        overrides.pop(series_key, None)
+    return True
+
+
+def reset_panel_series_style(panel_cfg: dict[str, Any]) -> None:
+    """Clear all manual series colors, custom legend labels, visibility flags, and ordering for one panel."""
+    panel_cfg["series_order"] = []
+    panel_cfg["series_overrides"] = {}
+
+
+def create_default_annotation(kind: str, panel_index: int = 0) -> dict[str, Any]:
+    """Create a clean, ready-to-edit annotation dictionary with sensible defaults for ``kind``."""
+    k = str(kind or "hline").strip().lower()
+    if k == "hline":
+        return {
+            "kind": "hline",
+            "panel_index": int(panel_index),
+            "enabled": True,
+            "mode": "auto_mean",  # "fixed" | "auto_mean"
+            "value": None,
+            "label": "Mean",
+            "color": "#111827",
+            "linestyle": "--",
+            "linewidth": 1.2,
+            "alpha": 0.9,
+        }
+    if k == "vline":
+        return {
+            "kind": "vline",
+            "panel_index": int(panel_index),
+            "enabled": True,
+            "value": 0.0,
+            "label": "",
+            "color": "#c0392b",
+            "linestyle": "--",
+            "linewidth": 1.2,
+            "alpha": 0.9,
+        }
+    if k == "hband":
+        return {
+            "kind": "hband",
+            "panel_index": int(panel_index),
+            "enabled": True,
+            "mode": "auto_mean_pct",  # "minmax" | "center_pct" | "auto_mean_pct"
+            "min_val": None,
+            "max_val": None,
+            "center": None,
+            "rel_pct": 5.0,
+            "label": "±5% band",
+            "color": "#9ca3af",
+            "alpha": 0.22,
+        }
+    if k == "vband":
+        return {
+            "kind": "vband",
+            "panel_index": int(panel_index),
+            "enabled": True,
+            "min_val": 0.0,
+            "max_val": 1.0,
+            "label": "",
+            "color": "#9ca3af",
+            "alpha": 0.18,
+        }
+    if k == "point_labels":
+        return {
+            "kind": "point_labels",
+            "panel_index": int(panel_index),
+            "enabled": True,
+            "meta_cols": ["resistance_ohm", "voltage_v"],
+            "fontsize": 7.5,
+            "offset_x": 5.0,
+            "offset_y": 4.0,
+            "color": "#1f2937",
+        }
+    return {
+        "kind": "textbox",
+        "panel_index": int(panel_index),
+        "enabled": True,
+        "text": "Annotation",
+        "loc": "upper_left",
+        "x": None,
+        "y": None,
+        "data_coords": False,
+        "fontsize": 9.0,
+        "color": "#111827",
+        "show_box": True,
+        "alpha": 0.9,
+    }
+
+
+def duplicate_annotation(spec: dict[str, Any], ann_idx: int) -> int | None:
+    """Insert a deep copy of annotation ``ann_idx`` immediately after it."""
+    anns = list(spec.get("annotations") or [])
+    if not (0 <= ann_idx < len(anns)):
+        return None
+    dup = copy.deepcopy(anns[ann_idx])
+    anns.insert(ann_idx + 1, dup)
+    spec["annotations"] = anns
+    return ann_idx + 1

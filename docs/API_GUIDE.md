@@ -1,4 +1,4 @@
-# PulseLab Core (v2.3) — User & API Guide
+# PulseLab Core (v2.4) — User & API Guide
 
 > **A human-first handbook for `pulselab`**: how the library thinks about your oscilloscope data, end-to-end physics recipes (including folder-level multi-run comparisons on Google Colab), and a practical reference for every public class and function.
 >
@@ -1115,7 +1115,7 @@ pl.plot_xy_fit(temps_c, areas, y_err=area_errs, fit_result=trend_fit, x_label="T
 
 ### Paper-Ready Matplotlib Figure Engine (`pulselab.plotting.figures`)
 
-For journal figures, thesis plots, and multi-panel GridSpec compositions, PulseLab includes an open, registry-driven, thread-safe Matplotlib figure engine (also powering **Figure Studio** inside PulseLab Studio — see [`docs/FIGURE_STUDIO_GUIDE.md`](FIGURE_STUDIO_GUIDE.md)). All layouts, style presets, unit conversions, panel renderers, and annotation renderers live in extensible registries so you can add custom styles or plot layers without touching core code.
+For journal figures, thesis plots, and multi-panel GridSpec compositions, PulseLab includes an open, registry-driven, thread-safe Matplotlib figure engine (also powering **Figure Composer** inside PulseLab Studio — see [`docs/FIGURE_COMPOSER_GUIDE.md`](FIGURE_COMPOSER_GUIDE.md)). All layouts, style presets, unit conversions, panel renderers, and annotation renderers live in extensible registries so you can add custom styles or plot layers without touching core code.
 
 #### `default_panel_spec`
 Returns a normalized single-panel specification dictionary (`panel_kind="overlay"` or `"trend"`, unit conversions `x_unit`/`y_unit`, histogram style, error bars, dotted fit background, ±1σ band, axis limits, legend placement).
@@ -1157,7 +1157,7 @@ uri = pl.figure_to_base64_data_uri(fig, fmt="png", dpi=150)
 ```
 
 #### `register_figure_style`
-Registers a custom style preset (dimensions, font family, font sizes, boxed spines, inward/outward ticks, grid style, DPI) so it becomes immediately available in both `build_matplotlib_figure` and Figure Studio.
+Registers a custom style preset (dimensions, font family, font sizes, boxed spines, inward/outward ticks, grid style, DPI) so it becomes immediately available in both `build_matplotlib_figure` and Figure Composer.
 
 ```python
 pl.register_figure_style("my_journal", {"label": "My Journal", "width_in": 6.5, "height_in": 4.2, "font_family": "serif"})

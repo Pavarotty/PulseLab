@@ -20,7 +20,7 @@ import pandas as pd
 from dash import dcc, html
 
 import pulselab as pl
-from pulselab import CORE_VERSION, FIGURE_STUDIO_VERSION
+from pulselab import CORE_VERSION, FIGURE_COMPOSER_VERSION
 from pulselab_studio.figure_studio import build_figure_studio_modal
 from pulselab_studio.project_io import resolve_writable_project_dir
 from pulselab_studio.models import (
@@ -32,7 +32,11 @@ from pulselab_studio.models import (
     PipelineBlock,
     StudioSession,
 )
-from pulselab_studio.output_builder import build_output_inspector_controls
+from pulselab_studio.output_builder import (
+    BINS_DEFAULT,
+    build_bins_control,
+    build_output_inspector_controls,
+)
 from pulselab_studio.pipeline import (
     FIT_MODEL_OPTIONS,
     available_output_param_options,
@@ -51,6 +55,7 @@ from pulselab_studio.theme import (
     resolve_theme,
     theme_select_options,
 )
+from pulselab_studio.ui_prefabs import prefab_advanced_section
 
 # ---------------------------------------------------------------------------
 # Universal Physics-Aware Table Sorting & Native Scrollable Table Component
@@ -422,14 +427,22 @@ def render_top_tab_strip(session: StudioSession) -> dmc.Group:
         is_active = tid == session.active_tab_id
         items.append(
             dmc.Button(
-                f"{idx + 1}. {tab.title} ({len(tab.blocks)})",
+                [
+                    html.Span(f"{idx + 1}. {tab.title}"),
+                    html.Span(str(len(tab.blocks)), className="pl-tab-count"),
+                ],
                 id={"type": "btn-switch-tab", "tab_id": tid},
-                size="xs",
-                variant="filled" if is_active else "light",
+                size="compact-xs",
+                h=26,
+                px=9,
+                radius="sm",
+                variant="filled" if is_active else "subtle",
                 color="blue" if is_active else "gray",
+                className="pl-tab-btn-active" if is_active else "pl-tab-btn-inactive",
+                styles={"label": {"display": "inline-flex", "alignItems": "center"}},
             )
         )
-    return dmc.Group(items, gap=4, wrap="nowrap")
+    return dmc.Group(items, gap=3, wrap="nowrap")
 
 
 # ---------------------------------------------------------------------------
@@ -1718,7 +1731,7 @@ def _render_plot_card(
     if blk.block_type == "output_view":
         actions.append(
             dmc.Button(
-                "Figure Studio",
+                "Figure Composer",
                 id={"type": "btn-open-figure-studio", "block_id": blk.block_id, "src": "card"},
                 size="compact-xs",
                 variant="filled" if blk.params.get("paper_mode_enabled") else "light",
@@ -1772,15 +1785,45 @@ def _render_plot_card(
         )
         if is_paper_card:
             assert res is not None and res.paper_preview_uri is not None
+            card_fit = str(blk.params.get("paper_card_fit") or "fit_width")
+            if card_fit == "fit_height":
+                img_style: dict[str, Any] = {
+                    "maxWidth": "100%",
+                    "maxHeight": "460px",
+                    "objectFit": "contain",
+                    "display": "block",
+                    "margin": "0 auto",
+                }
+            elif card_fit == "compact":
+                img_style = {
+                    "maxWidth": "100%",
+                    "maxHeight": "300px",
+                    "objectFit": "contain",
+                    "display": "block",
+                    "margin": "0 auto",
+                }
+            elif card_fit == "actual":
+                img_style = {
+                    "maxWidth": "100%",
+                    "height": "auto",
+                    "display": "block",
+                    "margin": "0 auto",
+                }
+            else:  # "fit_width" (default)
+                img_style = {
+                    "width": "100%",
+                    "height": "auto",
+                    "display": "block",
+                }
             children.append(
                 dmc.Paper(
                     withBorder=True,
                     p="xs",
                     radius="xs",
-                    style={"backgroundColor": "#ffffff", "textAlign": "center"},
+                    style={"backgroundColor": "#ffffff", "textAlign": "center", "overflow": "hidden"},
                     children=html.Img(
                         src=res.paper_preview_uri,
-                        style={"maxWidth": "100%", "maxHeight": "420px", "objectFit": "contain"},
+                        style=img_style,
                     ),
                 )
             )
@@ -1931,7 +1974,21 @@ def render_center_canvas(tab: AnalysisTab, session: StudioSession | None = None)
             _flush_plots()
             flow_elements.append(_render_note_card(idx, blk, tab))
         elif blk.produces_plot:
-            plot_buffer.append(_render_plot_card(idx, blk, tab, active_theme))
+            res = tab.block_results.get(blk.block_id)
+            is_full_width_composer = bool(
+                blk.block_type == "output_view"
+                and blk.params.get("paper_mode_enabled")
+                and bool(blk.params.get("paper_card_full_width", True))
+                and not blk.collapsed
+                and res is not None
+                and res.paper_preview_uri
+                and not res.error
+            )
+            if is_full_width_composer:
+                _flush_plots()
+                flow_elements.append(_render_plot_card(idx, blk, tab, active_theme))
+            else:
+                plot_buffer.append(_render_plot_card(idx, blk, tab, active_theme))
         else:
             _flush_plots()
             flow_elements.append(_render_operation_card(idx, blk, tab, active_theme))
@@ -1996,6 +2053,10 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
 
     # Section / Note has ultra-clean text-only settings
     if btype == "section_note":
+        should_autofocus = session._autofocus_block_id == blk.block_id
+        if should_autofocus:
+            session._autofocus_block_id = None
+        title_cls = f"pl-autofocus-title pl-af-{blk.block_id}" if should_autofocus else None
         return dmc.Stack(
             [
                 dmc.Group([dmc.Title("Section / Note", order=5), _scope_badge(tab, blk)], justify="space-between"),
@@ -2005,6 +2066,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                     label="Section title",
                     value=str(p.get("title") or ""),
                     size="xs",
+                    className=title_cls,
                 ),
                 dmc.Textarea(
                     id={"type": "param-deferred", "key": "text"},
@@ -2121,24 +2183,11 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
         b = max(t_min, min(t_max, hi_v))
         return [min(a, b), max(a, b)]
 
-    def _adv_section(adv_controls: list[Any], active_count: int = 0) -> dmc.Accordion:
-        lbl = f"Advanced Settings ({active_count} active)" if active_count > 0 else "Advanced Settings"
-        return dmc.Accordion(
-            id={"type": "adv-accordion", "block_id": blk.block_id},
-            variant="separated",
-            radius="xs",
-            persistence=True,
-            persistence_type="memory",
-            styles={"control": {"padding": "6px 10px", "fontSize": "11px"}, "content": {"padding": "8px 10px"}},
-            children=[
-                dmc.AccordionItem(
-                    value="adv",
-                    children=[
-                        dmc.AccordionControl(lbl),
-                        dmc.AccordionPanel(dmc.Stack(adv_controls, gap="xs")),
-                    ],
-                )
-            ],
+    def _adv_section(adv_controls: list[Any], active_count: int = 0) -> Any:
+        return prefab_advanced_section(
+            adv_controls,
+            active_count=active_count,
+            cid={"type": "adv-accordion", "block_id": blk.block_id},
         )
 
     if btype == "baseline_subtraction":
@@ -2639,6 +2688,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
 
     elif btype == "merge_runs":
         is_feat_m = in_kind == "features"
+        merge_mode = str(p.get("merge_mode") or "single")
         controls.extend(
             [
                 dmc.Text(
@@ -2648,28 +2698,214 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                     size="xs",
                     c="dimmed",
                 ),
-                dmc.MultiSelect(
-                    id={"type": "param-instant", "key": "source_runs"},
-                    label="Runs to merge / pool",
-                    placeholder="Select runs from input collection",
-                    value=[r for r in (p.get("source_runs") or []) if r in avail_run_names],
-                    data=avail_run_names,
+                dmc.SegmentedControl(
+                    id={"type": "param-instant", "key": "merge_mode"},
+                    value=merge_mode,
                     size="xs",
-                ),
-                dmc.TextInput(
-                    id={"type": "param-deferred", "key": "merged_run_name"},
-                    label="Merged run name",
-                    placeholder="e.g. merged_run or SC_pooled",
-                    value=str(p.get("merged_run_name") or "merged_run"),
-                    size="xs",
-                ),
-                dmc.Switch(
-                    id={"type": "param-switch-instant", "key": "replace_originals"},
-                    label="Replace original runs in collection",
-                    checked=bool(p.get("replace_originals", False)),
-                    size="xs",
+                    data=[
+                        {"value": "single", "label": "Single Merge"},
+                        {"value": "groups", "label": "Multi-Group / Auto"},
+                    ],
                 ),
             ]
+        )
+        if merge_mode == "groups":
+            raw_groups = [g for g in (p.get("merge_groups") or []) if isinstance(g, dict)]
+            action_btns: list[Any] = [
+                dmc.Button(
+                    "Auto-detect similar",
+                    id={"type": "btn-merge-action", "action": "autodetect"},
+                    size="compact-xs",
+                    variant="light",
+                    color="cyan",
+                ),
+                dmc.Button(
+                    "+ Add group",
+                    id={"type": "btn-merge-action", "action": "add_group"},
+                    size="compact-xs",
+                    variant="light",
+                    color="gray",
+                ),
+            ]
+            if raw_groups:
+                action_btns.append(
+                    dmc.Button(
+                        "Clear",
+                        id={"type": "btn-merge-action", "action": "clear_groups"},
+                        size="compact-xs",
+                        variant="subtle",
+                        color="red",
+                    )
+                )
+            controls.append(dmc.Group(action_btns, gap=6, wrap="wrap"))
+
+            if not raw_groups:
+                controls.append(
+                    dmc.Alert(
+                        "Click 'Auto-detect similar' to group runs with matching names & trailing numbers "
+                        "(e.g. ..._n, ..._n2, ..._n3), or '+ Add group' to define groups manually. "
+                        "You can edit every output name and run membership before applying.",
+                        color="blue",
+                        variant="light",
+                        p="xs",
+                    )
+                )
+            else:
+                assigned_counts: dict[str, int] = {}
+                out_name_counts: dict[str, int] = {}
+                assigned_set: set[str] = set()
+                has_self_name_collision = False
+                replace_flag = bool(p.get("replace_originals", False))
+
+                for gi, grp in enumerate(raw_groups):
+                    gid = str(grp.get("id") or f"grp_{gi + 1}")
+                    g_en = bool(grp.get("enabled", True))
+                    g_name = str(grp.get("output_name") or f"merged_group_{gi + 1}")
+                    g_runs = [r for r in (grp.get("source_runs") or []) if r in avail_run_names]
+                    if g_en:
+                        for rn in g_runs:
+                            assigned_counts[rn] = assigned_counts.get(rn, 0) + 1
+                            assigned_set.add(rn)
+                        if g_name.strip():
+                            out_name_counts[g_name.strip()] = out_name_counts.get(g_name.strip(), 0) + 1
+                        if not replace_flag and g_name.strip() in g_runs:
+                            has_self_name_collision = True
+
+                    controls.append(
+                        dmc.Paper(
+                            dmc.Stack(
+                                [
+                                    dmc.Group(
+                                        [
+                                            dmc.Switch(
+                                                id={"type": "chk-merge-group-en", "gid": gid},
+                                                label=f"Group {gi + 1}",
+                                                checked=g_en,
+                                                size="xs",
+                                            ),
+                                            dmc.Group(
+                                                [
+                                                    dmc.Badge(
+                                                        f"{len(g_runs)} run(s)",
+                                                        size="xs",
+                                                        color="teal" if (g_en and len(g_runs) >= 2) else "gray",
+                                                        variant="light",
+                                                    ),
+                                                    dmc.Button(
+                                                        "×",
+                                                        id={"type": "btn-merge-group-del", "gid": gid},
+                                                        size="compact-xs",
+                                                        variant="subtle",
+                                                        color="red",
+                                                        px=6,
+                                                    ),
+                                                ],
+                                                gap=4,
+                                            ),
+                                        ],
+                                        justify="space-between",
+                                        align="center",
+                                    ),
+                                    dmc.TextInput(
+                                        id={"type": "param-deferred", "key": f"mgrp_name:{gid}"},
+                                        label="Output run name",
+                                        placeholder="Merged output name",
+                                        value=g_name,
+                                        size="xs",
+                                    ),
+                                    dmc.MultiSelect(
+                                        id={"type": "param-deferred", "key": f"mgrp_runs:{gid}"},
+                                        label="Runs in group",
+                                        placeholder="Add or remove runs",
+                                        value=g_runs,
+                                        data=avail_run_names,
+                                        searchable=True,
+                                        size="xs",
+                                    ),
+                                ],
+                                gap=4,
+                            ),
+                            withBorder=True,
+                            p="xs",
+                            radius="sm",
+                            style={"opacity": 1.0 if g_en else 0.55},
+                        )
+                    )
+
+                dup_runs = [rn for rn, cnt in assigned_counts.items() if cnt > 1]
+                dup_outs = [nm for nm, cnt in out_name_counts.items() if cnt > 1]
+                if dup_outs:
+                    controls.append(
+                        dmc.Alert(
+                            f"Duplicate output run name(s): {', '.join(dup_outs[:3])}. Rename to keep outputs unique.",
+                            color="red",
+                            variant="light",
+                            p="xs",
+                        )
+                    )
+                if dup_runs:
+                    controls.append(
+                        dmc.Alert(
+                            f"Run(s) assigned to multiple groups: {', '.join(dup_runs[:3])}.",
+                            color="yellow",
+                            variant="light",
+                            p="xs",
+                        )
+                    )
+                if has_self_name_collision:
+                    controls.append(
+                        dmc.Text(
+                            "Tip: enable 'Replace original runs in collection' below (or rename output) "
+                            "if you want clean 1-to-1 replacement without leaving unmerged siblings.",
+                            size="xs",
+                            c="dimmed",
+                        )
+                    )
+                ungrouped = [rn for rn in avail_run_names if rn not in assigned_set]
+                if ungrouped:
+                    preview_u = ", ".join(ungrouped[:3]) + ("…" if len(ungrouped) > 3 else "")
+                    controls.append(
+                        dmc.Text(
+                            f"{len(ungrouped)} ungrouped run(s) kept as-is: {preview_u}",
+                            size="xs",
+                            c="dimmed",
+                        )
+                    )
+        else:
+            controls.extend(
+                [
+                    dmc.Button(
+                        "Auto-detect similar runs (multi-group)",
+                        id={"type": "btn-merge-action", "action": "autodetect"},
+                        size="compact-xs",
+                        variant="light",
+                        color="cyan",
+                    ),
+                    dmc.MultiSelect(
+                        id={"type": "param-instant", "key": "source_runs"},
+                        label="Runs to merge / pool",
+                        placeholder="Select runs from input collection",
+                        value=[r for r in (p.get("source_runs") or []) if r in avail_run_names],
+                        data=avail_run_names,
+                        searchable=True,
+                        size="xs",
+                    ),
+                    dmc.TextInput(
+                        id={"type": "param-deferred", "key": "merged_run_name"},
+                        label="Merged run name",
+                        placeholder="e.g. merged_run or SC_pooled",
+                        value=str(p.get("merged_run_name") or "merged_run"),
+                        size="xs",
+                    ),
+                ]
+            )
+        controls.append(
+            dmc.Switch(
+                id={"type": "param-switch-instant", "key": "replace_originals"},
+                label="Replace original runs in collection",
+                checked=bool(p.get("replace_originals", False)),
+                size="xs",
+            )
         )
         adv_m: list[Any] = []
         if not is_feat_m:
@@ -3054,8 +3290,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
             [
                 dmc.Switch(id={"type": "param-switch-instant", "key": "log_y"}, label="Log Y axis", checked=bool(p.get("log_y", False))),
                 dmc.Switch(id={"type": "param-switch-instant", "key": "normalize_area"}, label="Normalize area", checked=bool(p.get("normalize_area", True))),
-                dmc.Text(f"Bins: {p.get('bins', 100)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600, mt=4),
-                dmc.Slider(id={"type": "param-deferred", "key": "bins"}, min=20, max=600, step=10, value=int(p.get("bins") or 100), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
+                build_bins_control("bins", p.get("bins"), label="Bins", default_val=BINS_DEFAULT),
             ]
         )
 
@@ -3110,8 +3345,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                 controls.extend(
                     [
                         dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Histogram metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"),
-                        dmc.Text(f"Histogram bins: {p.get('bins', 120)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600, mt=2),
-                        dmc.Slider(id={"type": "param-deferred", "key": "bins"}, min=20, max=600, step=10, value=int(p.get("bins") or 120), updatemode="drag", labelAlwaysOn=False, mb=4),
+                        build_bins_control("bins", p.get("bins"), label="Histogram bins", default_val=BINS_DEFAULT),
                         dmc.Switch(
                             id={"type": "param-switch-instant", "key": "rebin_to_fit_range"},
                             label="Rebin histogram to Fit Range",
@@ -3351,8 +3585,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                 dmc.Select(id={"type": "param-instant", "key": "metric"}, label="Metric", value=p.get("metric", "area_vs"), data=metric_opts, size="xs"),
                 dmc.Text(f"Peaks: {p.get('num_peaks', 4)}", id={"type": "slider-readout", "key": "num_peaks"}, size="xs", fw=600, mt=4),
                 dmc.Slider(id={"type": "param-deferred", "key": "num_peaks"}, min=2, max=8, step=1, value=int(p.get("num_peaks") or 4), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
-                dmc.Text(f"Bins: {p.get('bins', 120)}", id={"type": "slider-readout", "key": "bins"}, size="xs", fw=600),
-                dmc.Slider(id={"type": "param-deferred", "key": "bins"}, min=40, max=600, step=10, value=int(p.get("bins") or 120), updatemode="drag", labelAlwaysOn=False, mt=4, mb=6),
+                build_bins_control("bins", p.get("bins"), label="Bins", default_val=120),
                 dmc.TextInput(id={"type": "param-deferred", "key": "peak_centers"}, label="Optional peak centers (comma-separated)", value=p.get("peak_centers", ""), size="xs"),
             ]
         )
@@ -3438,7 +3671,7 @@ def render_settings_inspector(session: StudioSession, tab: AnalysisTab) -> dmc.S
                     dmc.Switch(id={"type": "param-switch-instant", "key": "with_linear_bg"}, label="Linear background under photopeak", checked=bool(p.get("with_linear_bg", True)), size="xs"),
                     dmc.Switch(id={"type": "param-switch-instant", "key": "with_exp_bg"}, label="Exponential background (gaus+exp)", checked=bool(p.get("with_exp_bg", False)), size="xs"),
                     dmc.Switch(id={"type": "param-switch-instant", "key": "add_pe_column"}, label="Add 'photoelectrons' column", checked=bool(p.get("add_pe_column", True)), size="xs"),
-                    dmc.NumberInput(id={"type": "param-deferred", "key": "bins"}, label="Photopeak histogram bins", value=int(p.get("bins") or 120), min=20, max=600, step=10, size="xs"),
+                    build_bins_control("bins", p.get("bins"), label="Photopeak histogram bins", default_val=BINS_DEFAULT),
                     dmc.Code(f"Photopeak range: {fr}", block=True),
                 ]
             )
@@ -3559,13 +3792,44 @@ def build_layout(
     initial_subfolders = list_immediate_subfolders(initial_dir)
 
     header = dmc.AppShellHeader(
-        dmc.Group(
+        className="pl-header-bar",
+        children=dmc.Group(
             [
+                # Left Zone: Sidebar toggle + Brand lockup + Runs pill + Activity indicator
                 dmc.Group(
                     [
-                        dmc.Button("☰ Left", id="btn-toggle-left", size="compact-xs", variant="subtle"),
-                        dmc.Title("PulseLab Studio", order=4, c="blue.7"),
-                        dmc.Badge("0 runs", id="badge-global-runs", size="xs", color="gray", variant="light"),
+                        dmc.Tooltip(
+                            label="Toggle left sidebar",
+                            openDelay=350,
+                            children=dmc.Button(
+                                "☰",
+                                id="btn-toggle-left",
+                                size="compact-sm",
+                                variant="subtle",
+                                color="gray",
+                                radius="sm",
+                                h=28,
+                                px=8,
+                            ),
+                        ),
+                        dmc.Group(
+                            [
+                                html.Span(className="pl-brand-dot"),
+                                dmc.Text("PulseLab", size="sm", fw=700, style={"letterSpacing": "-0.015em"}),
+                                dmc.Text("Studio", size="sm", fw=500, c="blue.4", style={"letterSpacing": "-0.01em"}),
+                            ],
+                            gap=5,
+                            wrap="nowrap",
+                            align="center",
+                        ),
+                        dmc.Badge(
+                            "0 runs",
+                            id="badge-global-runs",
+                            size="xs",
+                            color="gray",
+                            variant="light",
+                            radius="xl",
+                        ),
                         html.Div(
                             id="studio-busy-indicator",
                             children=[
@@ -3576,66 +3840,223 @@ def build_layout(
                     ],
                     gap="xs",
                     wrap="nowrap",
+                    style={"flexShrink": 0},
                 ),
+                # Center Zone: Unified Tab Dock (Tabs + Tab Tools + Inline Rename)
+                html.Div(
+                    style={
+                        "flex": "1 1 auto",
+                        "minWidth": 0,
+                        "display": "flex",
+                        "justifyContent": "center",
+                        "padding": "0 8px",
+                    },
+                    children=html.Div(
+                        className="pl-header-pill",
+                        style={"maxWidth": "100%"},
+                        children=[
+                            html.Div(id="top-tab-strip", className="pl-tab-scroll"),
+                            html.Span(className="pl-header-sep"),
+                            dmc.Tooltip(
+                                label="New analysis tab",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "+ Tab",
+                                    id="btn-new-tab",
+                                    size="compact-xs",
+                                    variant="light",
+                                    color="teal",
+                                    radius="sm",
+                                    h=26,
+                                    px=8,
+                                ),
+                            ),
+                            dmc.Tooltip(
+                                label="Duplicate active tab",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "Dup",
+                                    id="btn-dup-tab",
+                                    size="compact-xs",
+                                    variant="subtle",
+                                    color="gray",
+                                    radius="sm",
+                                    h=26,
+                                    px=7,
+                                ),
+                            ),
+                            dmc.Tooltip(
+                                label="Move tab left",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "‹",
+                                    id="btn-tab-left",
+                                    size="compact-xs",
+                                    variant="subtle",
+                                    color="gray",
+                                    radius="sm",
+                                    h=26,
+                                    px=7,
+                                ),
+                            ),
+                            dmc.Tooltip(
+                                label="Move tab right",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "›",
+                                    id="btn-tab-right",
+                                    size="compact-xs",
+                                    variant="subtle",
+                                    color="gray",
+                                    radius="sm",
+                                    h=26,
+                                    px=7,
+                                ),
+                            ),
+                            dmc.Tooltip(
+                                label="Close active tab",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "×",
+                                    id="btn-close-tab",
+                                    size="compact-xs",
+                                    variant="subtle",
+                                    color="red",
+                                    radius="sm",
+                                    h=26,
+                                    px=7,
+                                ),
+                            ),
+                            html.Span(className="pl-header-sep"),
+                            dmc.TextInput(
+                                id="input-rename-tab",
+                                placeholder="Tab name…",
+                                size="xs",
+                                radius="sm",
+                                styles={
+                                    "input": {
+                                        "height": "26px",
+                                        "minHeight": "26px",
+                                        "fontSize": "12px",
+                                        "backgroundColor": "var(--pl-bg-input)",
+                                        "borderColor": "var(--pl-border)",
+                                    }
+                                },
+                                style={"width": "106px"},
+                            ),
+                            dmc.Tooltip(
+                                label="Rename active tab (or press Enter)",
+                                openDelay=350,
+                                children=dmc.Button(
+                                    "Rename",
+                                    id="btn-rename-tab",
+                                    size="compact-xs",
+                                    variant="light",
+                                    color="blue",
+                                    radius="sm",
+                                    h=26,
+                                    px=8,
+                                ),
+                            ),
+                        ],
+                    ),
+                ),
+                # Right Zone: View Controls Pill + Workspace Actions Pill + Right Sidebar Toggle
                 dmc.Group(
                     [
-                        html.Div(id="top-tab-strip"),
-                        dmc.Button("+ New", id="btn-new-tab", size="compact-xs", variant="light", color="teal"),
-                        dmc.Button("Dup", id="btn-dup-tab", size="compact-xs", variant="subtle"),
-                        dmc.Button("◀", id="btn-tab-left", size="compact-xs", variant="subtle"),
-                        dmc.Button("▶", id="btn-tab-right", size="compact-xs", variant="subtle"),
-                        dmc.Button("×", id="btn-close-tab", size="compact-xs", variant="subtle", color="red"),
-                        dmc.Divider(orientation="vertical", mx=4),
-                        dmc.Button(
-                            "Project",
-                            id="btn-open-project-modal",
-                            size="xs",
-                            color="teal",
-                            variant="light",
-                            fw=600,
+                        html.Div(
+                            className="pl-header-pill",
+                            children=[
+                                dmc.SegmentedControl(
+                                    id="seg-grid-cols",
+                                    value="2",
+                                    size="xs",
+                                    radius="sm",
+                                    data=[{"value": "1", "label": "1 Col"}, {"value": "2", "label": "2 Col"}],
+                                ),
+                                html.Span(className="pl-header-sep"),
+                                dmc.Select(
+                                    id="select-studio-theme",
+                                    value=theme_name,
+                                    data=theme_select_options(),
+                                    allowDeselect=False,
+                                    size="xs",
+                                    radius="sm",
+                                    styles={
+                                        "input": {
+                                            "height": "26px",
+                                            "minHeight": "26px",
+                                            "fontSize": "12px",
+                                            "backgroundColor": "var(--pl-bg-input)",
+                                            "borderColor": "var(--pl-border)",
+                                        }
+                                    },
+                                    style={"width": "102px"},
+                                ),
+                            ],
                         ),
-                        dmc.Button(
-                            "</> Code & Export",
-                            id="btn-open-export-modal",
-                            size="sm",
-                            color="indigo",
-                            variant="filled",
-                            fw=700,
+                        html.Div(
+                            className="pl-header-pill",
+                            children=[
+                                dmc.Tooltip(
+                                    label="Save or open .pulselab project",
+                                    openDelay=350,
+                                    children=dmc.Button(
+                                        "Project",
+                                        id="btn-open-project-modal",
+                                        size="compact-xs",
+                                        color="teal",
+                                        variant="light",
+                                        radius="sm",
+                                        h=26,
+                                        px=10,
+                                        fw=600,
+                                    ),
+                                ),
+                                dmc.Tooltip(
+                                    label="Generate Python script or Jupyter notebook",
+                                    openDelay=350,
+                                    children=dmc.Button(
+                                        "</> Code & Export",
+                                        id="btn-open-export-modal",
+                                        size="compact-xs",
+                                        color="indigo",
+                                        variant="filled",
+                                        radius="sm",
+                                        h=26,
+                                        px=10,
+                                        fw=600,
+                                    ),
+                                ),
+                            ],
+                        ),
+                        dmc.Tooltip(
+                            label="Toggle right sidebar",
+                            openDelay=350,
+                            children=dmc.Button(
+                                "☰",
+                                id="btn-toggle-right",
+                                size="compact-sm",
+                                variant="subtle",
+                                color="gray",
+                                radius="sm",
+                                h=28,
+                                px=8,
+                            ),
                         ),
                     ],
-                    gap=4,
+                    gap=6,
                     wrap="nowrap",
-                ),
-                dmc.Group(
-                    [
-                        dmc.TextInput(id="input-rename-tab", placeholder="Rename tab...", size="xs", style={"width": "110px"}),
-                        dmc.Button("Rename", id="btn-rename-tab", size="compact-xs", variant="light"),
-                        dmc.SegmentedControl(
-                            id="seg-grid-cols",
-                            value="2",
-                            size="xs",
-                            data=[{"value": "1", "label": "1 Col"}, {"value": "2", "label": "2 Col"}],
-                        ),
-                        dmc.Select(
-                            id="select-studio-theme",
-                            value=theme_name,
-                            data=theme_select_options(),
-                            allowDeselect=False,
-                            size="xs",
-                            style={"width": "108px"},
-                        ),
-                        dmc.Button("Right ☰", id="btn-toggle-right", size="compact-xs", variant="subtle"),
-                    ],
-                    gap="xs",
-                    wrap="nowrap",
+                    style={"flexShrink": 0},
                 ),
             ],
             justify="space-between",
             align="center",
             h="100%",
             px="sm",
+            gap="xs",
             wrap="nowrap",
-        )
+        ),
     )
 
     left_navbar = dmc.AppShellNavbar(
@@ -3951,6 +4372,7 @@ def build_layout(
                                     color="blue",
                                     size="xs",
                                     fullWidth=True,
+                                    style={"display": "none"},
                                 ),
                                 html.Div(
                                     id="settings-status-indicator",
@@ -4223,8 +4645,8 @@ def build_layout(
                                                 ),
                                                 dmc.Group(
                                                     [
-                                                        dmc.Text("Figure Studio", size="xs", c="dimmed"),
-                                                        dmc.Badge(FIGURE_STUDIO_VERSION, size="xs", variant="light", color="indigo"),
+                                                        dmc.Text("Figure Composer", size="xs", c="dimmed"),
+                                                        dmc.Badge(FIGURE_COMPOSER_VERSION, size="xs", variant="light", color="indigo"),
                                                     ],
                                                     justify="space-between",
                                                 ),

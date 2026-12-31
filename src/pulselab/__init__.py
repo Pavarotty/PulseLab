@@ -4,9 +4,10 @@ Completely decoupled from any graphical UI and ready for local Python scripts,
 Jupyter notebooks, and Google Colab workflows.
 """
 
-__version__ = "2.3.0"
-CORE_VERSION = "v2.3"
-FIGURE_STUDIO_VERSION = "v1.1"
+__version__ = "2.4.0"
+CORE_VERSION = "v2.4"
+FIGURE_COMPOSER_VERSION = "v1.2"
+FIGURE_STUDIO_VERSION = FIGURE_COMPOSER_VERSION  # Backward-compatible alias
 
 from pulselab.analysis import (
     add_photoelectron_column,
@@ -139,8 +140,6 @@ from pulselab.processing import (
     standardize_run_grid,
     subtract_baseline,
 )
-
-__version__ = "0.1.0"
 
 __all__ = [
     "AcquisitionMetadata",
